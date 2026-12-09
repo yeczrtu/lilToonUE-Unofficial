@@ -312,8 +312,12 @@ void AddlilToonTransparentDynamicMeshPass(
 			{
 				return A.Queue == B.Queue ? A.Key < B.Key : A.Queue < B.Queue;
 			});
-			for (const FOrderedDraw& Draw : Draws)
+			// Unity batches the consecutive submeshes of a renderer that share one Gem material instance: their PRE
+			// passes all run before their FORWARD passes, so stacked layers add instead of erasing each other.
+			int32 GemBatchEnd = 0;
+			for (int32 DrawIndex = 0; DrawIndex < Draws.Num(); ++DrawIndex)
 			{
+				const FOrderedDraw& Draw = Draws[DrawIndex];
                 const auto Mode = Draw.Mesh->Descriptor->BlendMode;
                 const bool bBuiltInPipeline = ResolvelilToonDrawPipeline(*Draw.Mesh, Context) == ElilToonRenderPipeline::BuiltIn;
 				// Named BRP background: first consumer only, before its PRE/blur draws.
@@ -323,7 +327,26 @@ void AddlilToonTransparentDynamicMeshPass(
 						NeedslilToonGrabMipChain(Context) ? ElilToonGrabPassKind::NamedMipChain : ElilToonGrabPassKind::Named);
                 // Each surface now converts to the common target domain before blending.
                 // Whole-buffer Gamma wrappers would convert neighboring pipeline surfaces twice.
-				if ((Mode == ElilToonBlendMode::Gem || Mode == ElilToonBlendMode::Refraction || Mode == ElilToonBlendMode::RefractionBlur) &&
+				if (Mode == ElilToonBlendMode::Gem)
+				{
+					if (DrawIndex >= GemBatchEnd)
+					{
+						GemBatchEnd = DrawIndex + 1;
+						while (GemBatchEnd < Draws.Num() &&
+							Draws[GemBatchEnd].Queue == Draw.Queue &&
+							Draws[GemBatchEnd].Mesh->CompiledMaterial == Draw.Mesh->CompiledMaterial &&
+							Draws[GemBatchEnd].Mesh->PrimitiveSceneProxy == Draw.Mesh->PrimitiveSceneProxy) ++GemBatchEnd;
+						for (int32 BatchIndex = DrawIndex; BatchIndex < GemBatchEnd; ++BatchIndex)
+						{
+							if (EnumHasAnyFlags(Draws[BatchIndex].Mesh->Descriptor->PassMask, ElilToonMaterialPassMask::TransparentPre))
+							{
+								AddlilToonTransparentPreDynamicMeshPass(GraphBuilder, View, ViewResources, Context,
+									RenderQueueFilter, Draws[BatchIndex].Mesh);
+							}
+						}
+					}
+				}
+				else if ((Mode == ElilToonBlendMode::Refraction || Mode == ElilToonBlendMode::RefractionBlur) &&
 					EnumHasAnyFlags(Draw.Mesh->Descriptor->PassMask, ElilToonMaterialPassMask::TransparentPre))
 				{
 					AddlilToonTransparentPreDynamicMeshPass(GraphBuilder, View, ViewResources, Context,
