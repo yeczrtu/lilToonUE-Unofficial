@@ -1,0 +1,503 @@
+// Fur shells ported from lilToon (MIT; ThirdParty/lilToon/LICENSE), whose FakeFur is based on
+// UnlitWF/UnToon by whiteflare (notice in ThirdParty/lilToon/UpstreamThirdPartyNotices.md).
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+
+#ifndef LIL_FUR_PRE
+	#define LIL_FUR_PRE 0
+#endif
+#ifndef LIL_FUR_ZCLIP
+	#define LIL_FUR_ZCLIP 1
+#endif
+
+#define LIL_FUR 1
+#include "/Plugin/lilToonUE/Private/lil_common.ush"
+#include "/Plugin/lilToonUE/Private/lilToonInterpolatorSemantics.ush"
+#include "/Plugin/lilToonUE/Private/lilToonAlphaClip.ush"
+#include "/Plugin/lilToonUE/Private/lilToonIDMask.ush"
+#include "/Plugin/lilToonUE/Private/lilToonIDMaskVertex.ush"
+#include "/Plugin/lilToonUE/Private/lilToonVertexFactoryTangent.ush"
+
+// Fur has no pixel-side ID Mask, so the slot carries the vertex ID for the GS fur noise instead.
+#define LILTOON_FUR_VERTEX_ID_SEMANTIC LILTOON_IDMASK_SEMANTIC
+
+#undef lilFurLengthMaskSampler
+#undef lilFurVectorTexSampler
+SamplerState lilFurLengthMaskSampler;
+SamplerState lilFurVectorTexSampler;
+
+#define lilFurTouchCount lilToonFurTouch.Count
+#define lilFurTouchPositionAndAttenuation lilToonFurTouch.PositionAndAttenuation
+#define lilFurTouchLightingChannelMask lilToonFurTouch.LightingChannelMask
+
+#if SM5_PROFILE
+	#define LILTOON_FUR_LAYER_SEMANTIC TEXCOORD13
+#else
+	#define LILTOON_FUR_LAYER_SEMANTIC TEXCOORD10
+#endif
+
+struct FlilToonFurVSToGS
+{
+	INVARIANT_OUTPUT float4 Position : SV_POSITION;
+	FVertexFactoryInterpolantsVSToPS Interps;
+	float2 UV0 : TEXCOORD9;
+	float4 UnityObjectPositionAndDistance : LILTOON_UNITY_OBJECT_POSITION_SEMANTIC;
+	float3 TranslatedWorldPosition : TEXCOORD8;
+	float3 FurVectorWS : TEXCOORD7;
+};
+
+struct FlilToonFurGSToPS
+{
+	INVARIANT_OUTPUT float4 Position : SV_POSITION;
+	FVertexFactoryInterpolantsVSToPS Interps;
+	float2 UV0 : TEXCOORD9;
+	float FurLayer : LILTOON_FUR_LAYER_SEMANTIC;
+	float4 UnityObjectPositionAndDistance : LILTOON_UNITY_OBJECT_POSITION_SEMANTIC;
+};
+
+#define FlilToonFurVSOutput FlilToonFurVSToGS
+#define VertexFactoryGetInterpolants VertexFactoryGetInterpolantsVSToPS
+
+float3 Blend_lilToon_FurNormal(float3 Destination, float3 Source)
+{
+	return float3(Destination.xy + Source.xy, Destination.z * Source.z);
+}
+
+float4 Apply_lilToon_FurClippingCanceller(float4 ClipPosition)
+{
+	const float NearPlaneCm = max(ResolvedView.NearPlane, 0.0f);
+	if (lilRenderStateControls2.x > 0.5f &&
+		ClipPosition.w > 0.0f &&
+		NearPlaneCm <= 10.0f &&
+		ClipPosition.w < NearPlaneCm * 1.01f)
+	{
+		ClipPosition.z = ClipPosition.z * 0.0001f + ClipPosition.w * 0.999f;
+	}
+	return ClipPosition;
+}
+
+float3 Get_lilToon_FurVectorWS(
+	FMaterialVertexParameters VertexParameters,
+	float3x3 TangentToLocal,
+	float2 UV,
+	float3 TranslatedWorldPosition)
+{
+	float3 FurVectorTS = lilFurVector.xyz + float3(0.0f, 0.0f, 0.001f);
+	if (lilFurControls4.x > 0.5f)
+	{
+		FurVectorTS = Blend_lilToon_FurNormal(FurVectorTS, VertexParameters.VertexColor.rgb);
+	}
+	if (lilTextureFeatureFlags11.w > 0.5f)
+	{
+		const float2 MainTexUV = Transform_lilToon_UV(UV, lilMainTexST);
+		float3 TextureVectorTS = Unpack_lilToon_NormalScale(
+			Convert_lilToon_SourceTextureSample(lilFurVectorTex.SampleLevel(lilFurVectorTexSampler, MainTexUV, 0.0f), LIL_TEXTURE_SLOT_lilFurVectorTex),
+			lilFurControls.y);
+		// The texture is imported with green flipped; blend in Unity's tangent space.
+		TextureVectorTS.y = -TextureVectorTS.y;
+		FurVectorTS = Blend_lilToon_FurNormal(FurVectorTS, TextureVectorTS);
+	}
+
+	FurVectorTS = normalize(FurVectorTS);
+	// mul(furVector, tbnOS): Unity's bitangent is -TangentY (imported UVs are V-flipped).
+	float3 FurVectorLS =
+		FurVectorTS.x * TangentToLocal[0] -
+		FurVectorTS.y * TangentToLocal[1] +
+		FurVectorTS.z * TangentToLocal[2];
+	FurVectorLS *= lilFurVector.w * 100.0f;
+#if LIL_FUR_PRE
+	FurVectorLS *= lilFurControls2.z;
+#endif
+
+	float3 FurVectorWS = TransformLocalVectorToWorld(VertexParameters, FurVectorLS);
+	const float FurLength = length(FurVectorWS);
+	FurVectorWS.z -= lilFurControls.z * FurLength;
+
+	const uint PrimitiveLightingChannelMask = (uint)round(lilLightControls.y);
+	const uint TouchCount = Is_lilToon_BuiltInPipeline() ? min(lilFurTouchCount, 4u) : 0u;
+	const float3 FurTipTranslatedWorldPosition = TranslatedWorldPosition + FurVectorWS;
+	[loop]
+	for (uint TouchIndex = 0u; TouchIndex < TouchCount; ++TouchIndex)
+	{
+		const uint TouchLightingChannelMask =
+			(uint)round(lilFurTouchLightingChannelMask[TouchIndex].x);
+		if ((TouchLightingChannelMask & PrimitiveLightingChannelMask) == 0u)
+		{
+			continue;
+		}
+
+		const float4 PositionAndAttenuation =
+			lilFurTouchPositionAndAttenuation[TouchIndex];
+		const float3 ToLight =
+			PositionAndAttenuation.xyz - FurTipTranslatedWorldPosition;
+		const float LengthSq = dot(ToLight, ToLight) + 0.000001f;
+		const float Attenuation =
+			saturate(1.0f - LengthSq * PositionAndAttenuation.w / 25.0f) *
+			lilFurControls4.y * FurLength;
+		FurVectorWS -= ToLight * rsqrt(LengthSq) * Attenuation;
+	}
+	return FurVectorWS;
+}
+
+#if VERTEXSHADER
+void MainVS(
+	FVertexFactoryInput Input LILTOON_RENDER_VERTEX_INPUT,
+	out FlilToonFurVSOutput Output
+#if USE_GLOBAL_CLIP_PLANE
+	, out float OutGlobalClipPlaneDistance : SV_ClipDistance
+#endif
+	, out FStereoVSOutput StereoOutput
+	, nointerpolation out uint OutlilVertexID : LILTOON_FUR_VERTEX_ID_SEMANTIC)
+{
+	StereoSetupVF(Input, StereoOutput);
+	OutlilVertexID = LILTOON_RENDER_VERTEX_ID;
+
+	FVertexFactoryIntermediates VFIntermediates = GetVertexFactoryIntermediates(Input);
+	float4 WorldPos = VertexFactoryGetWorldPosition(Input, VFIntermediates);
+	half3x3 TangentToLocal = VertexFactoryGetTangentToLocal(Input, VFIntermediates);
+	FMaterialVertexParameters VertexParameters =
+		GetMaterialVertexParameters(Input, VFIntermediates, WorldPos.xyz, TangentToLocal);
+	const float2 UV0 = VertexParameters.TexCoords[0].xy;
+	Output.UnityObjectPositionAndDistance =
+		Get_lilToon_UnityObjectPositionAndDistance(VertexParameters, WorldPos.xyz);
+
+	const float3 MaterialWorldPositionOffset = GetMaterialWorldPositionOffset(VertexParameters);
+	WorldPos.xyz += MaterialWorldPositionOffset;
+	Output.UnityObjectPositionAndDistance.xyz +=
+		Convert_lilToon_TranslatedWorldOffsetToUnityObjectM(VertexParameters, MaterialWorldPositionOffset);
+	// lil_common_vert_fur.hlsl does not include lil_vert_audiolink.hlsl: the fins keep
+	// their rest position while the base mesh moves.
+	ApplyMaterialFirstPersonTransform(VertexParameters, WorldPos.xyz);
+	Apply_lilToon_UDIMVertexDiscard(WorldPos, VertexParameters);
+
+	Output.Interps = VertexFactoryGetInterpolants(Input, VFIntermediates, VertexParameters);
+	Forward_lilToon_MeshUVs(Output.Interps, VertexParameters);
+	Apply_lilToon_UnityTangentToWorld(Output.Interps, VFIntermediates, TangentToLocal);
+	Output.UV0 = UV0;
+	Output.FurVectorWS = Get_lilToon_FurVectorWS(
+		VertexParameters,
+		TangentToLocal,
+		UV0,
+		WorldPos.xyz);
+	// lilToon origin: lil_common_vert_fur.hlsl IDMask. Fur uses the current flags only (no prior
+	// flags or dissolve control) and writes NaN to the world position, which the GS propagates.
+	float IDMaskRaw = 0.0f;
+	bool bIDMaskMasked = false;
+	if (Is_lilToon_IDMaskEnabled() &&
+		TryGet_lilToon_IDMaskSource(Input, VertexParameters, LILTOON_RENDER_VERTEX_ID, IDMaskRaw))
+	{
+		Evaluate_lilToon_IDMaskFlags(IDMaskRaw, false, bIDMaskMasked);
+	}
+	if (bIDMaskMasked)
+	{
+		WorldPos.xyz = asfloat(0x7fc00000u).xxx;
+	}
+	Output.TranslatedWorldPosition = WorldPos.xyz;
+	Output.Position = INVARIANT(Project_lilToon_UnjitteredClip(
+		VertexFactoryGetRasterizedWorldPosition(Input, VFIntermediates, WorldPos)));
+
+#if USE_GLOBAL_CLIP_PLANE
+	OutGlobalClipPlaneDistance =
+		dot(ResolvedView.GlobalClippingPlane, float4(WorldPos.xyz, 1.0f));
+#endif
+}
+#endif
+
+#if GEOMETRYSHADER
+
+#include "/Plugin/lilToonUE/Private/lilToonVertexFactoryInterpolation.ush"
+#include "/Plugin/lilToonUE/Private/lilToonFurTopology.ush"
+
+struct FlilToonFurGeometryVertex
+{
+	FlilToonFurVSToGS Surface;
+#if USE_GLOBAL_CLIP_PLANE
+	float GlobalClipPlaneDistance : SV_ClipDistance;
+#endif
+	FStereoVSOutput Stereo;
+	nointerpolation uint lilVertexID : LILTOON_FUR_VERTEX_ID_SEMANTIC;
+};
+
+struct FlilToonFurGeometryOutput
+{
+	FlilToonFurGSToPS Surface;
+#if USE_GLOBAL_CLIP_PLANE
+	float GlobalClipPlaneDistance : SV_ClipDistance;
+#endif
+	FStereoVSOutput Stereo;
+};
+
+FlilToonFurGeometryOutput Make_lilToon_FurGeometryVertex(
+	FlilToonFurGeometryVertex Inputs[3],
+	float3 FurVectors[3],
+	float3 Bary,
+	float FurLayer)
+{
+	FlilToonFurGeometryOutput Output = (FlilToonFurGeometryOutput)0;
+	Output.Surface.Interps = Interpolate_lilToon_VertexFactoryInterps(
+		Inputs[0].Surface.Interps,
+		Inputs[1].Surface.Interps,
+		Inputs[2].Surface.Interps,
+		Bary);
+	Output.Surface.Interps.TangentToWorld2.xyz =
+		Inputs[0].Surface.Interps.TangentToWorld2.xyz * Bary.x +
+		Inputs[1].Surface.Interps.TangentToWorld2.xyz * Bary.y +
+		Inputs[2].Surface.Interps.TangentToWorld2.xyz * Bary.z;
+	Output.Surface.UV0 =
+		Inputs[0].Surface.UV0 * Bary.x +
+		Inputs[1].Surface.UV0 * Bary.y +
+		Inputs[2].Surface.UV0 * Bary.z;
+	Output.Surface.UnityObjectPositionAndDistance =
+		Inputs[0].Surface.UnityObjectPositionAndDistance * Bary.x +
+		Inputs[1].Surface.UnityObjectPositionAndDistance * Bary.y +
+		Inputs[2].Surface.UnityObjectPositionAndDistance * Bary.z;
+	float3 TranslatedWorldPosition =
+		Inputs[0].Surface.TranslatedWorldPosition * Bary.x +
+		Inputs[1].Surface.TranslatedWorldPosition * Bary.y +
+		Inputs[2].Surface.TranslatedWorldPosition * Bary.z;
+	const float3 FurVectorWS =
+		FurVectors[0] * Bary.x +
+		FurVectors[1] * Bary.y +
+		FurVectors[2] * Bary.z;
+	Output.Surface.FurLayer = FurLayer;
+	TranslatedWorldPosition += FurVectorWS * FurLayer;
+	Output.Surface.Position = INVARIANT(Apply_lilToon_FurClippingCanceller(
+		Project_lilToon_UnjitteredClip(
+			float4(TranslatedWorldPosition, 1.0f))));
+#if LIL_FUR_PRE
+	Output.Surface.Position.z -= FurLayer == 0.0f ? 0.0000001f : 0.000001f;
+#endif
+#if USE_GLOBAL_CLIP_PLANE
+	Output.GlobalClipPlaneDistance = dot(
+		ResolvedView.GlobalClippingPlane,
+		float4(TranslatedWorldPosition, 1.0f));
+#endif
+	Output.Stereo = Inputs[0].Stereo;
+	return Output;
+}
+
+[maxvertexcount(26)]
+void MainGS(
+	triangle FlilToonFurGeometryVertex Inputs[3],
+	inout TriangleStream<FlilToonFurGeometryOutput> OutStream)
+{
+#if INSTANCED_STEREO
+	ResolvedView = ResolveView(Inputs[0].Stereo.StereoInterpolants.EyeIndex);
+#else
+	ResolvedView = ResolveView();
+#endif
+
+	float3 FurVectors[3] = {
+		Inputs[0].Surface.FurVectorWS,
+		Inputs[1].Surface.FurVectorWS,
+		Inputs[2].Surface.FurVectorWS
+	};
+	// lilToon's fur noise multipliers, the constants of lilToon's lilHashRGB4 (credited by lilToon to
+	// https://www.shadertoy.com/view/MdcfDj).
+	const uint3 NoiseConstants = uint3(1597334677U, 3812015801U, 2912667907U);
+	const uint VertexIDs[3] = {
+		Inputs[0].lilVertexID,
+		Inputs[1].lilVertexID,
+		Inputs[2].lilVertexID
+	};
+	UNROLL
+	for (uint VertexIndex = 0u; VertexIndex < 3u; ++VertexIndex)
+	{
+		const uint3 WeightedIDs = uint3(
+			VertexIDs[0] + VertexIDs[1] + VertexIDs[2] + VertexIDs[VertexIndex] * 2u,
+			VertexIDs[0] + VertexIDs[1] + VertexIDs[2] + VertexIDs[VertexIndex] * 2u,
+			VertexIDs[0] + VertexIDs[1] + VertexIDs[2] + VertexIDs[VertexIndex] * 2u);
+		const uint3 NoiseBits = WeightedIDs * NoiseConstants;
+		const float3 Noise = normalize(
+			float3(NoiseBits) * (2.0f / float(0xffffffffU)) - 1.0f);
+		FurVectors[VertexIndex] +=
+			Noise * lilFurVector.w * 100.0f * lilFurControls3.z;
+		if (lilTextureFeatureFlags11.z > 0.5f)
+		{
+			const float2 MainTexUV = Transform_lilToon_UV(
+				Inputs[VertexIndex].Surface.UV0,
+				lilMainTexST);
+			FurVectors[VertexIndex] *= Convert_lilToon_SourceTextureSample(lilFurLengthMask.SampleLevel(
+				lilFurLengthMaskSampler,
+				MainTexUV,
+				0.0f), LIL_TEXTURE_SLOT_lilFurLengthMask).r;
+		}
+	}
+
+	const float FurLayerNum = lilFurControls2.x;
+	const uint SampleCount = Get_lilToon_FurFinSampleCount(FurLayerNum);
+	[loop]
+	for (uint SampleIndex = 0u; SampleIndex < SampleCount; ++SampleIndex)
+	{
+		const float3 Bary = Get_lilToon_FurFinBarycentric(FurLayerNum, SampleIndex);
+		OutStream.Append(Make_lilToon_FurGeometryVertex(Inputs, FurVectors, Bary, 0.0f));
+		OutStream.Append(Make_lilToon_FurGeometryVertex(Inputs, FurVectors, Bary, 1.0f));
+	}
+	OutStream.RestartStrip();
+}
+
+#endif
+
+#if PIXELSHADER
+#if LIL_ATTENUATION_EXPORT
+#include "/Plugin/lilToonUE/Private/lilToonShadowAttenuation.ush"
+#endif
+void MainPS(
+	in INPUT_POSITION_QUALIFIERS float4 SvPosition : SV_Position,
+	FVertexFactoryInterpolantsVSToPS Input,
+	float2 UV0 : TEXCOORD9,
+	float FurLayer : LILTOON_FUR_LAYER_SEMANTIC,
+	float4 UnityObjectPositionAndDistance : LILTOON_UNITY_OBJECT_POSITION_SEMANTIC,
+	in FStereoPSInput StereoInput,
+	out float4 OutColor : SV_Target0)
+{
+	StereoSetupPS(StereoInput);
+	const uint EyeIndex = GetEyeIndex(StereoInput);
+	const float2 MainUV = Calc_lilToon_MainUV(UV0);
+	const float4 MainSample = Sample_lilToon_ColorTexture(
+		lilMainTex,
+		LIL_TEXTURE_SLOT_lilMainTex,
+		lilMainTexSampler,
+		MainUV) * lilBaseColor;
+	const float FurLayerShift =
+		FurLayer - FurLayer * lilFurControls2.y + lilFurControls2.y;
+	const float FurLayerAbs = abs(FurLayerShift);
+	const float FurNoise = lilTextureFeatureFlags11.x > 0.5f
+		? Convert_lilToon_SourceTextureSample(lilFurNoiseMask.Sample(
+			lilFurNoiseMaskSampler,
+			Transform_lilToon_UV(UV0, lilFurNoiseMaskST)), LIL_TEXTURE_SLOT_lilFurNoiseMask).r
+		: 1.0f;
+	const bool bCutout = LIL_FUR_PRE || Is_lilToon_CutoutBlendMode();
+	float FurAlpha = bCutout
+		? saturate(FurNoise - FurLayerShift * FurLayerAbs * FurLayerAbs * FurLayerAbs + 0.25f)
+		: saturate(FurNoise - FurLayerShift * FurLayerAbs * FurLayerAbs);
+	if (lilTextureFeatureFlags11.y > 0.5f)
+	{
+		FurAlpha *= Convert_lilToon_SourceTextureSample(lilFurMask.Sample(lilFurMaskSampler, MainUV), LIL_TEXTURE_SLOT_lilFurMask).r;
+	}
+
+	float Alpha = MainSample.a * FurAlpha;
+	float3 Color = MainSample.rgb;
+	if (bCutout)
+	{
+		const float FurAO = lilFurControls.w * saturate(1.0f - fwidth(FurLayer));
+		Color *= FurLayer * FurAO * 2.0f + 1.0f - FurAO;
+		Alpha = saturate(Alpha * 5.0f - 2.0f);
+		if (Alpha == 0.0f)
+		{
+			discard;
+		}
+	}
+	else
+	{
+		Color *= saturate(1.0f - FurNoise + FurNoise * FurLayer) *
+			lilFurControls.w * 1.25f + 1.0f - lilFurControls.w;
+		clip(Alpha - lilMainLightDirectionAndCutoff.w);
+	}
+
+	#if LIL_ATTENUATION_EXPORT
+	OutColor = Evaluate_lilToon_ExportFragment(SvPosition).xxxx;
+	return;
+	#endif
+	const float3 FurAlbedo = Color;
+
+	const float3 TranslatedWorldPosition =
+		Get_lilToon_PixelTranslatedWorldPosition(SvPosition);
+	const float3 NormalWS = SafeNormalize_lilToon(
+		Input.TangentToWorld2.xyz,
+		float3(0.0f, 0.0f, 1.0f));
+	const float3 ViewDirectionWS = SafeNormalize_lilToon(
+		ResolvedView.TranslatedWorldCameraOrigin - TranslatedWorldPosition,
+		NormalWS);
+	const FlilToonEnvironmentLighting EnvironmentLighting = Get_lilToon_PixelEnvironmentLighting(
+		TranslatedWorldPosition, Input, EyeIndex);
+	float3 LightDirectionWS = EnvironmentLighting.LightDirection;
+	float3 SRPAdditionalColor = 0.0f.xxx;
+	Apply_lilToon_SRPAdditionalLights(TranslatedWorldPosition, NormalWS, EnvironmentLighting.RawLightDirection, LightDirectionWS, SRPAdditionalColor);
+	float3 MainLightColor = Clamp_lilToon_MainLightColor(
+		Get_lilToon_PipelineMainColor(),
+		EnvironmentLighting.DirectSHColor, SRPAdditionalColor);
+	// LIL_GET_LIGHTING_DATA captures this before the Volume environment rim.
+	const float3 InvLighting = saturate(
+		(1.0f.xxx - MainLightColor) * sqrt(max(MainLightColor, 0.0f.xxx)));
+	float3 IndirectLightColor = Clamp_lilToon_IndirectLightColor(EnvironmentLighting.IndirectSHColor);
+	Apply_lilToon_EnvRimLight(NormalWS, ViewDirectionWS, LightDirectionWS,
+		MainLightColor, IndirectLightColor, EnvironmentLighting.Source == 1u);
+	float ShadowMix;
+	const FlilToonShadowMaskSamples FurShadowMasks = Sample_lilToon_ShadowMaskSamples(
+		MainUV, abs(ddx(MainUV)), abs(ddy(MainUV)));
+	// LIL_FUR leaves LIL_LIGHT_ATTENUATION empty outside ForwardAdd (lil_common_macro.hlsl),
+	// so fd.attenuation stays 1: Fur receives no realtime shadow.
+	Color = Evaluate_lilToon_ShadowShading(FurAlbedo, Input, NormalWS, NormalWS,
+		LightDirectionWS, MainLightColor, IndirectLightColor, 1.0f, MainUV, 1.0f, FurShadowMasks, ShadowMix);
+	// The canonical Fur shaders define LIL_FEATURE_SHADOW even when _UseShadow
+	// is false; this base-pass limit is outside lilGetShading's runtime switch.
+	Color = min(Color, FurAlbedo * Get_lilToon_LightMaxLimit());
+
+	Color = Apply_lilToon_RimShade(
+		Color,
+		TranslatedWorldPosition,
+		NormalWS,
+		NormalWS,
+		MainUV);
+	const float InvLightingGray = dot(InvLighting, float3(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f));
+	const float FurRim = FurLayer *
+		pow(saturate(1.0f - abs(dot(NormalWS, ViewDirectionWS))), lilFurControls2.w);
+	Color += FurRim *
+		lerp(1.0f, InvLightingGray, lilFurControls3.x) *
+		lilFurRimColor.rgb * MainLightColor;
+
+	float DistanceFadeDebug = 0.0f;
+	Color = Apply_lilToon_DistanceFade(
+		Color,
+		Alpha,
+		TranslatedWorldPosition,
+		UnityObjectPositionAndDistance.w,
+		NormalWS,
+		ViewDirectionWS,
+		1.0f,
+		DistanceFadeDebug);
+
+	// ForwardAdd repeats the Fur material ramp and rim for each BRP light.
+	// Visibility has already corrected the light color, the only place ForwardAdd
+	// applies it. The Fur processor writes the Fur pass's own blend mode to lilLightControls.x.
+	const uint AdditionalLightCount = Is_lilToon_BuiltInPipeline() && !Is_lilToon_AdditionalLightBlendDisabled(lilLightControls.x)
+		? min(lilAdditionalLightCount, lilToonMaxAdditionalLights) : 0u;
+	const uint PrimitiveLightingChannelMask = (uint)round(lilLightControls.y);
+	float3 AdditionalLightContribution = 0.0f.xxx;
+	[loop]
+	for (uint LightIndex = 0u; LightIndex < AdditionalLightCount; ++LightIndex)
+	{
+		if (((uint)round(lilAdditionalLightChannelMask[LightIndex].x) & PrimitiveLightingChannelMask) == 0u) continue;
+		float3 AddDirection, AddColor;
+		float AddAttenuation;
+		if (!Decode_lilToon_AdditionalLight(TranslatedWorldPosition, NormalWS,
+			LightIndex, AddDirection, AddColor, AddAttenuation)) continue;
+		float AddShadowMix;
+		float3 Contribution = Evaluate_lilToon_ForwardAddShading(FurAlbedo, Input,
+			NormalWS, NormalWS, AddDirection, AddColor, MainUV, 1.0f, FurShadowMasks, AddShadowMix);
+		// This combined Fur draw leaves coverage to its hardware source-alpha blend.
+		// A separate ForwardAdd draw is required for its independent AlphaBoostFA.
+		Contribution = Apply_lilToon_RimShade(Contribution, TranslatedWorldPosition,
+			NormalWS, NormalWS, MainUV);
+		const float3 AddInvLighting = saturate((1.0f.xxx - AddColor) * sqrt(max(AddColor, 0.0f.xxx)));
+		Contribution += FurRim * lerp(1.0f, dot(AddInvLighting, (1.0f / 3.0f).xxx),
+			lilFurControls3.x) * lilFurRimColor.rgb * AddColor;
+		// ForwardAdd fades toward black rather than the base pass's fade color.
+		AdditionalLightContribution = Blend_lilToon_ForwardAdd(
+			AdditionalLightContribution, Contribution * (1.0f - DistanceFadeDebug), lilLightControls.x);
+	}
+	Color = Blend_lilToon_ForwardAdd(Color, AdditionalLightContribution, lilLightControls.x);
+	Color = Clamp_lilToon_DisplayColorPreserveHue(Color);
+
+	OutColor = float4(
+		Prepare_lilToon_FoggedSourceColor(Color, Alpha, false, TranslatedWorldPosition, EyeIndex),
+		Alpha);
+	if (lilEnvironmentControls.w > 0.5f)
+		OutColor.rgb = lilEnvironmentControls.w > 1.5f ? Get_lilToon_ReflectionSourceColor(LIL_REFLECTION_SOURCE_OFF, 0.0f)
+			: Get_lilToon_EnvironmentSourceColor(EnvironmentLighting.Source);
+}
+#endif

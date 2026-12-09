@@ -1,0 +1,11 @@
+#pragma once
+
+// Semantics shared by every lilToon pass after the VF interpolants.
+// LILTOON_IDMASK_SEMANTIC carries the float4 ID Mask slot (see lilToonIDMask.ush).
+#if SM5_PROFILE
+	#define LILTOON_IDMASK_SEMANTIC TEXCOORD15
+	#define LILTOON_UNITY_OBJECT_POSITION_SEMANTIC TEXCOORD14
+#else
+	#define LILTOON_IDMASK_SEMANTIC TEXCOORD12
+	#define LILTOON_UNITY_OBJECT_POSITION_SEMANTIC TEXCOORD11
+#endif

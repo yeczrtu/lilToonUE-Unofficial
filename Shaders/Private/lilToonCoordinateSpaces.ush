@@ -1,0 +1,150 @@
+#ifndef LILTOON_COORDINATE_SPACES_INCLUDED
+#define LILTOON_COORDINATE_SPACES_INCLUDED
+
+// Signed UE local axis (1-based) of Unity object X, Y and Z for the drawn mesh, bound per
+// draw from its UlilToonUnityMeshImportData. Unity object space of an FBX model is its
+// ModelImporter node space, which UE's FBX importer lays out as (-x, z, y): (-1, 3, 2), also
+// the value for an unbound parameter. A mesh built from a Unity Mesh asset uses the scene
+// basis (z, x, y): (2, 3, 1).
+float4 lilUnityObjectAxes;
+
+float4 Get_lilToon_UnityObjectAxes()
+{
+	return any(lilUnityObjectAxes.xyz != 0.0f) ? lilUnityObjectAxes : float4(-1.0f, 3.0f, 2.0f, 0.0f);
+}
+
+float3 Get_lilToon_UnrealAxisVector(float Code)
+{
+	const float Axis = abs(Code);
+	return sign(Code) * float3(Axis < 1.5f ? 1.0f : 0.0f, Axis > 1.5f && Axis < 2.5f ? 1.0f : 0.0f, Axis > 2.5f ? 1.0f : 0.0f);
+}
+
+// Object positions and directions both use the mesh's basis; it is orthonormal, so the
+// inverse is the transpose.
+float3 Convert_lilToon_UnityObjectDirectionToUnrealLocal(float3 UnityObjectDirection)
+{
+	const float4 Axes = Get_lilToon_UnityObjectAxes();
+	return UnityObjectDirection.x * Get_lilToon_UnrealAxisVector(Axes.x) +
+		UnityObjectDirection.y * Get_lilToon_UnrealAxisVector(Axes.y) +
+		UnityObjectDirection.z * Get_lilToon_UnrealAxisVector(Axes.z);
+}
+
+float3 Convert_lilToon_UnrealLocalDirectionToUnityObject(float3 UnrealLocalDirection)
+{
+	const float4 Axes = Get_lilToon_UnityObjectAxes();
+	return float3(
+		dot(UnrealLocalDirection, Get_lilToon_UnrealAxisVector(Axes.x)),
+		dot(UnrealLocalDirection, Get_lilToon_UnrealAxisVector(Axes.y)),
+		dot(UnrealLocalDirection, Get_lilToon_UnrealAxisVector(Axes.z)));
+}
+
+// A lilToon light-direction override with w == 0 is authored in Unity world space. The
+// importer places Unity scenes and prefabs with the basis (z, x, y), so world directions
+// use it too; they must not inherit the primitive's local-to-world rotation.
+float3 Convert_lilToon_UnityWorldDirectionToUnrealWorld(float3 UnityWorldDirection)
+{
+	return float3(UnityWorldDirection.z, UnityWorldDirection.x, UnityWorldDirection.y);
+}
+
+// Inverse of the scene basis, for lilToon terms that read world-space vector components
+// against fixed axes (glitter's per-cell vector, the Gem particle pattern) and for cubes that
+// hold Unity's faces as they are (the Unity reference probes and raw custom cube).
+float3 Convert_lilToon_UnrealWorldDirectionToUnityWorld(float3 UnrealWorldDirection)
+{
+	return float3(UnrealWorldDirection.y, UnrealWorldDirection.z, UnrealWorldDirection.x);
+}
+
+// A material Custom Cube is a UE cube. The long-lat cube UE builds from an image shows at
+// w = (u.x, -u.z, u.y) what the cube Unity builds from the same image shows at Unity direction u
+// (measured in Unity and UE). A UE world direction d is Unity u = (d.y, d.z, d.x) in the scene
+// basis, so the custom cube is read at w = (d.y, -d.x, d.z).
+float3 Get_lilToon_CustomCubeDirection(float3 Direction)
+{
+	return float3(Direction.y, -Direction.x, Direction.z);
+}
+
+// Object positions use the mesh's object basis, and Unity metres become Unreal centimetres.
+// Keep this conversion centralized: dissolve and AudioLink parameters retain lilToon's Unity
+// object-space units.
+float3 Convert_lilToon_UnrealLocalCmToUnityObjectM(float3 UnrealLocalPositionCm)
+{
+	return Convert_lilToon_UnrealLocalDirectionToUnityObject(UnrealLocalPositionCm) * 0.01f;
+}
+
+float3 Convert_lilToon_UnityObjectMToUnrealLocalCm(float3 UnityObjectPositionM)
+{
+	return Convert_lilToon_UnityObjectDirectionToUnrealLocal(UnityObjectPositionM) * 100.0f;
+}
+
+// Unity's lilHeadDirection uses the midpoint of the two eye cameras in stereo
+// and the ordinary camera origin in mono.  Keep every distance/VR-parallax
+// consumer on that same semantic origin instead of UE's overridable view
+// origin (which can differ in scene captures and shadow views).
+float3 Get_lilToon_HeadOriginTranslatedWorld()
+{
+#if INSTANCED_STEREO
+	if (IsInstancedStereo())
+	{
+		const ViewState LeftView = GetInstancedView(0u);
+		const ViewState RightView = GetInstancedView(1u);
+		const float3 LeftEyeTranslatedWorld = DFFastToTranslatedWorld(
+			LeftView.WorldCameraOrigin,
+			ResolvedView.PreViewTranslation);
+		const float3 RightEyeTranslatedWorld = DFFastToTranslatedWorld(
+			RightView.WorldCameraOrigin,
+			ResolvedView.PreViewTranslation);
+		return (LeftEyeTranslatedWorld + RightEyeTranslatedWorld) * 0.5f;
+	}
+#elif MOBILE_MULTI_VIEW
+	const ViewState LeftView = GetInstancedView(0u);
+	const ViewState RightView = GetInstancedView(1u);
+	const float3 LeftEyeTranslatedWorld = DFFastToTranslatedWorld(
+		LeftView.WorldCameraOrigin,
+		ResolvedView.PreViewTranslation);
+	const float3 RightEyeTranslatedWorld = DFFastToTranslatedWorld(
+		RightView.WorldCameraOrigin,
+		ResolvedView.PreViewTranslation);
+	return (LeftEyeTranslatedWorld + RightEyeTranslatedWorld) * 0.5f;
+#endif
+	return ResolvedView.TranslatedWorldCameraOrigin;
+}
+
+float3 Convert_lilToon_TranslatedWorldOffsetToUnityObjectM(
+	FMaterialVertexParameters VertexParameters,
+	float3 TranslatedWorldOffsetCm)
+{
+	const float3 UnrealLocalOffsetCm = DFMultiplyVector(
+		TranslatedWorldOffsetCm,
+		GetWorldToInstanceDF(VertexParameters));
+	return Convert_lilToon_UnrealLocalCmToUnityObjectM(UnrealLocalOffsetCm);
+}
+
+float4 Get_lilToon_UnityObjectPositionAndDistance(
+	FMaterialVertexParameters VertexParameters,
+	float3 TranslatedWorldPositionBeforeOffsets)
+{
+	const float3 UnrealInstancePositionCm = GetPositionInstanceSpace(VertexParameters);
+	const float3 UnityObjectPositionM =
+		Convert_lilToon_UnrealLocalCmToUnityObjectM(UnrealInstancePositionCm);
+
+	// Unity's fd.depthObject is the camera/head-to-object-origin distance.  The
+	// subtraction below is translation-safe in UE's translated-world space and
+	// keeps per-instance transforms intact.
+	const float3 InstanceOriginTranslatedWorld =
+		TranslatedWorldPositionBeforeOffsets -
+		TransformLocalVectorToWorld(VertexParameters, UnrealInstancePositionCm);
+	const float3 HeadOriginTranslatedWorld = Get_lilToon_HeadOriginTranslatedWorld();
+	const float ObjectDistanceCm = distance(
+		HeadOriginTranslatedWorld,
+		InstanceOriginTranslatedWorld);
+
+	return float4(UnityObjectPositionM, ObjectDistanceCm);
+}
+
+float Get_lilToon_SignedSafeRange(float Start, float End)
+{
+	const float Range = End - Start;
+	return abs(Range) >= 1.0e-4f ? Range : (Range < 0.0f ? -1.0e-4f : 1.0e-4f);
+}
+
+#endif // LILTOON_COORDINATE_SPACES_INCLUDED

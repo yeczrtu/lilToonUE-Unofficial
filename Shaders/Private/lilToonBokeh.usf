@@ -1,0 +1,511 @@
+// lilToonBokeh.usf
+// Bokeh of the lilToon Post Process Volume (lilToonPostProcessBokeh.cpp), Reference Color composite only.
+// The premultiplied lilToon color is blurred before every other lilToon post process reads it:
+//   Setup     half resolution color, coverage and inverse depths of the lilToon and of the scene behind it.
+//   Resolve   lilToon that wrote no depth (translucent) borrows the inverse depth of lilToon nearby that did.
+//   Mips      2x2 averages, so a ring tap reads a prefiltered texel as wide as the ring spacing.
+//   Tile      the largest blur radius that can reach each tile.
+//   Gather    rings of taps; each tap spreads over a disc of its own radius (scatter as gather), split into the
+//             lilToon in front of the pixel and the rest.
+//   Recombine back at the lilToon resolution: pixels that no blur reaches keep their exact color.
+// Radii and distances are in pixels of the full lilToon view; inverse depths are 1 / scene depth in meters (0 is
+// infinity), which half precision holds from centimeters to kilometers.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+// Tiles of the radius bound, in half resolution texels. Matches BokehTileSize of lilToonPostProcessBokeh.cpp.
+#define BOKEH_TILE_SIZE 8
+// Taps closer than this fraction of the pixel's depth count as the same surface.
+#define BOKEH_DEPTH_EPSILON 0.01f
+#define BOKEH_MAX_RINGS 32
+#define BOKEH_AREA_TABLE_SIZE 64
+// The half resolution path blurs a little by itself: the 2x2 box of the setup (variance 1/4 per axis) and the bilinear
+// upsample of the recombine (2/3). A disc of radius r has variance r^2 / 4, so 4 x (1/4 + 2/3) is taken off r^2.
+#define BOKEH_HALF_RES_RADIUS_SQUARED 3.6667f
+
+// Half precision targets get values rounded to the nearest half. Render target writes may truncate, which would leave a
+// blurred flat color one half step below the sharp one (for example 1 - 6e-8 becomes 0.99951). Adding half of the 13
+// mantissa bits that half precision drops and clearing them rounds half away from zero to a value that any conversion
+// keeps exactly.
+float4 Round_lilToon_BokehHalf(float4 Value)
+{
+	return asfloat((asuint(Value) + 0x1000u) & 0xFFFFE000u);
+}
+
+#if BOKEH_TILE || BOKEH_GATHER
+// The camera's blur circle radius at infinite depth in view widths (0 without the camera part), the focal distance in
+// meters, UE's foreground (<= 0) and background radius limits, the volume's scale, the uniform radius and the largest
+// radius in view widths, and the lilToon view width in pixels.
+float BokehInfinityRadius;
+float BokehFocusDistance;
+float BokehMinRadius;
+float BokehMaxRadius;
+float BokehCameraScale;
+float BokehUniformRadius;
+float BokehMaxTotalRadius;
+float BokehViewWidth;
+
+// Thin lens: the blur circle grows with (z - S) / z = 1 - S / z, clamped like UE's depth of field, then scaled.
+float Get_lilToon_BokehCameraRadius(float InvDepth)
+{
+	const float Signed = clamp(BokehInfinityRadius * (1.0f - BokehFocusDistance * InvDepth), BokehMinRadius, BokehMaxRadius);
+	return abs(Signed) * BokehCameraScale;
+}
+
+// lilToon pixels get the camera's blur at their depth and the uniform blur.
+float Get_lilToon_BokehCharacterRadius(float InvDepth)
+{
+	return min(Get_lilToon_BokehCameraRadius(InvDepth) + BokehUniformRadius, BokehMaxTotalRadius) * BokehViewWidth;
+}
+
+// The scene behind gets the camera's blur only: a UE object in focus in front of lilToon keeps it from spreading over.
+float Get_lilToon_BokehSceneRadius(float InvDepth)
+{
+	return min(Get_lilToon_BokehCameraRadius(InvDepth), BokehMaxTotalRadius) * BokehViewWidth;
+}
+#endif
+
+#if BOKEH_SETUP
+Texture2D lilColorTexture;
+#if BOKEH_DEPTH_SAMPLES > 1
+Texture2DMS<float> lilDepthTextureMS;
+#else
+Texture2D<float> lilDepthTexture;
+#endif
+#if BOKEH_SCENE_DEPTH_MS
+Texture2DMS<float> SceneDepthTextureMS;
+#else
+Texture2D<float> SceneDepthTexture;
+#endif
+// The lilToon view in lilToon texels: min.xy, max.xy (exclusive).
+int4 BokehLilViewRect;
+// lilToon texel position -> scene depth texture UV, the mapping of the scene depth copy into lilDepth.
+FScreenTransform LilTexelToSceneDepthUV;
+float2 SceneDepthTextureExtent;
+// 1 when lilDepth starts as a copy of the scene depth, 0 when it starts cleared.
+uint bBokehSceneDepth;
+
+float Load_lilToon_BokehDepth(int2 Pixel)
+{
+#if BOKEH_DEPTH_SAMPLES > 1
+	// The nearest sample, like the scene depth writeback.
+	float DeviceZ = lilDepthTextureMS.Load(Pixel, 0);
+	[unroll]
+	for (uint SampleIndex = 1u; SampleIndex < BOKEH_DEPTH_SAMPLES; ++SampleIndex)
+	{
+		DeviceZ = NearestDeviceDepth(DeviceZ, lilDepthTextureMS.Load(Pixel, SampleIndex));
+	}
+	return DeviceZ;
+#else
+	return lilDepthTexture.Load(int3(Pixel, 0));
+#endif
+}
+
+// The scene depth that the copy wrote into this lilToon texel.
+float Load_lilToon_BokehSceneDepth(int2 Pixel)
+{
+	const float2 SceneUV = ApplyScreenTransform(float2(Pixel) + 0.5f, LilTexelToSceneDepthUV);
+	const int2 ScenePixel = (int2)clamp(floor(SceneUV * SceneDepthTextureExtent), 0.0f.xx, max(SceneDepthTextureExtent - 1.0f, 0.0f.xx));
+#if BOKEH_SCENE_DEPTH_MS
+	return SceneDepthTextureMS.Load(ScenePixel, 0);
+#else
+	return SceneDepthTexture.Load(int3(ScenePixel, 0));
+#endif
+}
+
+float Get_lilToon_BokehInverseDepth(float DeviceZ)
+{
+	const float SceneDepth = ConvertFromDeviceZ(DeviceZ);
+	return SceneDepth > 1.0e-3f ? 100.0f / SceneDepth : 0.0f;
+}
+
+// One half resolution texel from its 2x2 lilToon texels; texels past the view repeat its edge.
+// OutColor: premultiplied color and coverage. OutOwned: coverage x inverse depth and coverage of the lilToon that wrote
+// its depth, then coverage and coverage x inverse depth of the lilToon that did not. OutSceneW: (1 - coverage) x the
+// scene's inverse depth.
+void SetupPS(
+	float4 SvPosition : SV_POSITION,
+	out float4 OutColor : SV_Target0,
+	out float4 OutOwned : SV_Target1,
+	out float OutSceneW : SV_Target2)
+{
+	const int2 Texel = int2(SvPosition.xy);
+	float4 Color = 0.0f;
+	float4 Owned = 0.0f;
+	float SceneW = 0.0f;
+	[unroll]
+	for (int Index = 0; Index < 4; ++Index)
+	{
+		const int2 Pixel = clamp(BokehLilViewRect.xy + Texel * 2 + int2(Index & 1, Index >> 1), BokehLilViewRect.xy, BokehLilViewRect.zw - 1);
+		const float4 lilColor = lilColorTexture.Load(int3(Pixel, 0));
+		const float Coverage = saturate(lilColor.a);
+		const float LilDeviceZ = Load_lilToon_BokehDepth(Pixel);
+		const float SceneDeviceZ = bBokehSceneDepth != 0u ? Load_lilToon_BokehSceneDepth(Pixel) : FarDepthValue;
+		// Translucent lilToon writes no depth and leaves the copied scene depth (or the cleared depth) in lilDepth.
+		const bool bOwnDepth = LilDeviceZ != SceneDeviceZ;
+		const float LilW = Get_lilToon_BokehInverseDepth(LilDeviceZ);
+		Color += float4(lilColor.rgb, Coverage);
+		Owned += bOwnDepth ? float4(Coverage * LilW, Coverage, 0.0f, 0.0f) : float4(0.0f, 0.0f, Coverage, Coverage * LilW);
+		// Without the copy, lilToon is drawn over every UE object, so the scene counts as infinitely far.
+		SceneW += bBokehSceneDepth != 0u ? (1.0f - Coverage) * Get_lilToon_BokehInverseDepth(SceneDeviceZ) : 0.0f;
+	}
+	OutColor = Round_lilToon_BokehHalf(0.25f * Color);
+	OutOwned = 0.25f * Owned;
+	OutSceneW = 0.25f * SceneW;
+}
+#endif
+
+#if BOKEH_DOWNSAMPLE
+// One mip each: the next mip is the 2x2 average (the textures are padded to whole 2x2 blocks).
+Texture2D BokehInput0;
+#if BOKEH_DOWNSAMPLE_PAIR
+Texture2D BokehInput1;
+#endif
+
+float4 Average_lilToon_Bokeh2x2(Texture2D Input, int2 Texel)
+{
+	return 0.25f * (
+		Input.Load(int3(Texel, 0)) +
+		Input.Load(int3(Texel + int2(1, 0), 0)) +
+		Input.Load(int3(Texel + int2(0, 1), 0)) +
+		Input.Load(int3(Texel + int2(1, 1), 0)));
+}
+
+void DownsamplePS(
+	float4 SvPosition : SV_POSITION,
+	out float4 OutValue0 : SV_Target0
+#if BOKEH_DOWNSAMPLE_PAIR
+	, out float4 OutValue1 : SV_Target1
+#endif
+	)
+{
+	const int2 Texel = int2(SvPosition.xy) * 2;
+#if BOKEH_DOWNSAMPLE_PAIR
+	// Color (half precision) and depth.
+	OutValue0 = Round_lilToon_BokehHalf(Average_lilToon_Bokeh2x2(BokehInput0, Texel));
+	OutValue1 = Average_lilToon_Bokeh2x2(BokehInput1, Texel);
+#else
+	OutValue0 = Average_lilToon_Bokeh2x2(BokehInput0, Texel);
+#endif
+}
+#endif
+
+#if BOKEH_RESOLVE
+Texture2D OwnedTexture;
+SamplerState OwnedSampler;
+Texture2D<float> SceneWTexture;
+float2 BokehInvExtent;
+uint BokehOwnedMips;
+
+// OutDepth: coverage x the lilToon inverse depth, (1 - coverage) x the scene's.
+void ResolvePS(float4 SvPosition : SV_POSITION, out float2 OutDepth : SV_Target0)
+{
+	const int2 Texel = int2(SvPosition.xy);
+	const float4 Owned = OwnedTexture.Load(int3(Texel, 0));
+	float CharacterW = Owned.x;
+	if (Owned.z > 0.0f)
+	{
+		// The closest mip with lilToon that wrote its depth: here, or the average around it.
+		const float2 UV = SvPosition.xy * BokehInvExtent;
+		float BorrowedW = -1.0f;
+		for (uint Mip = 0u; Mip < BokehOwnedMips; ++Mip)
+		{
+			const float4 Around = OwnedTexture.SampleLevel(OwnedSampler, UV, Mip);
+			if (Around.y > 1.0e-4f)
+			{
+				BorrowedW = Around.x / Around.y;
+				break;
+			}
+		}
+		// None in reach: the depth in lilDepth, which is the scene's.
+		CharacterW += BorrowedW >= 0.0f ? Owned.z * BorrowedW : Owned.w;
+	}
+	OutDepth = float2(CharacterW, SceneWTexture.Load(int3(Texel, 0)));
+}
+#endif
+
+#if BOKEH_TILE
+Texture2D ColorTexture;
+Texture2D DepthTexture;
+int2 BokehLevelSize;
+
+void TilePS(float4 SvPosition : SV_POSITION, out float OutRadius : SV_Target0)
+{
+	const int2 Base = int2(SvPosition.xy) * BOKEH_TILE_SIZE;
+	float Radius = 0.0f;
+	for (int Y = 0; Y < BOKEH_TILE_SIZE; ++Y)
+	{
+		for (int X = 0; X < BOKEH_TILE_SIZE; ++X)
+		{
+			const int3 Texel = int3(min(Base + int2(X, Y), BokehLevelSize - 1), 0);
+			const float Coverage = ColorTexture.Load(Texel).a;
+			if (Coverage > 1.0e-4f)
+			{
+				Radius = max(Radius, Get_lilToon_BokehCharacterRadius(DepthTexture.Load(Texel).x / Coverage));
+			}
+		}
+	}
+	OutRadius = Radius;
+}
+#endif
+
+#if BOKEH_DILATE
+Texture2D<float> TileTexture;
+int2 BokehTileCount;
+int2 BokehDilateAxis;
+// Tile width in lilToon pixels and the farthest tile a blur can reach.
+float BokehTilePixels;
+int BokehDilateReach;
+
+// Along one axis: the largest radius of the tiles whose blur reaches this tile. Both axes bound a square.
+void DilatePS(float4 SvPosition : SV_POSITION, out float OutRadius : SV_Target0)
+{
+	const int2 Tile = int2(SvPosition.xy);
+	float Radius = TileTexture.Load(int3(Tile, 0));
+	for (int Step = 1; Step <= BokehDilateReach; ++Step)
+	{
+		// The closest pixels of two tiles Step apart are (Step - 1) tiles apart.
+		const float Gap = (Step - 1) * BokehTilePixels;
+		const int2 Before = Tile - Step * BokehDilateAxis;
+		const int2 After = Tile + Step * BokehDilateAxis;
+		if (all(Before >= 0))
+		{
+			const float Other = TileTexture.Load(int3(Before, 0));
+			Radius = Other > Gap ? max(Radius, Other) : Radius;
+		}
+		if (all(After < BokehTileCount))
+		{
+			const float Other = TileTexture.Load(int3(After, 0));
+			Radius = Other > Gap ? max(Radius, Other) : Radius;
+		}
+	}
+	OutRadius = Radius;
+}
+#endif
+
+#if BOKEH_GATHER
+Texture2D ColorTexture;
+Texture2D DepthTexture;
+SamplerState BokehSampler;
+Texture2D<float> TileTexture;
+// 1 / the padded half resolution extent, and the UV of the view's first and last texel centers.
+float2 BokehInvExtent;
+float4 BokehUVClamp;
+// Rings: x distance, y spacing, z tap count, w area of each tap's cell (pixels, square pixels).
+float4 BokehRings[BOKEH_MAX_RINGS];
+uint BokehRingCount;
+// Area of the center tap's cell.
+float BokehCenterCell;
+// Sum of cell x coverage over the whole layout for radii (i / 63)^2 x BokehAreaTableRadius, so that a field of one
+// radius sums to one. A structured buffer: neighboring pixels index it differently, which a constant buffer serializes.
+StructuredBuffer<float> BokehAreaTable;
+float BokehAreaTableRadius;
+
+// How much of a tap's cell at Distance a disc of Radius covers; the edge is one ring spacing wide.
+float Cover_lilToon_Bokeh(float Radius, float Distance, float InvSpacing)
+{
+	return saturate((Radius - Distance) * InvSpacing + 0.5f);
+}
+
+float Get_lilToon_BokehArea(float Radius)
+{
+	const float Position = sqrt(saturate(Radius / BokehAreaTableRadius)) * (BOKEH_AREA_TABLE_SIZE - 1);
+	const uint Index = min((uint)Position, BOKEH_AREA_TABLE_SIZE - 2u);
+	const float A = BokehAreaTable[Index];
+	const float B = BokehAreaTable[Index + 1u];
+	return max(lerp(A, B, Position - Index), 1.0e-4f);
+}
+
+
+struct FlilToonBokehGather
+{
+	bool bCharacterCenter;
+	float CenterW;
+	float InvCenterW;
+	float CenterRadius;
+	float InvCenterArea;
+	// lilToon in front of the center, not normalized: its alpha is how much of the pixel it covers.
+	float4 Front;
+	// lilToon at or behind the center, and the empty scene, normalized by BackWeight.
+	float4 Back;
+	float BackWeight;
+	float RadiusSum;
+	float RadiusWeight;
+};
+
+// The disc gathered at half resolution for a blur of Radius: smaller by what the half resolution path adds, so the result
+// has the blur's own spread. Blurs under about 1.9 pixels gather the center texel alone (see RecombinePS).
+float Get_lilToon_BokehKernelRadius(float Radius)
+{
+	return sqrt(max(Radius * Radius - BOKEH_HALF_RES_RADIUS_SQUARED, 0.0f));
+}
+
+// A tap's share of the pixel: the cell it stands for over the area its disc spreads to. Radii within 1% of the center's
+// (smooth surfaces, the uniform blur) reuse the center's area instead of reading the table.
+float Get_lilToon_BokehWeight(FlilToonBokehGather Gather, float Radius, float Distance, float InvSpacing, float Cell)
+{
+	const float Kernel = Get_lilToon_BokehKernelRadius(Radius);
+	const float Cover = Cover_lilToon_Bokeh(Kernel, Distance, InvSpacing);
+	if (Cover <= 0.0f)
+	{
+		return 0.0f;
+	}
+	const float InvArea = abs(Radius - Gather.CenterRadius) <= 0.01f * Gather.CenterRadius
+		? Gather.InvCenterArea
+		: 1.0f / Get_lilToon_BokehArea(Kernel);
+	return Cell * Cover * InvArea;
+}
+
+void Accumulate_lilToon_BokehTap(inout FlilToonBokehGather Gather, float4 Color, float2 Depth, float Distance, float InvSpacing, float Cell)
+{
+	const float Coverage = saturate(Color.a);
+	if (Coverage > 1.0e-4f)
+	{
+		const float4 Premultiplied = float4(Color.rgb, Coverage);
+		const float W = Depth.x / Coverage;
+		const float Radius = Get_lilToon_BokehCharacterRadius(W);
+		if (Gather.bCharacterCenter)
+		{
+			const float Ratio = W * Gather.InvCenterW;
+			const float FrontAmount = saturate((Ratio - (1.0f + BOKEH_DEPTH_EPSILON)) / BOKEH_DEPTH_EPSILON);
+			const float BehindAmount = saturate(((1.0f - BOKEH_DEPTH_EPSILON) - Ratio) / BOKEH_DEPTH_EPSILON);
+			if (FrontAmount > 0.0f)
+			{
+				// Nearer lilToon spreads over the center by its own radius.
+				Gather.Front += Premultiplied * (FrontAmount * Get_lilToon_BokehWeight(Gather, Radius, Distance, InvSpacing, Cell));
+			}
+			// lilToon behind reaches no farther than the center's own blur, so it never bleeds over sharper lilToon.
+			const float BackRadius = BehindAmount > 0.0f ? lerp(Radius, min(Radius, Gather.CenterRadius), BehindAmount) : Radius;
+			const float Weight = (1.0f - FrontAmount) * Get_lilToon_BokehWeight(Gather, BackRadius, Distance, InvSpacing, Cell);
+			Gather.Back += Premultiplied * Weight;
+			Gather.BackWeight += Coverage * Weight;
+			Gather.RadiusSum += Coverage * Weight * BackRadius;
+			Gather.RadiusWeight += Coverage * Weight;
+		}
+		else
+		{
+			// No lilToon at the center: lilToon lies over the scene there, unless the scene is nearer (a UE object in
+			// front), which limits it to the scene's blur.
+			const float Occluded = saturate((Gather.CenterW / max(W, 1.0e-12f) - (1.0f + BOKEH_DEPTH_EPSILON)) / BOKEH_DEPTH_EPSILON);
+			const float FrontRadius = Occluded > 0.0f ? lerp(Radius, min(Radius, Gather.CenterRadius), Occluded) : Radius;
+			const float Weight = Get_lilToon_BokehWeight(Gather, FrontRadius, Distance, InvSpacing, Cell);
+			Gather.Front += Premultiplied * Weight;
+			Gather.RadiusSum += Coverage * Weight * FrontRadius;
+			Gather.RadiusWeight += Coverage * Weight;
+		}
+	}
+	if (Gather.bCharacterCenter && Coverage < 1.0f - 1.0e-4f)
+	{
+		// The empty part is transparent: past the lilToon edge it thins the center's blur like lilToon at the same
+		// radius, so the edge fades. A UE object in front of the center keeps its own (scene) radius.
+		const float SceneW = Depth.y / (1.0f - Coverage);
+		const float InFront = saturate((SceneW * Gather.InvCenterW - (1.0f + BOKEH_DEPTH_EPSILON)) / BOKEH_DEPTH_EPSILON);
+		const float Weight = InFront > 0.0f
+			? Get_lilToon_BokehWeight(Gather, lerp(Gather.CenterRadius, Get_lilToon_BokehSceneRadius(SceneW), InFront), Distance, InvSpacing, Cell)
+			: Cell * Cover_lilToon_Bokeh(Get_lilToon_BokehKernelRadius(Gather.CenterRadius), Distance, InvSpacing) * Gather.InvCenterArea;
+		Gather.BackWeight += (1.0f - Coverage) * Weight;
+	}
+}
+
+// OutFront: premultiplied lilToon in front of the pixel, by how much it covers it. OutBlurred: the front over the rest.
+// The recombine interpolates the composited result: inside a silhouette the blur is in the rest, outside it in the
+// front, and composing interpolated layers would dip at the edge. OutRadius: the average radius of the lilToon blurs that
+// make up the pixel (in front of an empty pixel, else the rest).
+void GatherPS(
+	float4 SvPosition : SV_POSITION,
+	out float4 OutFront : SV_Target0,
+	out float4 OutBlurred : SV_Target1,
+	out float OutRadius : SV_Target2)
+{
+	const int2 Texel = int2(SvPosition.xy);
+	const float4 CenterColor = ColorTexture.Load(int3(Texel, 0));
+	const float2 CenterDepth = DepthTexture.Load(int3(Texel, 0));
+	const float Reach = TileTexture.Load(int3(Texel / BOKEH_TILE_SIZE, 0));
+	OutFront = 0.0f;
+	OutBlurred = CenterColor;
+	OutRadius = 0.0f;
+	if (Reach < 0.5f)
+	{
+		return;
+	}
+
+	FlilToonBokehGather Gather = (FlilToonBokehGather)0;
+	const float CenterCoverage = saturate(CenterColor.a);
+	Gather.bCharacterCenter = CenterCoverage > 1.0e-3f;
+	Gather.CenterW = Gather.bCharacterCenter ? CenterDepth.x / CenterCoverage : CenterDepth.y / max(1.0f - CenterCoverage, 1.0e-4f);
+	Gather.InvCenterW = 1.0f / max(Gather.CenterW, 1.0e-12f);
+	Gather.CenterRadius = Gather.bCharacterCenter ? Get_lilToon_BokehCharacterRadius(Gather.CenterW) : Get_lilToon_BokehSceneRadius(Gather.CenterW);
+	Gather.InvCenterArea = 1.0f / Get_lilToon_BokehArea(Get_lilToon_BokehKernelRadius(Gather.CenterRadius));
+
+	// The center tap's edge is one half resolution texel (2 pixels) wide.
+	Accumulate_lilToon_BokehTap(Gather, CenterColor, CenterDepth, 0.0f, 0.5f, BokehCenterCell);
+	const float2 UV = SvPosition.xy * BokehInvExtent;
+	for (uint Ring = 0u; Ring < BokehRingCount; ++Ring)
+	{
+		const float4 Layout = BokehRings[Ring];
+		if (Layout.x - 0.5f * Layout.y > Reach)
+		{
+			break;
+		}
+		// The mip whose texel is closest to the spacing (the half resolution texel is 2 pixels), read bilinearly.
+		const float Mip = round(log2(max(Layout.y, 2.0f) * 0.5f));
+		const float InvSpacing = 1.0f / Layout.y;
+		const uint TapCount = (uint)Layout.z;
+		const float AngleStep = 2.0f * PI / Layout.z;
+		// Every other ring is turned by half a step; each tap turns the direction by one step.
+		float2 Direction;
+		sincos((Ring & 1u) != 0u ? 0.5f * AngleStep : 0.0f, Direction.y, Direction.x);
+		float2 Rotation;
+		sincos(AngleStep, Rotation.y, Rotation.x);
+		// Pixels to half resolution UV.
+		const float2 Scale = (0.5f * Layout.x) * BokehInvExtent;
+		for (uint Tap = 0u; Tap < TapCount; ++Tap)
+		{
+			const float2 TapUV = clamp(UV + Direction * Scale, BokehUVClamp.xy, BokehUVClamp.zw);
+			const float4 Color = ColorTexture.SampleLevel(BokehSampler, TapUV, Mip);
+			const float2 Depth = DepthTexture.SampleLevel(BokehSampler, TapUV, Mip).xy;
+			Accumulate_lilToon_BokehTap(Gather, Color, Depth, Layout.x, InvSpacing, Layout.w);
+			Direction = float2(Direction.x * Rotation.x - Direction.y * Rotation.y, Direction.x * Rotation.y + Direction.y * Rotation.x);
+		}
+	}
+
+	const float4 Front = Gather.Front.a > 1.0f ? Gather.Front / Gather.Front.a : Gather.Front;
+	const float4 Back = Gather.bCharacterCenter && Gather.BackWeight > 0.0f ? Gather.Back / Gather.BackWeight : 0.0f;
+	OutFront = Round_lilToon_BokehHalf(Front);
+	OutBlurred = Round_lilToon_BokehHalf(Front + (1.0f - saturate(Front.a)) * Back);
+	OutRadius = Gather.RadiusWeight > 0.0f ? Gather.RadiusSum / Gather.RadiusWeight : 0.0f;
+}
+#endif
+
+#if BOKEH_RECOMBINE
+Texture2D lilColorTexture;
+Texture2D FrontTexture;
+Texture2D BlurredTexture;
+Texture2D<float> RadiusTexture;
+SamplerState BokehSampler;
+// lilToon texel position -> half resolution UV, and the UV of the first and last half resolution texel centers.
+FScreenTransform LilTexelToGatherUV;
+float4 BokehGatherUVClamp;
+
+void RecombinePS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float4 Sharp = lilColorTexture.Load(int3(SvPosition.xy, 0));
+	const float2 UV = clamp(ApplyScreenTransform(SvPosition.xy, LilTexelToGatherUV), BokehGatherUVClamp.xy, BokehGatherUVClamp.zw);
+	const float4 Front = FrontTexture.SampleLevel(BokehSampler, UV, 0);
+	// Blurs under half a pixel keep the sharp color. Up to about 1.9 pixels the gathered color is the center texel, whose
+	// half resolution path spreads with variance BOKEH_HALF_RES_RADIUS_SQUARED / 4; mixing in r^2 / that of it spreads
+	// like a disc of radius r. Larger blurs take the gathered color alone.
+	const float Radius = RadiusTexture.SampleLevel(BokehSampler, UV, 0);
+	const float Amount = Radius > 0.5f ? saturate(Radius * Radius / BOKEH_HALF_RES_RADIUS_SQUARED) : 0.0f;
+	if (Front.a <= 0.0f && Amount <= 0.0f)
+	{
+		OutColor = Sharp;
+		return;
+	}
+	// Front + (1 - front alpha) x lerp(sharp, rest, Amount), with the composited blur interpolated as a whole.
+	const float4 Blurred = BlurredTexture.SampleLevel(BokehSampler, UV, 0);
+	OutColor = Round_lilToon_BokehHalf(lerp(Front + (1.0f - saturate(Front.a)) * Sharp, Blurred, Amount));
+}
+#endif

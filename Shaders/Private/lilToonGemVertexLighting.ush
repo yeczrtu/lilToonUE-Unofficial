@@ -1,0 +1,42 @@
+#ifndef LILTOON_GEM_VERTEX_LIGHTING_INCLUDED
+#define LILTOON_GEM_VERTEX_LIGHTING_INCLUDED
+
+float4 lilGemVertexLightPositionAndInvRadius[4];
+float4 lilGemVertexLightColor[4];
+float4 lilUnityFogProjection;
+float4 lilUnityFog;
+
+float3 Get_lilToon_GemVertexLighting(float3 Position)
+{
+    // SRP adds punctual/area lights to the main lighting data in the pixel adapter.
+    if (!Is_lilToon_BuiltInPipeline()) return 0.0f.xxx;
+    float3 Color = 0.0f.xxx;
+    UNROLL
+    for (uint Index = 0u; Index < 4u; ++Index)
+    {
+        const float4 LightPosition = lilGemVertexLightPositionAndInvRadius[Index];
+        const float4 LightColor = lilGemVertexLightColor[Index];
+        const float3 Delta = LightPosition.xyz - Position;
+        const bool ExplicitUnityInput = abs(LightColor.w) < 0.5f;
+        float Atten;
+        if (ExplicitUnityInput)
+        {
+            // Captured unity_4LightAtten0 is 25/range^2 in metres.
+            const float D = (dot(Delta, Delta) * 0.0001f + 0.000001f) * LightPosition.w;
+            Atten = saturate(saturate((25.0f - D) * 0.111375f) / (0.987725f + D));
+        }
+        else
+        {
+            Atten = Evaluate_lilToon_PhysicalDistanceAttenuation(dot(Delta, Delta), LightPosition.w,
+                LightColor.w > 0.0f ? 1.0f : 0.0f, max(-LightColor.w - 1.0f, 0.0f));
+        }
+        // UE lights arrive in physical linear units. Form illuminance before
+        // converting to the receiving source color space; captured Unity
+        // vertex inputs already use that source space and keep its attenuation.
+        Color += (ExplicitUnityInput ? LightColor.rgb * Atten :
+            Convert_lilToon_SourceLinearLightColor(Normalize_lilToon_PipelineDirectLight(LightColor.rgb * Atten))) * lilLightControls2.w;
+    }
+	Color = lerp(Color, dot(Color, (1.0f / 3.0f).xxx).xxx, lilLightControls2.y);
+	return lerp(Color, 0.0f.xxx, lilLightControls2.x);
+}
+#endif

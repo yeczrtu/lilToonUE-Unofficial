@@ -1,0 +1,62 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+FScreenTransform SvPositionToLilTextureUV;
+float2 lilDepthTextureExtent;
+
+Texture2D lilColorTexture;
+SamplerState lilColorSampler;
+Texture2D lilDepthTexture;
+Texture2DMS<float> lilDepthTextureMS;
+
+float CoverageThreshold;
+uint TemporalIntegration;
+#if LIL_TEMPORAL_AUXILIARY_DEPTH
+Texture2D<float4> TemporalVelocity;
+Texture2D<float> TemporalSurfaceDepth;
+Texture2D<float> TemporalRasterDepth;
+#endif
+
+uint2 Get_lilToon_DepthPixel(float2 LilUV)
+{
+	const float2 MaxPixel = max(lilDepthTextureExtent - 1.0f, 0.0f.xx);
+	return (uint2)clamp(floor(LilUV * lilDepthTextureExtent), 0.0f.xx, MaxPixel);
+}
+
+float Resolve_lilToonDepthForScene(float2 LilUV)
+{
+	const uint2 PixelPosition = Get_lilToon_DepthPixel(LilUV);
+#if LILTOON_DEPTH_WRITEBACK_MSAA_SAMPLE_COUNT > 1
+	if (TemporalIntegration != 0u) return lilDepthTextureMS.Load(PixelPosition, 0);
+	float DeviceDepth = FarDepthValue;
+	[unroll]
+	for (uint SampleIndex = 0u; SampleIndex < LILTOON_DEPTH_WRITEBACK_MSAA_SAMPLE_COUNT; ++SampleIndex)
+	{
+		DeviceDepth = NearestDeviceDepth(DeviceDepth, lilDepthTextureMS.Load(PixelPosition, SampleIndex));
+	}
+	return DeviceDepth;
+#else
+	return lilDepthTexture.Load(int3(PixelPosition, 0)).r;
+#endif
+}
+
+void MainPS(float4 SvPosition : SV_POSITION, out float OutDepth : SV_Depth)
+{
+	const float2 LilUV = ApplyScreenTransform(SvPosition.xy, SvPositionToLilTextureUV);
+	const float Coverage = Texture2DSample(lilColorTexture, lilColorSampler, LilUV).a;
+	clip(Coverage - CoverageThreshold);
+
+	OutDepth = Resolve_lilToonDepthForScene(LilUV);
+	// Only compatibility mode replaces MSAA sample-zero depth with center depth.
+#if LIL_TEMPORAL_AUXILIARY_DEPTH
+	if (TemporalIntegration != 0u)
+	{
+		const uint2 Pixel = Get_lilToon_DepthPixel(LilUV);
+		const float ReplayDepth = TemporalRasterDepth.Load(int3(Pixel, 0));
+		if (TemporalVelocity.Load(int3(Pixel, 0)).x > 0.0f &&
+			abs(ReplayDepth - OutDepth) <= max(abs(OutDepth) * 8.0e-7f, 2.0e-7f))
+			OutDepth = TemporalSurfaceDepth.Load(int3(Pixel, 0));
+	}
+#endif
+}

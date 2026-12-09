@@ -1,0 +1,177 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+
+Texture2D lilMainTex;
+SamplerState lilMainTexSampler;
+
+float4 lilMainLightDirectionAndCutoff;
+float4 lilMainDirectLightColor;
+float4 lilRenderStateControls2;
+float4 lilRenderStateControls3;
+
+#include "/Plugin/lilToonUE/Private/lilToonMaterialUniform.ush"
+#undef lilMainLightDirectionAndCutoff
+#undef lilMainDirectLightColor
+#undef lilRenderStateControls2
+#undef lilRenderStateControls3
+
+#include "/Plugin/lilToonUE/Private/lilToonVertexFactoryUV.ush"
+#include "/Plugin/lilToonUE/Private/lilToonVertexFactoryTangent.ush"
+#include "/Plugin/lilToonUE/Private/lilToonInterpolatorSemantics.ush"
+#include "/Plugin/lilToonUE/Private/lilToonCoordinateSpaces.ush"
+
+struct FlilToonFakeShadowVSToPS
+{
+	INVARIANT_OUTPUT float4 Position : SV_POSITION;
+	FVertexFactoryInterpolantsVSToPS Interps;
+};
+
+#define FlilToonFakeShadowVSOutput FlilToonFakeShadowVSToPS
+#define VertexFactoryGetInterpolants VertexFactoryGetInterpolantsVSToPS
+
+#include "/Plugin/lilToonUE/Private/lilToonPassCommon.ush"
+#define LIL_ENVIRONMENT_SKY_ONLY 1
+#include "/Plugin/lilToonUE/Private/lilToonEnvironmentLighting.ush"
+
+float3 SafeNormalize_lilToon(float3 Value, float3 Fallback)
+{
+	return dot(Value, Value) > 1.0e-8f ? normalize(Value) : Fallback;
+}
+
+float4 Apply_lilToon_ClippingCanceller(float4 ClipPosition)
+{
+	const bool bZClipEnabled = lilRenderStateControls2.y > 0.5f;
+	const bool bShouldCancelNearClip = lilRenderStateControls2.x > 0.5f || !bZClipEnabled;
+	const float NearPlaneCm = max(ResolvedView.NearPlane, 0.0f);
+	if (bShouldCancelNearClip && ClipPosition.w > 0.0f && NearPlaneCm <= 10.0f && ClipPosition.w < NearPlaneCm * 1.01f)
+	{
+		ClipPosition.z = ClipPosition.z * 0.0001f + ClipPosition.w * 0.999f;
+	}
+	return ClipPosition;
+}
+
+// lil_pass_forward_fakeshadow.hlsl transforms _FakeShadowVector by
+// (float3x3)LIL_MATRIX_M, scale included. Uniform scale only changes the
+// length, so it keeps the rotated value bit for bit.
+float3 Transform_lilToon_LocalDirectionWS(FVertexFactoryInterpolantsVSToPS Interps, float3 LocalDirection)
+{
+	const uint PrimitiveId = VertexFactoryGetPrimitiveId(Interps);
+	const FPrimitiveSceneData PrimitiveData = GetPrimitiveData(PrimitiveId);
+	const float3 InvScale = PrimitiveData.InvNonUniformScale;
+	const float3 DirectionWS = InvScale.x == InvScale.y && InvScale.y == InvScale.z
+		? RotateLocalToWorld(LocalDirection, PrimitiveData.LocalToWorld, InvScale)
+		: mul(LocalDirection, DFToFloat3x3(PrimitiveData.LocalToWorld));
+	return SafeNormalize_lilToon(DirectionWS, float3(0.0f, 0.0f, 1.0f));
+}
+
+#if VERTEXSHADER
+void MainVS(
+	FVertexFactoryInput Input,
+	out FlilToonFakeShadowVSOutput Output
+#if USE_GLOBAL_CLIP_PLANE
+	, out float OutGlobalClipPlaneDistance : SV_ClipDistance
+#endif
+	, out FStereoVSOutput StereoOutput)
+{
+	StereoSetupVF(Input, StereoOutput);
+
+	FVertexFactoryIntermediates VFIntermediates = GetVertexFactoryIntermediates(Input);
+	float4 WorldPos = VertexFactoryGetWorldPosition(Input, VFIntermediates);
+
+	half3x3 TangentToLocal = VertexFactoryGetTangentToLocal(Input, VFIntermediates);
+	FMaterialVertexParameters VertexParameters = GetMaterialVertexParameters(Input, VFIntermediates, WorldPos.xyz, TangentToLocal);
+
+	WorldPos.xyz += GetMaterialWorldPositionOffset(VertexParameters);
+	ApplyMaterialFirstPersonTransform(VertexParameters, WorldPos.xyz);
+	// lil_pass_forward_fakeshadow.hlsl only shifts toward the light: no AudioLink
+	// vertex motion and no UDIM Discard (vertex or pixel).
+
+	float4 RasterizedWorldPosition = VertexFactoryGetRasterizedWorldPosition(Input, VFIntermediates, WorldPos);
+	Output.Interps = VertexFactoryGetInterpolants(Input, VFIntermediates, VertexParameters);
+	Forward_lilToon_MeshUVs(Output.Interps, VertexParameters);
+	Apply_lilToon_UnityTangentToWorld(Output.Interps, VFIntermediates, TangentToLocal);
+
+	const float3 MainLightDirectionWS = Resolve_lilToon_FakeShadowEnvironmentDirection(
+		lilMainLightDirectionAndCutoff.xyz, lilMainDirectLightColor.rgb);
+	const float3 FakeVectorUnityObject = lilFakeShadowVector.xyz;
+	const float FakeVectorLength = length(FakeVectorUnityObject);
+	const float3 FakeVectorLocal = Convert_lilToon_UnityObjectDirectionToUnrealLocal(FakeVectorUnityObject);
+	const float3 FakeVectorWS = FakeVectorLength > 1.0e-5f
+		? Transform_lilToon_LocalDirectionWS(Output.Interps, FakeVectorLocal)
+		: 0.0f.xxx;
+	// lil_pass_forward_fakeshadow.hlsl: HDRP derives its direction entirely
+	// from lighting/SH; the object-space xyz override is a BRP/URP branch.
+	const float3 ShiftDirectionWS = Is_lilToon_HDRPPipeline()
+		? MainLightDirectionWS
+		: SafeNormalize_lilToon(
+			MainLightDirectionWS + FakeVectorLength * FakeVectorWS,
+			MainLightDirectionWS);
+
+	const float4 LightShift = mul(
+		float4(ShiftDirectionWS * lilFakeShadowVector.w * 100.0f, 0.0f),
+		ResolvedView.TranslatedWorldToClip);
+	Output.Position = INVARIANT(Apply_lilToon_ClippingCanceller(
+		Project_lilToon_UnjitteredClip(RasterizedWorldPosition) - LightShift));
+
+#if USE_GLOBAL_CLIP_PLANE
+	OutGlobalClipPlaneDistance = dot(ResolvedView.GlobalClippingPlane, float4(WorldPos.xyz, 1.0f));
+#endif
+}
+#endif
+
+#if PIXELSHADER
+#if LIL_ATTENUATION_EXPORT
+Texture2D<float> lilSceneShadowRawTexture;
+#define lilSceneShadowFilteredTexture lilSceneShadowRawTexture
+#define lilSceneShadowEngineSpotTexture lilSceneShadowRawTexture
+TextureCube lilSceneShadowEngineCubeTexture;
+static const float4 lilSceneShadowControls = 0;
+static const float4 lilSceneShadowBackendControls = 0;
+#include "/Plugin/lilToonUE/Private/lilToonShadowMap.ush"
+#include "/Plugin/lilToonUE/Private/lilToonShadowAttenuation.ush"
+#endif
+void MainPS(
+	in INPUT_POSITION_QUALIFIERS float4 SvPosition : SV_Position,
+	FVertexFactoryInterpolantsVSToPS Input,
+	in FStereoPSInput StereoInput,
+	out float4 OutColor : SV_Target0)
+{
+	StereoSetupPS(StereoInput);
+
+	// lil_pass_forward_fakeshadow.hlsl returns _MainTex * _Color and never
+	// clips: ID Mask, UDIM Discard, Dissolve, AlphaMask, Distance Fade and
+	// Dither are not evaluated. Alpha reaches only the blend state, which by
+	// default (DstColor Zero) ignores it.
+#if LIL_ATTENUATION_EXPORT
+    OutColor = Evaluate_lilToon_ExportFragment(SvPosition).xxxx;
+    return;
+#endif
+	const float2 UV = Calc_lilToon_MainUV(Get_lilToon_UV(Input, 0));
+	const float3 TranslatedWorldPosition = Get_lilToon_PixelTranslatedWorldPosition(SvPosition);
+	const float4 FakeShadowColor = lilFakeShadowColor;
+	const float4 MainColor = Sample_lilToon_ColorTexture(lilMainTex, LIL_TEXTURE_SLOT_lilMainTex, lilMainTexSampler, UV) * FakeShadowColor;
+	const float Alpha = MainColor.a;
+	if (Is_lilToon_HDRPPipeline())
+	{
+		// HDRP's LIL_APPLY_FOG_COLOR is its atmospheric scattering, which ignores the fog colour.
+		OutColor = float4(Apply_lilToon_PipelineFog(Prepare_lilToon_FinalSourceFactor(MainColor.rgb),
+			TranslatedWorldPosition, GetEyeIndex(StereoInput), Alpha, false), saturate(Alpha));
+	}
+	else
+	{
+		// lil_pass_forward_fakeshadow.hlsl fogs toward float4(1,1,1,1), the identity of the
+		// default DstColor Zero blend. The color target holds display-referred colors in every
+		// composite mode, so the factor and its fog are Unity's own. Explicit Unity captures
+		// carry no UE fog.
+		const float FogTransmittance = lilReferenceTargetControls.x > 0.5f
+			? 1.0f
+			: Calculate_lilToon_PipelineFog(TranslatedWorldPosition, GetEyeIndex(StereoInput)).a;
+		OutColor = float4(lerp(1.0f.xxx, Prepare_lilToon_FinalSourceFactor(MainColor.rgb), FogTransmittance), saturate(Alpha));
+	}
+	if (lilEnvironmentControls.w > 0.5f)
+		OutColor.rgb = lilEnvironmentControls.w > 1.5f ? Get_lilToon_ReflectionSourceColor(LIL_REFLECTION_SOURCE_OFF, 0.0f)
+			: Get_lilToon_EnvironmentSourceColor(lilEnvironmentControls.x > 0.5f ? 0u : 3u);
+}
+#endif

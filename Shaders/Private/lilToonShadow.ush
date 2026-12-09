@@ -1,0 +1,80 @@
+#pragma once
+#include "/Plugin/lilToonUE/Private/lilToonShadowMap.ush"
+
+// Shared high-quality scene-shadow sampling used by Base and Outline. Ray
+// generation and filtering happen once per receiver pixel; material passes only
+// consume the result, so ray cost is independent of material/light count.
+
+bool Is_lilToon_RayTracedSoftShadowActive()
+{
+#if LIL_INLINE_RT_SHADOW
+	// As for the shadow map: this permutation never runs with the filtered ray traced backend.
+	return false;
+#else
+	return abs(lilSceneShadowBackendControls.y - 3.0f) < 0.25f;
+#endif
+}
+
+// ScreenSpace / InlineRayTracing gate for the main light. W carries the main
+// light's lighting channels only when it casts shadows (Cast Shadows, Cast
+// Dynamic Shadows, Dynamic Shadows show flag; Cast Ray Traced Shadows for the
+// inline ray query); Z is the receiver's channels. ShadowMap and RayTracedSoft
+// apply the same rule when they select their lights.
+bool Does_lilToon_MainLightCastSceneShadow()
+{
+	return (((uint)round(lilSceneShadowBackendControls.w)) &
+		((uint)round(lilSceneShadowBackendControls.z))) != 0u;
+}
+
+float2 Project_lilToon_TranslatedWorldToShadowUV(float3 TranslatedWorldPosition)
+{
+	const float4 ClipPosition = mul(float4(TranslatedWorldPosition, 1.0f), ResolvedView.TranslatedWorldToClip);
+	if (ClipPosition.w <= 1.0e-6f)
+	{
+		return float2(-1.0f, -1.0f);
+	}
+
+	const float2 NDC = ClipPosition.xy / ClipPosition.w;
+	const float2 ViewportUV = NDC * float2(0.5f, -0.5f) + 0.5f.xx;
+	if (any(ViewportUV < 0.0f.xx) || any(ViewportUV > 1.0f.xx))
+	{
+		return float2(-1.0f, -1.0f);
+	}
+
+	return ViewportUV * lilSceneShadowUVFromViewportUV.xy + lilSceneShadowUVFromViewportUV.zw;
+}
+
+float2 Sample_lilToon_RayTracedSoftShadowData(Texture2D ShadowTexture, float3 ReceiverTranslatedWorldPosition)
+{
+	const float2 ShadowUV = Project_lilToon_TranslatedWorldToShadowUV(ReceiverTranslatedWorldPosition);
+	if (any(ShadowUV < 0.0f.xx) || any(ShadowUV > 1.0f.xx))
+	{
+		return float2(1.0f, -2.0f);
+	}
+	return ShadowTexture.SampleLevel(lilSceneShadowSampler, ShadowUV, 0.0f).rg;
+}
+
+// Debug views of the ray traced soft textures. Outside that backend the slots hold another
+// backend's texture or a white dummy; report the dummy's value without reading them.
+float2 Sample_lilToon_RayTracedSoftShadowDebugData(Texture2D ShadowTexture, float3 ReceiverTranslatedWorldPosition)
+{
+	if (!Is_lilToon_RayTracedSoftShadowActive())
+	{
+		return float2(1.0f, 1.0f);
+	}
+	return Sample_lilToon_RayTracedSoftShadowData(ShadowTexture, ReceiverTranslatedWorldPosition);
+}
+
+float Evaluate_lilToon_RayTracedSoftShadowVisibility(float3 ReceiverTranslatedWorldPosition, float MaterialReceive)
+{
+	const float ReceiveStrength = saturate(lilSceneShadowControls.x * MaterialReceive);
+	if (ReceiveStrength <= 0.0f || !Is_lilToon_RayTracedSoftShadowActive())
+	{
+		return 1.0f;
+	}
+
+	const float Visibility = saturate(Sample_lilToon_RayTracedSoftShadowData(
+		lilSceneShadowFilteredTexture,
+		ReceiverTranslatedWorldPosition).x);
+	return lerp(1.0f, Visibility, ReceiveStrength);
+}

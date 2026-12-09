@@ -1,0 +1,63 @@
+// Pure compatibility operations with no pass or resource dependencies.
+#ifndef LILTOON_PIPELINE_MATH_INCLUDED
+#define LILTOON_PIPELINE_MATH_INCLUDED
+
+static const uint LIL_PIPELINE_BUILTIN = 0u;
+static const uint LIL_PIPELINE_URP = 1u;
+static const uint LIL_PIPELINE_HDRP = 2u;
+
+float Get_lilToon_PipelineDirectScale(float4 Controls)
+{
+	return Controls.w > 0.5f && Controls.x < 1.5f ? max(Controls.y, 0.0f) : 1.0f;
+}
+
+float Get_lilToon_PipelineRadianceScale(float4 Controls)
+{
+	// A white Lambertian surface under ReferenceLux has radiance ReferenceLux/PI.
+	// Packed UE SH already evaluates E/PI; this is a unit conversion, not another convolution.
+	return Controls.w > 0.5f && Controls.x < 1.5f ? 3.14159265358979323846f * max(Controls.y, 0.0f) : 1.0f;
+}
+
+float3 Prepare_lilToon_PipelineMainLight(float3 Color, float BeforeExposureLimit, float4 Controls)
+{
+	return Controls.x > 1.5f
+		? min(Color, max(BeforeExposureLimit, 0.0f)) * max(Controls.z, 0.0f)
+		: Color;
+}
+
+float3 Correct_lilToon_BuiltInAdditionalLight(float3 SourceColor, float Visibility,
+	float LightMaxLimit, float MonochromeLighting, float AsUnlit)
+{
+	// BRP LIL_GET_MAINLIGHT (ForwardAdd): attenuate in the source color space
+	// before the per-channel limit. In gamma projects, visibility must not be
+	// folded into the linear input before its source color-space conversion.
+	float3 Color = min(SourceColor * Visibility, LightMaxLimit);
+	const float Monochrome = dot(Color, (1.0f / 3.0f).xxx);
+	Color = lerp(Color, Monochrome.xxx, saturate(MonochromeLighting));
+	return lerp(Color, 0.0f.xxx, saturate(AsUnlit));
+}
+
+float Evaluate_lilToon_PhysicalDistanceAttenuation(float DistanceSquaredCm, float InvRadiusCm,
+	float InverseSquared, float FalloffExponent)
+{
+	const float RadiusDistanceSquared = DistanceSquaredCm * InvRadiusCm * InvRadiusCm;
+	if (InverseSquared > 0.5f)
+	{
+		const float Window = saturate(1.0f - RadiusDistanceSquared * RadiusDistanceSquared);
+		// The CPU adapter converts cd * 100^2 proxy colors to candela once.
+		return Window * Window / (DistanceSquaredCm * 0.0001f + 0.0001f);
+	}
+	return pow(saturate(1.0f - RadiusDistanceSquared), max(FalloffExponent, 0.0f));
+}
+
+// Shadow-ray length from the receiver along Direction to the rectangle's plane,
+// bounded by the farthest corner.
+float Get_lilToon_RectLightRayDistance(float3 ToLight, float3 Forward,
+	float4 RightAndHalfWidth, float4 UpAndHalfHeight, float3 Direction)
+{
+	const float FarthestCorner = length(ToLight) + length(float2(RightAndHalfWidth.w, UpAndHalfHeight.w));
+	const float PlaneDistance = -dot(ToLight, Forward);
+	return min(PlaneDistance / max(-dot(Direction, Forward), 1.0e-4f), FarthestCorner);
+}
+
+#endif

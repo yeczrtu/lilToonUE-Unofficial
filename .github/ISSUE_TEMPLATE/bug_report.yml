@@ -1,0 +1,108 @@
+name: 不具合の報告 / Bug report
+description: lilToonUE-Unofficial の不具合を報告します / Report a bug in lilToonUE-Unofficial
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        lilToon の作者（lilxyzw 氏）とは無関係の非公式プロジェクトです。この不具合を本家 lilToon へ報告しないでください。
+        使い方は [ドキュメントサイト](https://liltoonue-docs.pages.dev/) を参照してください。有償のモデルやアセットなど、再配布できないデータは添付しないでください。
+
+        This is an unofficial project with no affiliation to lilToon's author (lilxyzw). Do not report this bug to the lilToon project.
+        See the [documentation site](https://liltoonue-docs.pages.dev/) (Japanese) for usage. Do not attach data that may not be redistributed, such as paid models or assets.
+  - type: input
+    id: ue-version
+    attributes:
+      label: UE バージョン / UE version
+      placeholder: "5.8.4"
+    validations:
+      required: true
+  - type: input
+    id: plugin-version
+    attributes:
+      label: プラグインのバージョン / Plugin version
+      description: Edit > Plugins に表示されるバージョン、またはソースのコミット / The version shown under Edit > Plugins, or the source commit
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: 導入方法 / Installation
+      options:
+        - Releases の ZIP / Release ZIP
+        - ソースからビルド / Built from source
+    validations:
+      required: true
+  - type: dropdown
+    id: graphics-api
+    attributes:
+      label: 描画 API / Graphics API
+      options:
+        - DirectX 12 (SM6)
+        - DirectX 11 (SM5)
+        - Vulkan (Android)
+        - その他 / Other
+    validations:
+      required: true
+  - type: dropdown
+    id: render-path
+    attributes:
+      label: Render Path
+      description: "`lilToonSkeletalMeshComponent` の Render Path / Render Path on `lilToonSkeletalMeshComponent`"
+      options:
+        - Dedicated Reference Color
+        - UE Standard Fallback
+        - わからない / Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: composite-mode
+    attributes:
+      label: Composite Mode
+      description: Project Settings > Plugins > lilToon Renderer > Composite Mode
+      options:
+        - Scene Integrated
+        - Reference Color
+        - わからない / Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 起きたこと / What happened
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現手順 / Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待した結果 / Expected result
+      description: Unity の lilToon での見た目と比べている場合は、その違いも書いてください / If you are comparing with lilToon in Unity, describe the difference
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: スクリーンショット・ログ / Screenshots and logs
+      description: スクリーンショットや Output Log の該当部分を貼ってください / Paste screenshots or the relevant part of the Output Log
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: 確認 / Confirmation
+      options:
+        - label: 本家 lilToon ではなく、このプラグインの不具合として報告しています / I am reporting this as a bug in this plugin, not in lilToon
+          required: true
+        - label: 再配布できないデータを添付していません / I have not attached data that may not be redistributed
+          required: true
+        - label: 既存の Issue に同じ報告がないことを確認しました / I searched existing issues for the same report
+          required: true

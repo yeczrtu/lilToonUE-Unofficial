@@ -1,0 +1,20 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+Texture2D SourceColor;
+SamplerState SourceSampler;
+FScreenTransform SvPositionToSourceUV;
+uint DisplaySRGB;
+
+float4 MainPS(float4 Position : SV_Position) : SV_Target0
+{
+	float4 Color = SourceColor.SampleLevel(SourceSampler, ApplyScreenTransform(Position.xy, SvPositionToSourceUV), 0);
+	if (DisplaySRGB != 0u)
+	{
+		// The lilToon color target holds display-referred colors in both composite modes.
+		const float3 StraightColor = Color.a > 1.0e-5f ? Color.rgb / Color.a : 0.0f.xxx;
+		Color.rgb = LinearToSrgb(saturate(StraightColor)) * Color.a;
+	}
+	return Color;
+}

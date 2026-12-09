@@ -1,0 +1,154 @@
+#ifndef LILTOON_PIPELINE_FOG_INCLUDED
+#define LILTOON_PIPELINE_FOG_INCLUDED
+#if PIXELSHADER
+// UE adapter: analytical height fog plus current-frame volumetric scattering.
+// Unity's fog/color-pyramid resources are not present in a UE render graph.
+// Engine bindings stay disabled: our adapter selects direct mono or atlas stereo.
+#undef PERMUTATION_SUPPORT_FOG_INSCATTERING_TEXTURE
+#define PERMUTATION_SUPPORT_FOG_INSCATTERING_TEXTURE 0
+#undef PERMUTATION_SUPPORT_VOLUMETRIC_FOG
+#define PERMUTATION_SUPPORT_VOLUMETRIC_FOG 0
+#undef SUPPORTS_SKYLIGHTCAPTURE_AFFECTS_HEIGHTFOGINSCATTERING
+#define SUPPORTS_SKYLIGHTCAPTURE_AFFECTS_HEIGHTFOGINSCATTERING 0
+#define FogStruct lilToonPipelineOutput.Shared.Fog
+#define OpaqueBasePass lilToonPipelineOutput
+#define TranslucentBasePass lilToonPipelineOutput
+#if LIL_PIPELINE_FOG_USE_ATLAS && FEATURE_LEVEL > FEATURE_LEVEL_ES3_1
+// Include the engine declaration first, then redirect only fog's call site.
+#include "/Engine/Private/SkyAtmosphereCommon.ush"
+float3 Get_lilToon_FogSkyColor(uint EyeIndex)
+{
+    return lilToonEnvironment.Atlas.Load(int3(7, EyeIndex != 0u ? 1 : 0, 0)).rgb;
+}
+#define GetViewDistanceSkyLightColor() Get_lilToon_FogSkyColor(EyeIndex)
+#endif
+#include "/Engine/Private/HeightFogCommon.ush"
+#if LIL_PIPELINE_FOG_USE_ATLAS && FEATURE_LEVEL > FEATURE_LEVEL_ES3_1
+#undef GetViewDistanceSkyLightColor
+#endif
+#undef TranslucentBasePass
+#undef OpaqueBasePass
+#undef FogStruct
+#ifdef FogStructISR
+#undef FogStructISR
+#endif
+
+#if FEATURE_LEVEL > FEATURE_LEVEL_ES3_1
+#include "/Plugin/lilToonUE/Private/lilToonEnvironmentAtlasSampling.ush"
+#if LIL_REFRACTION || LIL_REFRACTION_BLUR2
+// Refraction already uses all 16 SM5 samplers. Its scene-color sampler is
+// trilinear clamp, identical to bilinear clamp at the atlas's explicit mip 0.
+#define LIL_FOG_VOLUME_SAMPLER lilSceneColorSampler
+#else
+#define LIL_FOG_VOLUME_SAMPLER lilToonEnvironment.HistorySampler
+#endif
+#endif
+
+// Fog of one view along the camera ray to a receiver, as inscattered light (rgb)
+// and transmittance (a). Near the camera it comes from the volumetric fog grid; the
+// analytical height fog covers only the distance beyond it.
+float4 Calculate_lilToon_PipelineFog(float3 Position, uint EyeIndex)
+{
+    // Views that show no exponential fog (outside reflection captures) see none.
+    const bool bFogShown = ResolvedView.RenderingReflectionCaptureMask != 0.0f ||
+        IsExponentialFogRenderedInMain(ResolvedView.EnvironmentComponentsFlags);
+    if (!bFogShown) return float4(0, 0, 0, 1);
+
+    const float3 CameraRay = Position - ResolvedView.TranslatedWorldCameraOrigin;
+    // Ray distance the volume grid already accounts for, removed from the height fog.
+    float GridRayLength = 0.0f;
+    float3 GridInscatter = 0.0f.xxx;
+    float GridTransmittance = 1.0f;
+    bool bInsideGrid = false;
+#if FEATURE_LEVEL > FEATURE_LEVEL_ES3_1
+    #define LIL_FOG_VALUE(Member) (EyeIndex != 0u ? lilToonEnvironment.EyeISR.Fog.Member : lilToonEnvironment.Eye.Fog.Member)
+    [branch] if (LIL_FOG_VALUE(Enabled) > 0.0f)
+    {
+        const float4 Clip = mul(float4(Position, 1.0f), LIL_FOG_VALUE(TranslatedWorldToClip));
+        if (all(isfinite(Clip)) && Clip.w > 0.0f)
+        {
+            bInsideGrid = true;
+            // The grid ends at a view depth; along this ray that depth is reached after
+            // MaxDistance / cos(angle to the view direction).
+            const float3 RayDirection = CameraRay * rsqrt(max(dot(CameraRay, CameraRay), 1.0e-8f));
+            const float ForwardCosine = dot(RayDirection, ResolvedView.ViewForward);
+            GridRayLength = ForwardCosine > FLT_EPSILON ? LIL_FOG_VALUE(MaxDistance) / ForwardCosine : 0.0f;
+            // Depth slices are spaced logarithmically from the start distance on. In
+            // front of it, and where the slice mapping is undefined, the grid adds no
+            // fog, but its range is still not given to the height fog.
+            const float SliceArgument = Clip.w * LIL_FOG_VALUE(GridZParams).x + LIL_FOG_VALUE(GridZParams).y;
+            [branch] if (Clip.w > LIL_FOG_VALUE(StartDistance) && SliceArgument > 0.0f)
+            {
+                const float2 ScreenUV = Clip.xy / Clip.w * float2(0.5f, -0.5f) + 0.5f;
+                const float3 GridUV = float3(
+                    min(ScreenUV * LIL_FOG_VALUE(ScreenToResourceUV), LIL_FOG_VALUE(UVMax)),
+                    min(log2(SliceArgument) * LIL_FOG_VALUE(GridZParams).z * LIL_FOG_VALUE(InvGridSizeZ), 1.0f));
+                float4 Integrated;
+                [branch] if (lilToonEnvironment.DirectFogEnabled != 0u)
+                {
+                    // Linear spatial filtering also interpolates Texture3D's Z
+                    // axis. Explicit mip 0 lets us share the existing sampler.
+                    Integrated = lilToonEnvironment.DirectFogVolume.SampleLevel(LIL_FOG_VOLUME_SAMPLER, GridUV, 0);
+                }
+                else
+                {
+                    Integrated = Sample_lilToon_FogVolume(
+                        lilToonEnvironment.Atlas, LIL_FOG_VOLUME_SAMPLER, lilToonEnvironment.AtlasInvSize,
+                        GridUV, LIL_FOG_VALUE(TextureSize), LIL_FOG_VALUE(AtlasOrigin), LIL_FOG_VALUE(TilesPerRow));
+                }
+                // The integrated grid is stored pre-exposed and already fades in near
+                // its start; only the exposure is undone here.
+                GridInscatter = Integrated.rgb * LIL_FOG_VALUE(OneOverPreExposure);
+                GridTransmittance = Integrated.a;
+            }
+        }
+    }
+    #undef LIL_FOG_VALUE
+#endif
+    // The engine's analytical height fog beyond the grid (all of the ray without one).
+    // Evaluated once, which also avoids duplicate inlining in FXC.
+    float4 Height = GetExponentialHeightFog(CameraRay, GridRayLength, EyeIndex, ResolvedView);
+#if SUPPORT_PRIMITIVE_ALPHA_HOLDOUT
+    // A fog holdout removes the fog's light but keeps its transmittance.
+    if (bInsideGrid && IsExponentialFogHoldout(ResolvedView.EnvironmentComponentsFlags) && ResolvedView.bPrimitiveAlphaHoldoutEnabled)
+    {
+        GridInscatter = 0.0f.xxx;
+        Height.rgb = 0.0f.xxx;
+    }
+#endif
+    // The grid segment lies in front of the height fog segment: light from the far
+    // segment is attenuated by the near one, and the transmittances multiply.
+    return float4(GridInscatter + GridTransmittance * Height.rgb, GridTransmittance * Height.a);
+}
+#undef LIL_FOG_VOLUME_SAMPLER
+
+float3 Apply_lilToon_PipelineFog(float3 PreparedColor, float3 Position, uint EyeIndex, float Coverage, bool Premultiplied)
+{
+    // Explicit Unity captures already provide their original fog varying.
+    if (lilReferenceTargetControls.x > 0.5f) return PreparedColor;
+    const float4 Fog = Calculate_lilToon_PipelineFog(Position, EyeIndex);
+    float3 FogColor = Normalize_lilToon_PipelineRadiance(Fog.rgb) * (Is_lilToon_HDRPPipeline() ? max(lilPipelineControls.z, 0.0f) : 1.0f);
+    if (bTonemapCompPreTonemapOutput != 0u)
+    {
+        // Scene Integrated: the color target holds display-referred colors that the composite
+        // takes through the inverse of UE's tone curve. Mix toward the fog's color brought into
+        // that target, so that full fog composites to the scene's own fog.
+        // A branch, not a select: without fog the conversion (a film LUT read) does not run.
+        const float Opacity = 1.0f - Fog.a;
+        FogColor = 0.0f.xxx;
+        [branch] if (Opacity > 1.0e-4f)
+            FogColor = Convert_lilToon_SceneColorToTarget(Fog.rgb * (TonemapCompPreExposure / Opacity)) * Opacity;
+    }
+#if LIL_GEM
+    // BRP/URP Gem FORWARD fogs toward black (fogColor = 0); PRE writes black.
+    // HDRP's atmospheric-scattering macro ignores the supplied black fog color.
+    if (!Is_lilToon_HDRPPipeline()) FogColor = 0.0f.xxx;
+#endif
+#if LIL_REFRACTION || LIL_REFRACTION_BLUR2
+    // Refraction is LIL_RENDER 2: LIL_APPLY_FOG_BASE weights the fog color by fd.col.a.
+    Premultiplied = true;
+#endif
+    return PreparedColor * Fog.a + FogColor * (Premultiplied ? saturate(Coverage) : 1.0f);
+}
+#endif
+#endif

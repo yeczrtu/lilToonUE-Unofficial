@@ -1,0 +1,10 @@
+// lilToon origin: Assets/lilToon/Shader/Includes/lil_common.hlsl
+// UE port note: The include order mirrors lil_common.hlsl: input, then shared functions.
+#ifndef LIL_COMMON_INCLUDED
+#define LIL_COMMON_INCLUDED
+
+#include "/Plugin/lilToonUE/Private/lil_common_input.ush"
+#include "/Plugin/lilToonUE/Private/lilToonVertexFactoryUV.ush"
+#include "/Plugin/lilToonUE/Private/lil_common_functions.ush"
+
+#endif // LIL_COMMON_INCLUDED

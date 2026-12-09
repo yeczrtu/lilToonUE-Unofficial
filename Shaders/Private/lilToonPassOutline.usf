@@ -1,0 +1,1436 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+
+#ifndef LIL_INLINE_RT_SHADOW
+#define LIL_INLINE_RT_SHADOW 0
+#endif
+#ifndef LIL_OPAQUE_COVERAGE
+#define LIL_OPAQUE_COVERAGE 0
+#endif
+#ifndef LIL_UE_SHADER_PROFILE
+#define LIL_UE_SHADER_PROFILE 0
+#endif
+
+#ifndef LIL_OUTLINE_DELETE_MESH_CLIP
+#define LIL_OUTLINE_DELETE_MESH_CLIP 0
+#endif
+
+#if LIL_INLINE_RT_SHADOW
+#include "/Engine/Private/RayTracing/RayTracingCommon.ush"
+// Shadow rays see what the engine's own shadow rays see. UE 5.8 keeps thin geometry (hair) on a bit of its
+// own; UE 5.9 folds it into RAY_TRACING_MASK_SHADOW.
+#ifndef LIL_RAY_TRACING_MASK_SCENE_SHADOW
+#ifdef RAY_TRACING_MASK_THIN_SHADOW
+#define LIL_RAY_TRACING_MASK_SCENE_SHADOW (RAY_TRACING_MASK_SHADOW | RAY_TRACING_MASK_THIN_SHADOW)
+#else
+#define LIL_RAY_TRACING_MASK_SCENE_SHADOW RAY_TRACING_MASK_SHADOW
+#endif
+#endif
+RaytracingAccelerationStructure lilRayTracingScene;
+#endif
+
+float lilAlphaToCoverage;
+Texture2D lilSceneDepthTexture;
+Texture2D lilSceneShadowRawTexture;
+Texture2D lilSceneShadowFilteredTexture;
+Texture2D lilSceneShadowEngineSpotTexture;
+TextureCube lilSceneShadowEngineCubeTexture;
+SamplerState lilSceneShadowSampler;
+SamplerState lilSceneDepthSampler;
+float4 lilSceneDepthUVFromViewportUV;
+Texture2D lilMainTex;
+SamplerState lilMainTexSampler;
+Texture2D lilOutlineWidthMask;
+SamplerState lilOutlineWidthMaskSampler;
+Texture2D lilOutlineVectorTex;
+Texture2D lilOutlineColorTex;
+Texture2D lilDissolveMask;
+Texture2D lilDissolveNoiseMask;
+Texture2D lilAlphaMask;
+Texture2D lilDitherTex;
+SamplerState lilDitherTexSampler;
+Texture2D lilAudioLinkTexture;
+Texture2D lilAudioLinkMask;
+Texture2D lilAudioLinkLocalMap;
+SamplerState lilAudioLinkTextureSampler;
+SamplerState lilAudioLinkMaskSampler;
+SamplerState lilAudioLinkLocalMapSampler;
+
+#define lilOutlineVectorTexSampler lilMainTexSampler
+#define lilOutlineColorTexSampler lilMainTexSampler
+#define lilDissolveMaskSampler lilMainTexSampler
+#define lilDissolveNoiseMaskSampler lilMainTexSampler
+#define lilAlphaMaskSampler lilMainTexSampler
+float4 lilMainLightColor;
+float4 lilMainDirectLightColor;
+float4 lilMainLightDirectionAndCutoff;
+float4 lilOutlineControls2;
+float4 lilRenderStateControls2;
+float4 lilRenderStateControls3;
+float4 lilLightControls;
+float4 lilSceneShadowControls;
+float4 lilSceneShadowBackendControls;
+float4 lilSceneShadowUVFromViewportUV;
+
+#include "/Plugin/lilToonUE/Private/lilToonMaterialUniform.ush"
+#undef lilMainLightColor
+#undef lilMainDirectLightColor
+#undef lilMainLightDirectionAndCutoff
+#undef lilOutlineControls2
+#undef lilRenderStateControls2
+#undef lilRenderStateControls3
+#undef lilLightControls
+
+#if PIXELSHADER
+#define lilOutlineAdditionalLightCount lilToonAdditionalLights.Count
+#define lilOutlineAdditionalLightPositionAndType lilToonAdditionalLights.PositionAndType
+#define lilOutlineAdditionalLightColorAndInvRadius lilToonAdditionalLights.ColorAndInvRadius
+#define lilOutlineAdditionalLightDirectionAndCone lilToonAdditionalLights.DirectionAndCone
+#define lilOutlineAdditionalLightSpotAngles lilToonAdditionalLights.SpotAngles
+#define lilOutlineAdditionalLightChannelMask lilToonAdditionalLights.LightingChannelMask
+static const uint lilToonMaxOutlineAdditionalLights = 32u;
+#endif
+
+#include "/Plugin/lilToonUE/Private/lilToonShadow.ush"
+
+#include "/Plugin/lilToonUE/Private/lilToonIDMask.ush"
+#include "/Plugin/lilToonUE/Private/lilToonVertexFactoryTangent.ush"
+#include "/Plugin/lilToonUE/Private/lilToonInterpolatorSemantics.ush"
+#include "/Plugin/lilToonUE/Private/lilToonIDMaskVertex.ush"
+
+#if SM5_PROFILE
+	#define LILTOON_OUTLINE_ORIGINAL_POSITION_SEMANTIC TEXCOORD12
+#else
+	#define LILTOON_OUTLINE_ORIGINAL_POSITION_SEMANTIC TEXCOORD13
+#endif
+
+struct FlilToonOutlineVSToPS
+{
+	INVARIANT_OUTPUT float4 Position : SV_POSITION;
+	FVertexFactoryInterpolantsVSToPS Interps;
+	float2 UV0 : TEXCOORD9;
+	float4 UnityObjectPositionAndDistance : LILTOON_UNITY_OBJECT_POSITION_SEMANTIC;
+#if LIL_TEMPORAL_OUTPUT
+	float4 TemporalCurrentClip : LIL_TEMPORAL_CURRENT;
+	float4 TemporalPreviousClip : LIL_TEMPORAL_PREVIOUS;
+#endif
+	float3 OriginalTranslatedWorldPosition : LILTOON_OUTLINE_ORIGINAL_POSITION_SEMANTIC;
+	// ID Mask slot: declared before the members pixel shaders do not read, so both stages pack it
+	// into the same register (lilToonIDMask.ush).
+	float4 lilIDMask : LILTOON_IDMASK_SEMANTIC;
+
+#if LIL_UE_TESSELLATION
+	float3 TessTranslatedWorldPosition : TEXCOORD8;
+#endif
+
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	float3 PixelPositionExcludingWPO : TEXCOORD7;
+#endif
+};
+
+#define FlilToonOutlineVSOutput FlilToonOutlineVSToPS
+#define VertexFactoryGetInterpolants VertexFactoryGetInterpolantsVSToPS
+
+#include "/Plugin/lilToonUE/Private/lilToonPassCommon.ush"
+#include "/Plugin/lilToonUE/Private/lilToonEnvironmentLighting.ush"
+
+float2 Calc_lilToon_MainUVVertex(float2 SurfaceUV)
+{
+	return Transform_lilToon_UV(SurfaceUV, lilMainTexST);
+}
+
+#include "/Plugin/lilToonUE/Private/lilToonCoordinateSpaces.ush"
+#include "/Plugin/lilToonUE/Private/lilToonAudioLinkVertex.ush"
+
+float3 SafeNormalize_lilToon(float3 Value, float3 Fallback)
+{
+	const float LengthSquared = dot(Value, Value);
+	return LengthSquared > 1.0e-8f ? Value * rsqrt(LengthSquared) : Fallback;
+}
+
+float Apply_lilToon_DistanceFadeAlphaOnly(
+	float Alpha,
+	float3 TranslatedWorldPosition,
+	float ObjectDistanceCm)
+{
+	if (lilDistanceFade.z <= 0.0f)
+	{
+		return Alpha;
+	}
+
+	const float3 ToCamera =
+		Get_lilToon_HeadOriginTranslatedWorld() - TranslatedWorldPosition;
+	const float DistanceValue = lilDistanceFadeControls.y > 0.5f ? ObjectDistanceCm : length(ToCamera);
+	const float Denominator = Get_lilToon_SignedSafeRange(lilDistanceFade.x, lilDistanceFade.y);
+	const float DistanceFade = saturate((DistanceValue - lilDistanceFade.x) / Denominator) * saturate(lilDistanceFade.z);
+	return lerp(Alpha, Alpha * saturate(lilDistanceFadeColor.a), saturate(DistanceFade));
+}
+
+float3 Apply_lilToon_OutlineDistanceFade(
+	float3 Color,
+	inout float Alpha,
+	float3 TranslatedWorldPosition,
+	float ObjectDistanceCm,
+	bool bTransparent,
+	out float OutDistanceFade)
+{
+	OutDistanceFade = 0.0f;
+	if (lilDistanceFade.z <= 0.0f)
+	{
+		return Color;
+	}
+
+	const float DistanceValue = lilDistanceFadeControls.y > 0.5f
+		? ObjectDistanceCm
+		: length(Get_lilToon_HeadOriginTranslatedWorld() - TranslatedWorldPosition);
+	const float Denominator = Get_lilToon_SignedSafeRange(
+		lilDistanceFade.x,
+		lilDistanceFade.y);
+	const float DistanceFade =
+		saturate((DistanceValue - lilDistanceFade.x) / Denominator) *
+		saturate(lilDistanceFade.z);
+	OutDistanceFade = DistanceFade;
+
+	// The outline branch never sets fd.origN (0 from lilInitFragData), so
+	// lilDistanceFade's rim term pow(saturate(1 - 0), power) is always 1.
+	const float3 FadeColor = lerp(
+		lilDistanceFadeColor.rgb,
+		lilDistanceFadeRimColor.rgb * Color,
+		saturate(lilDistanceFadeRimColor.a));
+
+	if (bTransparent)
+	{
+		Alpha = lerp(
+			Alpha,
+			Alpha * saturate(lilDistanceFadeColor.a),
+			DistanceFade);
+		return lerp(
+			Color,
+			FadeColor * lilDistanceFadeColor.a,
+			DistanceFade);
+	}
+
+	return lerp(Color, FadeColor, DistanceFade);
+}
+
+float3 Get_lilToon_CustomLightDirection(FVertexFactoryInterpolantsVSToPS Interps)
+{
+	const float3 UnityOverrideValue = lilLightDirectionOverride.xyz;
+	const float3 UnrealLocalOverrideValue =
+		Convert_lilToon_UnityObjectDirectionToUnrealLocal(UnityOverrideValue);
+	const float3 UnrealWorldOverrideValue =
+		Convert_lilToon_UnityWorldDirectionToUnrealWorld(UnityOverrideValue);
+	const float OverrideLength = length(UnityOverrideValue);
+	float3 OverrideWS = UnrealWorldOverrideValue;
+	if (lilLightDirectionOverride.w > 0.5f && OverrideLength > 1.0e-5f)
+	{
+		// lilGetCustomLightDirection: (float3x3)LIL_MATRIX_M, scale included. Uniform
+		// scale only changes the length, so it keeps the rotated value bit for bit.
+		const uint PrimitiveId = VertexFactoryGetPrimitiveId(Interps);
+		const FPrimitiveSceneData PrimitiveData = GetPrimitiveData(PrimitiveId);
+		const float3 InvScale = PrimitiveData.InvNonUniformScale;
+		const float3 DirectionWS = InvScale.x == InvScale.y && InvScale.y == InvScale.z
+			? RotateLocalToWorld(UnrealLocalOverrideValue, PrimitiveData.LocalToWorld, InvScale)
+			: mul(UnrealLocalOverrideValue, DFToFloat3x3(PrimitiveData.LocalToWorld));
+		OverrideWS = SafeNormalize_lilToon(DirectionWS, float3(0.0f, 0.0f, 1.0f)) * OverrideLength;
+	}
+	return OverrideWS;
+}
+
+float3 Apply_lilToon_LightDirectionOverride(float3 LightDirectionWS, FVertexFactoryInterpolantsVSToPS Interps)
+{
+	const float3 CombinedDirectionWS = LightDirectionWS + Get_lilToon_CustomLightDirection(Interps);
+	return dot(CombinedDirectionWS, CombinedDirectionWS) > 1.0e-8f ? normalize(CombinedDirectionWS) : LightDirectionWS;
+}
+
+float2 Get_lilToon_SceneDepthUVFromViewportUV(float2 ViewportUV)
+{
+	return ViewportUV * lilSceneDepthUVFromViewportUV.xy + lilSceneDepthUVFromViewportUV.zw;
+}
+
+float2 Project_lilToon_TranslatedWorldToBufferUV(float3 TranslatedWorldPosition, out float OutDeviceZ, out float OutSceneDepth)
+{
+	const float4 ClipPosition = mul(float4(TranslatedWorldPosition, 1.0f), ResolvedView.TranslatedWorldToClip);
+	if (ClipPosition.w <= 1.0e-6f)
+	{
+		OutDeviceZ = 0.0f;
+		OutSceneDepth = 0.0f;
+		return float2(-1.0f, -1.0f);
+	}
+
+	const float InvW = rcp(ClipPosition.w);
+	const float3 NDC = ClipPosition.xyz * InvW;
+	OutDeviceZ = NDC.z;
+	OutSceneDepth = ConvertFromDeviceZ(OutDeviceZ);
+	const float2 ViewportUV = NDC.xy * float2(0.5f, -0.5f) + float2(0.5f, 0.5f);
+	if (any(ViewportUV < float2(0.0f, 0.0f)) || any(ViewportUV > float2(1.0f, 1.0f)))
+	{
+		return float2(-1.0f, -1.0f);
+	}
+	return Get_lilToon_SceneDepthUVFromViewportUV(ViewportUV);
+}
+
+float Evaluate_lilToon_OutlineScreenSpaceSceneShadow(
+	float3 TranslatedWorldPosition,
+	float3 LightDirectionWS,
+	float MaxTraceDistance,
+	float ReceiveShadow)
+{
+	const float ReceiveStrength = saturate(lilSceneShadowControls.x * ReceiveShadow);
+	if (ReceiveStrength <= 0.0f)
+	{
+		return 1.0f;
+	}
+
+	const uint StepCount = min((uint)round(lilSceneShadowControls.w), 16u);
+	if (StepCount == 0u)
+	{
+		return 1.0f;
+	}
+
+	const float TraceDistance = min(
+		max(lilSceneShadowControls.y, 0.0f),
+		max(MaxTraceDistance, 0.0f));
+	const float DepthBias = max(lilSceneShadowControls.z, 0.0f);
+	const float MaxScreenSpaceRayDistance = min(TraceDistance, 200.0f);
+	if (MaxScreenSpaceRayDistance <= DepthBias)
+	{
+		return 1.0f;
+	}
+
+	const float3 RayDirectionWS = SafeNormalize_lilToon(LightDirectionWS, float3(0.0f, 0.0f, 1.0f));
+	const float ScreenSpaceTraceLength =
+		MaxScreenSpaceRayDistance - DepthBias;
+	const float ExpStepDenom = max(exp2((float)StepCount) - 1.0f, 1.0f);
+	float PrevRayDistance = DepthBias;
+	float Occlusion = 0.0f;
+	[loop]
+	for (uint StepIndex = 1u; StepIndex <= StepCount; ++StepIndex)
+	{
+		const float StepFraction = (exp2((float)StepIndex) - 1.0f) / ExpStepDenom;
+		const float RayDistance =
+			DepthBias + ScreenSpaceTraceLength * StepFraction;
+		const float LocalStepLength = max(RayDistance - PrevRayDistance, 0.25f);
+		PrevRayDistance = RayDistance;
+
+		const float3 RayTranslatedWorldPosition =
+			TranslatedWorldPosition + RayDirectionWS * RayDistance;
+		float RayDeviceZ = 0.0f;
+		float RaySceneDepth = 0.0f;
+		const float2 RayBufferUV = Project_lilToon_TranslatedWorldToBufferUV(
+			RayTranslatedWorldPosition,
+			RayDeviceZ,
+			RaySceneDepth);
+
+		if (RayDeviceZ < 0.0f || RayDeviceZ > 1.0f || any(RayBufferUV < float2(0.0f, 0.0f)) || any(RayBufferUV > float2(1.0f, 1.0f)))
+		{
+			continue;
+		}
+
+		const float SceneDeviceZ = lilSceneDepthTexture.SampleLevel(lilSceneDepthSampler, RayBufferUV, 0.0f).r;
+		const float SceneDepth = ConvertFromDeviceZ(SceneDeviceZ);
+		const float DepthDelta = RaySceneDepth - SceneDepth;
+		const float Hit = smoothstep(DepthBias, DepthBias + max(LocalStepLength * 0.5f, 1.0f), DepthDelta);
+		Occlusion = max(Occlusion, Hit);
+	}
+
+	return lerp(1.0f, 1.0f - Occlusion, ReceiveStrength);
+}
+
+#if LIL_INLINE_RT_SHADOW
+float Trace_lilToon_OutlineRayTracedSceneShadowVisibility(float3 RayOrigin, float3 RayDirection, float TMin, float TMax)
+{
+	FRayDesc ShadowRay;
+	ShadowRay.Origin = RayOrigin;
+	ShadowRay.Direction = RayDirection;
+	ShadowRay.TMin = TMin;
+	ShadowRay.TMax = TMax;
+
+	RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ShadowQuery;
+	ShadowQuery.TraceRayInline(
+		lilRayTracingScene,
+		RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+		LIL_RAY_TRACING_MASK_SCENE_SHADOW,
+		ShadowRay.GetNativeDesc());
+	while (ShadowQuery.Proceed())
+	{
+	}
+
+	return ShadowQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0f : 1.0f;
+}
+
+#endif
+
+#if LIL_INLINE_RT_SHADOW
+// Shadow map backend, a local light MegaLights ray traces (source 4 in lilToonShadowMap.ush): its
+// shadow is traced in the ray tracing scene, as the inline ray tracing backend traces every light.
+float Evaluate_lilToon_OutlineRayTracedLocalShadow(
+	float3 TranslatedWorldPosition,
+	float3 LightDirectionWS,
+	float3 ReceiverNormalWS,
+	float MaxTraceDistance,
+	float Strength)
+{
+	const float ReceiveStrength = saturate(lilSceneShadowControls.x * Strength);
+	const float RayTraceDepthBias = max(lilSceneShadowControls.z, 0.0f);
+	const float TMin = max(RayTraceDepthBias, 1.0e-3f);
+	const float TMax = max(MaxTraceDistance - RayTraceDepthBias, 0.0f);
+	if (ReceiveStrength <= 0.0f || TMax <= TMin)
+	{
+		return 1.0f;
+	}
+	const float3 RayDirectionWS = SafeNormalize_lilToon(LightDirectionWS, float3(0.0f, 0.0f, 1.0f));
+	FRayDesc BiasRay;
+	BiasRay.Origin = TranslatedWorldPosition;
+	BiasRay.Direction = RayDirectionWS;
+	ApplyPositionBias(
+		BiasRay,
+		SafeNormalize_lilToon(ReceiverNormalWS, -RayDirectionWS),
+		RayTraceDepthBias);
+	return lerp(1.0f, Trace_lilToon_OutlineRayTracedSceneShadowVisibility(BiasRay.Origin, RayDirectionWS, TMin, TMax), ReceiveStrength);
+}
+#endif
+
+float Evaluate_lilToon_OutlineSceneShadow(
+	float3 TranslatedWorldPosition,
+	float3 OriginalTranslatedWorldPosition,
+	float3 LightDirectionWS,
+	float3 ReceiverNormalWS,
+	float MaxTraceDistance,
+	float ReceiveShadow,
+	bool bLightCastsShadow)
+{
+	if (Is_lilToon_ShadowMapActive()) return Evaluate_lilToon_ShadowMapMain(OriginalTranslatedWorldPosition, ReceiveShadow, ReceiverNormalWS);
+	if (Is_lilToon_RayTracedSoftShadowActive())
+	{
+		return Evaluate_lilToon_RayTracedSoftShadowVisibility(
+			OriginalTranslatedWorldPosition,
+			ReceiveShadow);
+	}
+	// ScreenSpace / InlineRayTracing trace any direction, so the light's own
+	// Cast Shadows decides whether there is a shadow at all.
+	if (!bLightCastsShadow)
+	{
+		return 1.0f;
+	}
+#if LIL_INLINE_RT_SHADOW
+	const float ReceiveStrength = saturate(lilSceneShadowControls.x * ReceiveShadow);
+	if (ReceiveStrength <= 0.0f)
+	{
+		return 1.0f;
+	}
+
+	float RayTracedVisibility = 1.0f;
+	const float RayTraceDistance = min(
+		max(lilSceneShadowControls.y, 0.0f),
+		max(MaxTraceDistance, 0.0f));
+	const float RayTraceDepthBias = max(lilSceneShadowControls.z, 0.0f);
+	const float TMin = max(RayTraceDepthBias, 1.0e-3f);
+	const float TMax = max(RayTraceDistance - RayTraceDepthBias, 0.0f);
+	if (TMax > TMin)
+	{
+		const float3 RayDirectionWS = SafeNormalize_lilToon(LightDirectionWS, float3(0.0f, 0.0f, 1.0f));
+		FRayDesc BiasRay;
+		BiasRay.Origin = TranslatedWorldPosition;
+		BiasRay.Direction = RayDirectionWS;
+		ApplyPositionBias(
+			BiasRay,
+			SafeNormalize_lilToon(ReceiverNormalWS, -RayDirectionWS),
+			RayTraceDepthBias);
+
+		RayTracedVisibility = Trace_lilToon_OutlineRayTracedSceneShadowVisibility(
+			BiasRay.Origin,
+			RayDirectionWS,
+			TMin,
+			TMax);
+	}
+
+	return lerp(1.0f, RayTracedVisibility, ReceiveStrength);
+#else
+	return Evaluate_lilToon_OutlineScreenSpaceSceneShadow(
+		TranslatedWorldPosition,
+		LightDirectionWS,
+		MaxTraceDistance,
+		ReceiveShadow);
+#endif
+}
+
+#include "/Plugin/lilToonUE/Private/lilToonAlphaClip.ush"
+
+float Get_lilToon_LightMinLimit()
+{
+	return max(lilLightControls.z, 0.0f);
+}
+
+float Get_lilToon_LightMaxLimit()
+{
+	return max(lilLightControls.w, Get_lilToon_LightMinLimit());
+}
+
+float3 Correct_lilToon_OutlineSourceLightColor(float3 Color, float3 AdditionalColor)
+{
+	Color = Prepare_lilToon_PipelineMainLight(Color, lilLightControls2.z, lilPipelineControls) + AdditionalColor;
+	Color = clamp(Color, Get_lilToon_LightMinLimit(), Get_lilToon_LightMaxLimit());
+	const float Monochrome = dot(Color, float3(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f));
+	Color = lerp(Color, Monochrome.xxx, saturate(lilLightControls2.y));
+	return lerp(Color, 1.0f.xxx, saturate(lilLightControls2.x));
+}
+
+float3 Correct_lilToon_OutlineSourceLightColor(float3 Color)
+{
+	return Correct_lilToon_OutlineSourceLightColor(Color, 0.0f.xxx);
+}
+
+float3 Clamp_lilToon_LightColor(float3 Color)
+{
+	return Correct_lilToon_OutlineSourceLightColor(Convert_lilToon_SourceLinearLightColor(max(Color, 0.0f.xxx)));
+}
+
+float3 Clamp_lilToon_OutlineMainLightColor(float3 SHColor, float3 AdditionalColor)
+{
+	return Correct_lilToon_OutlineSourceLightColor(
+		Convert_lilToon_SourceLinearLightColor(Normalize_lilToon_PipelineMainDirectLight(Get_lilToon_PipelineMainColor())) +
+		Convert_lilToon_SourceSHColor(SHColor), AdditionalColor);
+}
+
+float3 Clamp_lilToon_OutlineMainLightColor(float3 SHColor)
+{
+	return Clamp_lilToon_OutlineMainLightColor(SHColor, 0.0f.xxx);
+}
+
+#if PIXELSHADER
+float3 Clamp_lilToon_OutlineAdditionalLightColor(float3 Color, float Visibility)
+{
+	Color = Convert_lilToon_SourceLinearLightColor(Expose_lilToon_PipelineAdditionalLight(Color));
+	return Correct_lilToon_BuiltInAdditionalLight(Color, Visibility,
+		Get_lilToon_LightMaxLimit(), lilLightControls2.y, lilLightControls2.x);
+}
+
+float3 Evaluate_lilToon_OutlineSurfaceColor(
+	float3 TextureColor, float3 NormalWS, float3 LightDirectionWS, float Visibility)
+{
+	const float3 Base = TextureColor * lilOutlineColor.rgb;
+	#if LIL_UE_SHADER_PROFILE == 1
+	return Base;
+	#else
+	const float3 NormalVS = mul(NormalWS, (float3x3)ResolvedView.TranslatedWorldToView);
+	const float3 LightVS = mul(LightDirectionWS, (float3x3)ResolvedView.TranslatedWorldToView);
+	const float NdotL = dot(normalize(NormalVS.xy), normalize(LightVS.xy)) * 0.5f + 0.5f;
+	const float3 LitTint = lilOutlineLitColor.rgb;
+	const float3 LitColor = lilOutlineControls2.x > 0.5f ? TextureColor * LitTint : LitTint;
+	const float LitFactor = saturate(NdotL * lilOutlineControls2.y + lilOutlineControls2.z) *
+		lilOutlineLitColor.a * lerp(1.0f, Visibility, lilOutlineControls2.w);
+	return lerp(Base, LitColor, LitFactor);
+	#endif
+}
+
+float3 Evaluate_lilToon_OutlineAdditionalLights(
+	float3 TranslatedWorldPosition,
+	float3 OriginalTranslatedWorldPosition,
+	float3 ReceiverNormalWS,
+    bool bTransparent,
+    inout float3 WeightedDirection,
+	float3 OutlineTextureColor,
+	float Alpha,
+	out float3 ForwardAddColor)
+{
+	ForwardAddColor = 0.0f.xxx;
+	const uint Count = min(
+		lilOutlineAdditionalLightCount,
+		lilToonMaxOutlineAdditionalLights);
+	const bool bOnePassTransparent =
+		bTransparent && (uint)round(lilPreControls.w) == 1u;
+	// The Outline processor writes the Outline pass's own blend mode to lilLightControls.x.
+	if (Count == 0u || (bOnePassTransparent && Is_lilToon_BuiltInPipeline()) || Is_lilToon_AdditionalLightBlendDisabled(lilLightControls.x))
+	{
+		return 0.0f.xxx;
+	}
+
+	const uint PrimitiveLightingChannelMask = (uint)round(lilLightControls.y);
+	float3 AdditionalLightColor = 0.0f.xxx;
+	[loop]
+	for (uint LightIndex = 0u; LightIndex < Count; ++LightIndex)
+	{
+		const uint LightLightingChannelMask =
+			(uint)round(lilOutlineAdditionalLightChannelMask[LightIndex].x);
+		if ((LightLightingChannelMask & PrimitiveLightingChannelMask) == 0u)
+		{
+			continue;
+		}
+
+		const float4 PositionAndType =
+			lilOutlineAdditionalLightPositionAndType[LightIndex];
+		const float4 ColorAndInvRadius =
+			lilOutlineAdditionalLightColorAndInvRadius[LightIndex];
+		const float4 DirectionAndCone =
+			lilOutlineAdditionalLightDirectionAndCone[LightIndex];
+		const float2 SpotAngles =
+			lilOutlineAdditionalLightSpotAngles[LightIndex].xy;
+		const float LightType = PositionAndType.w;
+
+		float3 LightDirectionWS = PositionAndType.xyz;
+		float Attenuation = 1.0f;
+		float TraceDistance = max(lilSceneShadowControls.y, 0.0f);
+        if (Is_lilToon_HDRPPipeline() && LightType > 2.5f && LightType < 3.5f) continue;
+        if (LightType > 3.5f)
+        {
+            Attenuation = Evaluate_lilToon_AdditionalRectLight(PositionAndType.xyz - TranslatedWorldPosition,
+                DirectionAndCone.xyz, lilToonAdditionalLights.RectRightAndHalfWidth[LightIndex],
+                lilToonAdditionalLights.RectUpAndHalfHeight[LightIndex],
+                lilOutlineAdditionalLightChannelMask[LightIndex].zw, ColorAndInvRadius.w,
+                LightDirectionWS, TraceDistance);
+        }
+        else if (LightType < 2.5f)
+		{
+			const float3 ToLight = PositionAndType.xyz - TranslatedWorldPosition;
+			const float DistanceSqr = max(dot(ToLight, ToLight), 1.0e-4f);
+			TraceDistance = sqrt(DistanceSqr);
+			LightDirectionWS = ToLight * rsqrt(DistanceSqr);
+			Attenuation *= Evaluate_lilToon_PhysicalDistanceAttenuation(DistanceSqr, ColorAndInvRadius.w,
+				lilOutlineAdditionalLightSpotAngles[LightIndex].z, lilOutlineAdditionalLightSpotAngles[LightIndex].w);
+
+			if (LightType > 1.5f)
+			{
+				const float SpotCos = dot(
+					-normalize(DirectionAndCone.xyz),
+					LightDirectionWS);
+				const float ConeMask =
+					saturate((SpotCos - SpotAngles.x) * SpotAngles.y);
+				Attenuation *= ConeMask * ConeMask;
+			}
+		}
+		else
+		{
+			LightDirectionWS = normalize(LightDirectionWS);
+		}
+
+		// Physical attenuation forms the linear light input. Visibility is a
+		// separate shading factor, applied after source conversion and before
+		// Built-in's per-light clamp.
+		float Visibility = 1.0f;
+		// RayTracedSoft has one main-directional-light receiver field.  Local
+		// lights retain analytic attenuation rather than sampling that field.
+		if (Attenuation > 0.0f && !Is_lilToon_RayTracedSoftShadowActive())
+		{
+			if (Is_lilToon_ShadowMapActive())
+			{
+#if LIL_INLINE_RT_SHADOW
+				const float RayTracedStrength = Get_lilToon_ShadowMapRayTracedStrength(LightIndex);
+				if (RayTracedStrength > 0.0f)
+				{
+					Visibility = Evaluate_lilToon_OutlineRayTracedLocalShadow(
+						TranslatedWorldPosition, LightDirectionWS, ReceiverNormalWS, TraceDistance, RayTracedStrength);
+				}
+				else
+#endif
+				{
+					Visibility = Evaluate_lilToon_ShadowMapLocal(
+						OriginalTranslatedWorldPosition, LightIndex, ReceiverNormalWS, LightDirectionWS, TraceDistance);
+				}
+			}
+			else
+			{
+				Visibility = Evaluate_lilToon_OutlineSceneShadow(
+					TranslatedWorldPosition,
+					OriginalTranslatedWorldPosition,
+					LightDirectionWS,
+					ReceiverNormalWS,
+					TraceDistance,
+					1.0f,
+					lilOutlineAdditionalLightChannelMask[LightIndex].y > 0.5f);
+			}
+		}
+
+        if (Is_lilToon_BuiltInPipeline())
+        {
+			const float3 C = Clamp_lilToon_OutlineAdditionalLightColor(ColorAndInvRadius.rgb * Attenuation, Visibility);
+			float3 Contribution = Evaluate_lilToon_OutlineSurfaceColor(
+				OutlineTextureColor, ReceiverNormalWS, LightDirectionWS, Visibility) * C * lilOutlineControls.x;
+			if (bTransparent) Contribution *= saturate(Alpha * lilAlphaMaskControls.w);
+			ForwardAddColor = Blend_lilToon_ForwardAdd(ForwardAddColor, Contribution, lilLightControls.x);
+        }
+        else
+        {
+            // SRP additional lighting is independent of BRP _VertexLightStrength.
+            const float3 C = Convert_lilToon_SourceLinearLightColor(Expose_lilToon_PipelineAdditionalLight(ColorAndInvRadius.rgb * Attenuation)) * Visibility;
+            AdditionalLightColor += C;
+            WeightedDirection += LightDirectionWS * dot(C, Is_lilToon_HDRPPipeline() ? float3(0.2126729f, 0.7151522f, 0.0721750f) : (1.0f / 3.0f).xxx) / (Is_lilToon_HDRPPipeline() ? max(lilPipelineControls.z, 1.0e-8f) : 1.0f);
+        }
+	}
+	return AdditionalLightColor;
+}
+#endif
+
+float3 ToneCorrect_lilToon(float3 Color, float4 HSVG)
+{
+	Color = pow(abs(Color), max(HSVG.w, 1.0e-4f));
+	const float4 K = float4(0.0f, -1.0f / 3.0f, 2.0f / 3.0f, -1.0f);
+	const float4 P = lerp(float4(Color.bg, K.wz), float4(Color.gb, K.xy), step(Color.b, Color.g));
+	const float4 Q = lerp(float4(P.xyw, Color.r), float4(Color.r, P.yzx), step(P.x, Color.r));
+	const float D = Q.x - min(Q.w, Q.y);
+	const float E = 1.0e-10f;
+	float3 HSV = float3(abs(Q.z + (Q.w - Q.y) / (6.0f * D + E)), D / (Q.x + E), Q.x);
+	HSV = float3(HSV.x + HSVG.x, saturate(HSV.y * HSVG.y), saturate(HSV.z * HSVG.z));
+	return HSV.z - HSV.z * HSV.y + HSV.z * HSV.y * saturate(abs(frac(HSV.x + float3(1.0f, 2.0f / 3.0f, 1.0f / 3.0f)) * 6.0f - 3.0f) - 1.0f);
+}
+
+float3 Transform_lilToon_WorldDirToViewCenter(float3 DirectionWS)
+{
+	return normalize(mul(float4(DirectionWS, 0.0f), ResolvedView.TranslatedWorldToView).xyz);
+}
+
+uint Get_lilToon_OutlineVertexColorMode()
+{
+	return (uint)clamp(round(lilOutlineControls.z), 0.0f, 2.0f);
+}
+
+// lilToon-master/Assets/lilToon/Shader/Includes/lil_common_functions.hlsl 273
+// UE stores the imported _OutlineWidth value in centimetres. This is
+// numerically equivalent to upstream's _OutlineWidth * 0.01 Unity units.
+float Get_lilToon_OutlineBaseWidthCm(float2 MainUV, float4 VertexColor)
+{
+	const float Width = lilFeatureControls1.y;
+	float WidthCm = Width;
+	if (lilTextureFeatureFlags2.z > 0.5f)
+	{
+		// _OutlineWidthMask is [NoScaleOffset] upstream. It uses uvMain and the
+		// fixed linear-repeat sampler at LOD 0, not its own ST or MainTex's sampler.
+		const float WidthMask = Convert_lilToon_SourceTextureSample(lilOutlineWidthMask.SampleLevel(lilOutlineWidthMaskSampler, MainUV, 0.0f), LIL_TEXTURE_SLOT_lilOutlineWidthMask).r;
+		WidthCm *= WidthMask;
+	}
+	const uint VertexColorMode = Get_lilToon_OutlineVertexColorMode();
+	if (VertexColorMode == 1u)
+	{
+		WidthCm *= VertexColor.r;
+	}
+	if (VertexColorMode == 2u)
+	{
+		WidthCm *= VertexColor.a;
+	}
+	return WidthCm;
+}
+
+float Apply_lilToon_OutlineDistanceWidthCm(float BaseWidthCm, float3 WorldPosition)
+{
+	const float DistanceM = length(WorldPosition - Get_lilToon_HeadOriginTranslatedWorld()) * 0.01f;
+	return BaseWidthCm * lerp(1.0f, saturate(DistanceM), lilOutlineControls.y);
+}
+
+float2 Get_lilToon_OutlineVectorUV(FMaterialVertexParameters VertexParameters, float2 MainUV)
+{
+	const uint UVMode = (uint)round(lilOutlineControls3.y);
+	if (UVMode == 1u)
+	{
+		return VertexParameters.TexCoords[1].xy;
+	}
+	if (UVMode == 2u)
+	{
+		return VertexParameters.TexCoords[2].xy;
+	}
+	if (UVMode == 3u)
+	{
+		return VertexParameters.TexCoords[3].xy;
+	}
+	return MainUV;
+}
+
+float3 Unpack_lilToon_OutlineVectorScale(float4 Sample, float Scale)
+{
+	float3 NormalTS;
+	Sample.a *= Sample.r;
+	NormalTS.xy = Sample.ag * 2.0f - 1.0f;
+	NormalTS.xy *= Scale;
+	NormalTS.z = sqrt(1.0f - saturate(dot(NormalTS.xy, NormalTS.xy)));
+	return NormalTS;
+}
+
+// TangentBasis rows are the tangent, binormal and normal, in world or local space.
+float3 Transform_lilToon_TangentDirection(float3 DirectionTS, float3x3 TangentBasis)
+{
+	return DirectionTS.x * TangentBasis[0] +
+		DirectionTS.y * TangentBasis[1] +
+		DirectionTS.z * TangentBasis[2];
+}
+
+// Returns the direction in the space of TangentBasis and OutlineNormal.
+// lilCalcOutlinePosition does not normalize mul(outlineVector, tbnOS) or
+// mul(color.rgb * 2.0 - 1.0, tbnOS): their length scales the width.
+float3 Get_lilToon_OutlineDirection(
+	float2 MainUV,
+	FMaterialVertexParameters VertexParameters,
+	float3x3 TangentBasis,
+	float3 OutlineNormal)
+{
+	float3 OutlineDirection = OutlineNormal;
+	#if LIL_UE_SHADER_PROFILE != 1
+	if (lilTextureFeatureFlags6.y > 0.5f)
+	{
+		const float3 VectorTS = Unpack_lilToon_OutlineVectorScale(
+			Convert_lilToon_SourceTextureSample(lilOutlineVectorTex.SampleLevel(
+				lilOutlineVectorTexSampler,
+				Get_lilToon_OutlineVectorUV(VertexParameters, MainUV),
+				0.0f), LIL_TEXTURE_SLOT_lilOutlineVectorTex),
+			lilOutlineControls.w);
+		OutlineDirection = Transform_lilToon_TangentDirection(VectorTS, TangentBasis);
+	}
+	#endif
+
+	if (Get_lilToon_OutlineVertexColorMode() == 2u)
+	{
+		// Unity's bitangent is -TangentY (the importer negates the binormal sign with
+		// the V flip). The vector texture's green is flipped at import; vertex colours are not.
+		OutlineDirection = Transform_lilToon_TangentDirection(
+			(VertexParameters.VertexColor.rgb * 2.0f - 1.0f) * float3(1.0f, -1.0f, 1.0f),
+			TangentBasis);
+	}
+
+	return OutlineDirection;
+}
+
+// lilCalcOutlinePosition adds outlineN * width and -normalize(V) * bias to
+// positionOS and then applies LIL_MATRIX_M, so the outline follows the object's
+// scale, uniform scale included. LocalToWorld is Scale * Rotation and Scale holds
+// its row lengths. Under uniform scale the world-space values only gain the scale
+// factor, which keeps scale 1 bit for bit.
+bool Is_lilToon_UniformScale(float3 Scale)
+{
+	return Scale.x == Scale.y && Scale.y == Scale.z;
+}
+
+float3 Get_lilToon_OutlineOffsetWS(
+	float2 MainUV,
+	FMaterialVertexParameters VertexParameters,
+	float3x3 TangentToLocal,
+	float3x3 LocalToWorld,
+	float3 Scale,
+	float WidthCm)
+{
+	if (Is_lilToon_UniformScale(Scale))
+	{
+		const float3 NormalWS = normalize(VertexParameters.TangentToWorld[2].xyz);
+		return Get_lilToon_OutlineDirection(MainUV, VertexParameters, VertexParameters.TangentToWorld, NormalWS) *
+			WidthCm * Scale.x;
+	}
+	const float3 NormalLS = normalize(TangentToLocal[2]);
+	const float3 DirectionLS = Get_lilToon_OutlineDirection(MainUV, VertexParameters, TangentToLocal, NormalLS);
+	return mul(DirectionLS * WidthCm, LocalToWorld);
+}
+
+// World length of a unit object-space vector along ViewDirectionWS: LIL_MATRIX_M
+// applied to normalize(mul(LIL_MATRIX_I_M, V)).
+float Get_lilToon_OutlineZBiasScale(float3 ViewDirectionWS, float3x3 LocalToWorld, float3 Scale)
+{
+	if (Is_lilToon_UniformScale(Scale))
+	{
+		return Scale.x;
+	}
+	const float3 ViewDirectionLS = mul(LocalToWorld, ViewDirectionWS) / Square(Scale);
+	return rsqrt(dot(ViewDirectionLS, ViewDirectionLS));
+}
+
+#if VERTEXSHADER
+void MainVS(
+	FVertexFactoryInput Input LILTOON_RENDER_VERTEX_INPUT,
+	out FlilToonOutlineVSOutput Output
+#if LIL_OUTLINE_DELETE_MESH_CLIP
+	#if USE_GLOBAL_CLIP_PLANE
+	, out precise float2 OutClipDistances : SV_ClipDistance
+	#else
+	, out precise float OutOutlineDeleteDistance : SV_ClipDistance
+	#endif
+#elif USE_GLOBAL_CLIP_PLANE
+	, out float OutGlobalClipPlaneDistance : SV_ClipDistance
+#endif
+	, out FStereoVSOutput StereoOutput)
+{
+	StereoSetupVF(Input, StereoOutput);
+
+	FVertexFactoryIntermediates VFIntermediates = GetVertexFactoryIntermediates(Input);
+	float4 WorldPos = VertexFactoryGetWorldPosition(Input, VFIntermediates);
+	float4 WorldPositionExcludingWPO = WorldPos;
+
+	half3x3 TangentToLocal = VertexFactoryGetTangentToLocal(Input, VFIntermediates);
+	FMaterialVertexParameters VertexParameters = GetMaterialVertexParameters(Input, VFIntermediates, WorldPos.xyz, TangentToLocal);
+	const float2 UV0 = VertexParameters.TexCoords[0].xy;
+	Output.UnityObjectPositionAndDistance =
+		Get_lilToon_UnityObjectPositionAndDistance(VertexParameters, WorldPos.xyz);
+
+	const float3 MaterialWorldPositionOffset = GetMaterialWorldPositionOffset(VertexParameters);
+	WorldPos.xyz += MaterialWorldPositionOffset;
+	Output.UnityObjectPositionAndDistance.xyz +=
+		Convert_lilToon_TranslatedWorldOffsetToUnityObjectM(VertexParameters, MaterialWorldPositionOffset);
+	#if LIL_UE_SHADER_PROFILE != 1
+	float3 AudioLinkUnityObjectOffsetM = 0.0f.xxx;
+	WorldPos.xyz += Get_lilToon_AudioLinkVertexOffsetWS(
+		VertexParameters,
+		TangentToLocal[2],
+		UV0,
+		Output.UnityObjectPositionAndDistance.xyz,
+		AudioLinkUnityObjectOffsetM);
+	Output.UnityObjectPositionAndDistance.xyz += AudioLinkUnityObjectOffsetM;
+	#endif
+	ApplyMaterialFirstPersonTransform(VertexParameters, WorldPos.xyz);
+	Output.OriginalTranslatedWorldPosition = WorldPos.xyz;
+
+	const float2 MainUVVertex = Calc_lilToon_MainUVVertex(UV0);
+	const FInstanceSceneData OutlineInstanceData = GetInstanceData(VFIntermediates);
+	const float3x3 OutlineLocalToWorld = DFToFloat3x3(OutlineInstanceData.LocalToWorld);
+	const float3 OutlineScale = OutlineInstanceData.NonUniformScale.xyz;
+	const float OutlineBaseWidthCm = Get_lilToon_OutlineBaseWidthCm(MainUVVertex, VertexParameters.VertexColor);
+	const float OutlineWidthCm = Apply_lilToon_OutlineDistanceWidthCm(OutlineBaseWidthCm, WorldPos.xyz);
+	const float3 OutlineWorldOffsetCm = Get_lilToon_OutlineOffsetWS(
+		MainUVVertex, VertexParameters, TangentToLocal, OutlineLocalToWorld, OutlineScale, OutlineWidthCm);
+	WorldPos.xyz += OutlineWorldOffsetCm;
+	Output.UnityObjectPositionAndDistance.xyz +=
+		Convert_lilToon_TranslatedWorldOffsetToUnityObjectM(VertexParameters, OutlineWorldOffsetCm);
+	const float OutlineZBiasCm = lilFeatureControls1.z * 100.0f;
+	if (abs(OutlineZBiasCm) > 1.0e-6f)
+	{
+		const float3 PixelViewDirectionWS = SafeNormalize_lilToon(
+			ResolvedView.TranslatedWorldCameraOrigin - WorldPos.xyz,
+			-ResolvedView.ViewForward);
+		const float3 CameraDirectionWS = SafeNormalize_lilToon(-ResolvedView.ViewForward, PixelViewDirectionWS);
+		const float3 OutlineViewDirectionWS = IsOrthoProjection(ResolvedView) ? CameraDirectionWS : PixelViewDirectionWS;
+		const float3 OutlineZBiasWorldOffsetCm = -OutlineViewDirectionWS *
+			(OutlineZBiasCm * Get_lilToon_OutlineZBiasScale(OutlineViewDirectionWS, OutlineLocalToWorld, OutlineScale));
+		WorldPos.xyz += OutlineZBiasWorldOffsetCm;
+		Output.UnityObjectPositionAndDistance.xyz +=
+			Convert_lilToon_TranslatedWorldOffsetToUnityObjectM(VertexParameters, OutlineZBiasWorldOffsetCm);
+	}
+	#if LIL_UE_SHADER_PROFILE != 1
+	Apply_lilToon_UDIMVertexDiscard(WorldPos, VertexParameters);
+	// lil_common_vert.hlsl LIL_VERTEX_CONDITION: a Full outline with _OutlineDisableInVR
+	// draws nothing in stereo, nor in mono under an off-centre (VR eye) projection.
+	if (lilOutlineControls4.y > 0.5f &&
+		(IsInstancedStereo() || abs(ResolvedView.ViewToClipNoAA[2][0]) > 0.000001f))
+	{
+		WorldPos.xyz = asfloat(0x7fc00000u).xxx;
+	}
+	#endif
+
+#if LIL_UE_TESSELLATION
+	Output.TessTranslatedWorldPosition = WorldPos.xyz;
+#endif
+
+	float4 RasterizedWorldPosition = VertexFactoryGetRasterizedWorldPosition(Input, VFIntermediates, WorldPos);
+	Output.Position = INVARIANT(Apply_lilToon_DepthOffset(
+		Apply_lilToon_ClippingCanceller(Project_lilToon_UnjitteredClip(RasterizedWorldPosition), true),
+		true));
+
+#if LIL_TEMPORAL_OUTPUT
+	float4 PreviousWorldPosition = VertexFactoryGetPreviousWorldPosition(Input, VFIntermediates);
+	FMaterialVertexParameters PreviousParameters = GetMaterialVertexParameters(
+		Input, VFIntermediates, PreviousWorldPosition.xyz, TangentToLocal, true);
+	PreviousWorldPosition.xyz += GetMaterialPreviousWorldPositionOffset(PreviousParameters);
+	ApplyMaterialPreviousFirstPersonTransform(PreviousParameters, PreviousWorldPosition.xyz);
+
+	// GetMaterialVertexParameters(previous=true) still supplies the current
+	// tangent frame. Reconstruct the previous object/bone frame explicitly.
+	float3x3 PreviousTangentToLocal = TangentToLocal;
+#ifdef GPUSkinVF
+	FVertexFactoryIntermediates PreviousIntermediates = VFIntermediates;
+	if (GPUSkinVF.BoneUpdatedFrameNumber == ~0u ||
+		(ResolvedView.FrameCounter == GPUSkinVF.BoneUpdatedFrameNumber && ResolvedView.WorldIsPaused == 0))
+		PreviousIntermediates.BlendMatrix = CalcPreviousBoneMatrix(Input, VFIntermediates.SceneData.InstanceData);
+	PreviousTangentToLocal = SkinTangents(Input, PreviousIntermediates);
+#endif
+	const float3x3 PreviousObjectToWorld = DFToFloat3x3(PreviousParameters.PrevFrameLocalToWorld);
+	const float3 PreviousScale = float3(
+		length(PreviousObjectToWorld[0]),
+		length(PreviousObjectToWorld[1]),
+		length(PreviousObjectToWorld[2]));
+	float3x3 PreviousLocalToWorld = PreviousObjectToWorld;
+	PreviousLocalToWorld[0] = normalize(PreviousLocalToWorld[0]);
+	PreviousLocalToWorld[1] = normalize(PreviousLocalToWorld[1]);
+	PreviousLocalToWorld[2] = normalize(PreviousLocalToWorld[2]);
+	PreviousParameters.TangentToWorld = mul(PreviousTangentToLocal, PreviousLocalToWorld);
+	const float3 PreviousCamera = mul(float4(0, 0, 0, 1), ResolvedView.PrevViewToTranslatedWorld).xyz;
+	const float PreviousWidthCm = OutlineBaseWidthCm * lerp(1.0f,
+		saturate(length(PreviousWorldPosition.xyz - PreviousCamera) * 0.01f), lilOutlineControls.y);
+	PreviousWorldPosition.xyz += Get_lilToon_OutlineOffsetWS(
+		MainUVVertex, PreviousParameters, PreviousTangentToLocal, PreviousObjectToWorld, PreviousScale, PreviousWidthCm);
+	if (abs(OutlineZBiasCm) > 1.0e-6f)
+	{
+		const float3 PreviousDirectionToCamera = IsOrthoProjection(ResolvedView) ? -ResolvedView.PrevViewToTranslatedWorld[2].xyz : normalize(PreviousCamera - PreviousWorldPosition.xyz);
+		PreviousWorldPosition.xyz -= PreviousDirectionToCamera *
+			(OutlineZBiasCm * Get_lilToon_OutlineZBiasScale(PreviousDirectionToCamera, PreviousObjectToWorld, PreviousScale));
+	}
+	Output.TemporalCurrentClip = Output.Position;
+	Output.TemporalPreviousClip = Apply_lilToon_DepthOffset(Apply_lilToon_ClippingCanceller(
+		mul(PreviousWorldPosition, ResolvedView.PrevTranslatedWorldToClip), true), true);
+#endif
+
+#if LIL_OUTLINE_DELETE_MESH_CLIP
+	// lil_common_vert.hlsl 353-357 invalidates a zero-width outline vertex.
+	// D3D guarantees that a primitive containing a vertex whose clip distance
+	// is NaN is discarded, which preserves Unity's primitive-level semantics
+	// without adding a per-pixel mask sample. The imported width is stored in
+	// centimetres, so 1e-6 Unity units is 1e-4 cm.
+	const bool bDeleteOutlinePrimitive =
+		OutlineBaseWidthCm > -1.0e-4f &&
+		OutlineBaseWidthCm < 1.0e-4f;
+	const float OutlineDeleteDistance = bDeleteOutlinePrimitive
+		? asfloat(0x7fc00000u)
+		: 1.0f;
+	#if USE_GLOBAL_CLIP_PLANE
+	OutClipDistances = float2(
+		dot(ResolvedView.GlobalClippingPlane, float4(WorldPos.xyz, 1.0f)),
+		OutlineDeleteDistance);
+	#else
+	OutOutlineDeleteDistance = OutlineDeleteDistance;
+	#endif
+#elif USE_GLOBAL_CLIP_PLANE
+	OutGlobalClipPlaneDistance = dot(ResolvedView.GlobalClippingPlane, float4(WorldPos.xyz, 1.0f));
+#endif
+
+	Output.Interps = VertexFactoryGetInterpolants(Input, VFIntermediates, VertexParameters);
+	Forward_lilToon_MeshUVs(Output.Interps, VertexParameters);
+	Apply_lilToon_UnityTangentToWorld(Output.Interps, VFIntermediates, TangentToLocal);
+	Output.UV0 = UV0;
+
+	// lilToon origin: lil_common_vert.hlsl IDMask, which the separate outline pass shares.
+#if LIL_UE_SHADER_PROFILE == 1
+	Output.lilIDMask = LILTOON_IDMASK_SLOT_DEFAULT;
+#else
+	bool bIDMaskHidden = false;
+	Output.lilIDMask = Evaluate_lilToon_IDMaskVertex(
+		Input, VertexParameters, LILTOON_RENDER_VERTEX_ID, true, bIDMaskHidden);
+	if (bIDMaskHidden)
+		Output.Position = asfloat(0x7fc00000u).xxxx;
+#endif
+
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	Output.PixelPositionExcludingWPO = WorldPositionExcludingWPO.xyz;
+#endif
+}
+#endif
+
+#if GEOMETRYSHADER && LIL_UE_TESSELLATION
+
+#include "/Plugin/lilToonUE/Private/lilToonTessellation.ush"
+
+struct FlilToonOutlineGeometryVertex
+{
+	FlilToonOutlineVSToPS Surface;
+#if LIL_OUTLINE_DELETE_MESH_CLIP
+	#if USE_GLOBAL_CLIP_PLANE
+	float2 ClipDistances : SV_ClipDistance;
+	#else
+	float OutlineDeleteDistance : SV_ClipDistance;
+	#endif
+#elif USE_GLOBAL_CLIP_PLANE
+	float GlobalClipPlaneDistance : SV_ClipDistance;
+#endif
+	FStereoVSOutput Stereo;
+};
+
+FlilToonOutlineGeometryVertex Make_lilToon_OutlineTessellationVertex(
+	FlilToonOutlineGeometryVertex Inputs[3],
+	float3 Positions[3],
+	float3 Normals[3],
+	float3 Bary)
+{
+	FlilToonOutlineGeometryVertex Output = Inputs[0];
+	bool bIDMaskHidden = false;
+	Output.Surface.lilIDMask = Evaluate_lilToon_IDMaskTessellation(
+		Inputs[0].Surface.lilIDMask, Inputs[1].Surface.lilIDMask, Inputs[2].Surface.lilIDMask, Bary, bIDMaskHidden);
+	Output.Surface.Interps = Interpolate_lilToon_TessellationInterps(
+		Inputs[0].Surface.Interps,
+		Inputs[1].Surface.Interps,
+		Inputs[2].Surface.Interps,
+		Bary);
+	Output.Surface.UV0 =
+		Inputs[0].Surface.UV0 * Bary.x +
+		Inputs[1].Surface.UV0 * Bary.y +
+		Inputs[2].Surface.UV0 * Bary.z;
+	Output.Surface.UnityObjectPositionAndDistance =
+		Inputs[0].Surface.UnityObjectPositionAndDistance * Bary.x +
+		Inputs[1].Surface.UnityObjectPositionAndDistance * Bary.y +
+		Inputs[2].Surface.UnityObjectPositionAndDistance * Bary.z;
+	const float3 LinearPosition =
+		Positions[0] * Bary.x + Positions[1] * Bary.y + Positions[2] * Bary.z;
+	Output.Surface.TessTranslatedWorldPosition =
+		Evaluate_lilToon_TessellationPosition(Positions, Normals, Bary);
+	const float3 TessellationOffset = Output.Surface.TessTranslatedWorldPosition - LinearPosition;
+	Output.Surface.UnityObjectPositionAndDistance.xyz +=
+		Convert_lilToon_TessellationWorldOffsetToUnityObjectM(
+			Output.Surface.Interps,
+			TessellationOffset);
+	Output.Surface.OriginalTranslatedWorldPosition =
+		Inputs[0].Surface.OriginalTranslatedWorldPosition * Bary.x +
+		Inputs[1].Surface.OriginalTranslatedWorldPosition * Bary.y +
+		Inputs[2].Surface.OriginalTranslatedWorldPosition * Bary.z +
+		TessellationOffset;
+	Output.Surface.Position = INVARIANT(Apply_lilToon_DepthOffset(
+		Apply_lilToon_ClippingCanceller(
+			Project_lilToon_UnjitteredClip(float4(Output.Surface.TessTranslatedWorldPosition, 1.0f)),
+			true),
+		true));
+	if (bIDMaskHidden)
+		Output.Surface.Position = asfloat(0x7fc00000u).xxxx;
+#if LIL_OUTLINE_DELETE_MESH_CLIP
+	#if USE_GLOBAL_CLIP_PLANE
+	Output.ClipDistances = float2(
+		dot(ResolvedView.GlobalClippingPlane, float4(Output.Surface.TessTranslatedWorldPosition, 1.0f)),
+		Inputs[0].ClipDistances.y * Bary.x + Inputs[1].ClipDistances.y * Bary.y + Inputs[2].ClipDistances.y * Bary.z);
+	#else
+	Output.OutlineDeleteDistance =
+		Inputs[0].OutlineDeleteDistance * Bary.x +
+		Inputs[1].OutlineDeleteDistance * Bary.y +
+		Inputs[2].OutlineDeleteDistance * Bary.z;
+	#endif
+#elif USE_GLOBAL_CLIP_PLANE
+	Output.GlobalClipPlaneDistance = dot(
+		ResolvedView.GlobalClippingPlane,
+		float4(Output.Surface.TessTranslatedWorldPosition, 1.0f));
+#endif
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	Output.Surface.PixelPositionExcludingWPO =
+		Inputs[0].Surface.PixelPositionExcludingWPO * Bary.x +
+		Inputs[1].Surface.PixelPositionExcludingWPO * Bary.y +
+		Inputs[2].Surface.PixelPositionExcludingWPO * Bary.z +
+		TessellationOffset;
+#endif
+	return Output;
+}
+
+[instance(8)]
+[maxvertexcount(9)]
+void MainGS(
+	triangle FlilToonOutlineGeometryVertex Inputs[3],
+	uint GeometryInstanceID : SV_GSInstanceID,
+	inout TriangleStream<FlilToonOutlineGeometryVertex> OutStream)
+{
+#if INSTANCED_STEREO
+	ResolvedView = ResolveView(Inputs[0].Stereo.StereoInterpolants.EyeIndex);
+#else
+	ResolvedView = ResolveView();
+#endif
+	float3 Positions[3];
+	float3 Normals[3];
+	UNROLL
+	for (uint ControlPoint = 0; ControlPoint < 3; ++ControlPoint)
+	{
+		Positions[ControlPoint] = Inputs[ControlPoint].Surface.TessTranslatedWorldPosition;
+		Normals[ControlPoint] = normalize(Inputs[ControlPoint].Surface.Interps.TangentToWorld2.xyz);
+	}
+	const uint3 EdgeFactors = Get_lilToon_TessellationEdgeFactors(Positions, Normals);
+	if (EdgeFactors.x == 1u && EdgeFactors.y == 1u && EdgeFactors.z == 1u)
+	{
+		if (GeometryInstanceID == 0u)
+		{
+			OutStream.Append(Make_lilToon_OutlineTessellationVertex(
+				Inputs, Positions, Normals, float3(1.0f, 0.0f, 0.0f)));
+			OutStream.Append(Make_lilToon_OutlineTessellationVertex(
+				Inputs, Positions, Normals, float3(0.0f, 1.0f, 0.0f)));
+			OutStream.Append(Make_lilToon_OutlineTessellationVertex(
+				Inputs, Positions, Normals, float3(0.0f, 0.0f, 1.0f)));
+			OutStream.RestartStrip();
+		}
+		return;
+	}
+	const float3 CenterBary = float3(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f);
+	uint TriangleOrdinal = 0u;
+	[loop]
+	for (uint EdgeIndex = 0u; EdgeIndex < 3u; ++EdgeIndex)
+	{
+		const uint EdgeFactor = EdgeFactors[EdgeIndex];
+		[loop]
+		for (uint SegmentIndex = 0u; SegmentIndex < EdgeFactor; ++SegmentIndex)
+		{
+			const float3 Bary0 = Get_lilToon_TessellationBoundaryBary(
+				EdgeIndex,
+				SegmentIndex,
+				EdgeFactor);
+			const float3 Bary1 = Get_lilToon_TessellationBoundaryBary(
+				EdgeIndex,
+				SegmentIndex + 1u,
+				EdgeFactor);
+			if ((TriangleOrdinal & 7u) == GeometryInstanceID)
+			{
+				OutStream.Append(Make_lilToon_OutlineTessellationVertex(Inputs, Positions, Normals, CenterBary));
+				OutStream.Append(Make_lilToon_OutlineTessellationVertex(Inputs, Positions, Normals, Bary0));
+				OutStream.Append(Make_lilToon_OutlineTessellationVertex(Inputs, Positions, Normals, Bary1));
+				OutStream.RestartStrip();
+			}
+			++TriangleOrdinal;
+		}
+	}
+}
+
+#endif // GEOMETRYSHADER && LIL_UE_TESSELLATION
+
+#if PIXELSHADER
+#if LIL_ATTENUATION_EXPORT
+#include "/Plugin/lilToonUE/Private/lilToonShadowAttenuation.ush"
+#endif
+#include "/Plugin/lilToonUE/Private/lilToonTemporal.ush"
+void MainPS(
+	in INPUT_POSITION_QUALIFIERS float4 SvPosition : SV_Position,
+	FVertexFactoryInterpolantsVSToPS Input,
+	float2 UV0 : TEXCOORD9,
+	float4 UnityObjectPositionAndDistance : LILTOON_UNITY_OBJECT_POSITION_SEMANTIC,
+#if LIL_TEMPORAL_OUTPUT
+	float4 TemporalCurrentClip : LIL_TEMPORAL_CURRENT,
+	float4 TemporalPreviousClip : LIL_TEMPORAL_PREVIOUS,
+#endif
+	float3 OriginalTranslatedWorldPosition : LILTOON_OUTLINE_ORIGINAL_POSITION_SEMANTIC,
+	float4 InlilIDMask : LILTOON_IDMASK_SEMANTIC,
+	in FStereoPSInput StereoInput
+	OPTIONAL_IsFrontFace
+	OPTIONAL_OutDepthConservative,
+	out float4 OutColor : SV_Target0
+#if LIL_TEMPORAL_OUTPUT
+#if !LIL_TEMPORAL_NO_SURFACE_DEPTH
+	, out float TemporalSurfaceDepth : SV_Target1
+#endif
+#elif !LIL_ATTENUATION_EXPORT
+	, out float2 OutMask : SV_Target1
+#endif
+)
+{
+#if LIL_TEMPORAL_OUTPUT && LIL_TEMPORAL_NO_SURFACE_DEPTH
+	float TemporalSurfaceDepth;
+#endif
+	#if LIL_ATTENUATION_EXPORT || LIL_TEMPORAL_OUTPUT
+	float2 OutMask;
+	#endif
+	StereoSetupPS(StereoInput);
+#if LIL_TEMPORAL_OUTPUT && LIL_TEMPORAL_DEPTH_MODE == 2
+	Clip_lilToon_TemporalVisibleSurface(SvPosition);
+#endif
+#if OUTPUT_PIXEL_DEPTH_OFFSET
+	OutDepth = SvPosition.z;
+#endif
+
+	#if LIL_UE_SHADER_PROFILE == 1
+	const float FacingSign = Get_lilToon_FacingSign(Input, bIsFrontFace);
+	const float3 TranslatedWorldPosition = Get_lilToon_PixelTranslatedWorldPosition(SvPosition);
+	const float3 NormalWS = normalize(Input.TangentToWorld2.xyz);
+	const float2 OutlineUV = Transform_lilToon_UVAnimated(
+		UV0,
+		lilOutlineColorTexST,
+		lilOutlineColorTexScrollRotate);
+	const float4 ColorTex = Sample_lilToon_ColorTexture(
+		lilOutlineColorTex,
+		LIL_TEXTURE_SLOT_lilOutlineColorTex,
+		lilOutlineColorTexSampler,
+		OutlineUV);
+	float Alpha = ColorTex.a * lilOutlineColor.a;
+	const bool bOpaque = abs(lilRenderStateControls.x) < 0.5f;
+	const bool bCutout = abs(lilRenderStateControls.x - 1.0f) < 0.5f ||
+		abs(lilRenderStateControls.x - 7.0f) < 0.5f;
+	const bool bTransparent = !bOpaque && !bCutout;
+	#if LIL_OPAQUE_COVERAGE
+	Alpha = 1.0f;
+	#else
+	if (bOpaque)
+	{
+		Alpha = 1.0f;
+	}
+	else
+	{
+		clip(Alpha - lilMainLightDirectionAndCutoff.w);
+		if (bCutout && lilAlphaToCoverage <= 0.5f) Alpha = 1.0f;
+	}
+	#endif
+
+	#if LIL_TEMPORAL_OUTPUT
+	Write_lilToon_Temporal(SvPosition, TemporalCurrentClip, TemporalPreviousClip, OutColor, TemporalSurfaceDepth);
+	return;
+	#elif LIL_ATTENUATION_EXPORT
+	OutColor = Evaluate_lilToon_ExportFragment(SvPosition).xxxx;
+	return;
+	#endif
+	const FlilToonEnvironmentLighting EnvironmentLighting = Resolve_lilToon_EnvironmentLighting(
+		TranslatedWorldPosition, lilMainLightDirectionAndCutoff.xyz, Get_lilToon_PipelineMainColor(),
+		Get_lilToon_CustomLightDirection(Input), 0.0f.xxx, 0.0f.xxx, GetEyeIndex(StereoInput));
+	float3 MainLightColor = min(
+		lilEnvironmentControls.x > 0.5f ? Clamp_lilToon_OutlineMainLightColor(EnvironmentLighting.DirectSHColor) : Clamp_lilToon_LightColor(lilMainLightColor.rgb),
+		Get_lilToon_LightMaxLimit().xxx);
+    float3 AdditionalDirection = EnvironmentLighting.RawLightDirection;
+	float3 ForwardAddColor;
+	const float3 AdditionalLightColor =
+		Evaluate_lilToon_OutlineAdditionalLights(
+			TranslatedWorldPosition,
+			OriginalTranslatedWorldPosition,
+			NormalWS,
+			bTransparent, AdditionalDirection, ColorTex.rgb, Alpha, ForwardAddColor);
+    if (!Is_lilToon_BuiltInPipeline())
+        MainLightColor = Clamp_lilToon_OutlineMainLightColor(EnvironmentLighting.DirectSHColor, AdditionalLightColor);
+	MainLightColor = min(MainLightColor, Get_lilToon_LightMaxLimit());
+	const float3 ResolvedOutlineColor =
+		lilOutlineColor.rgb;
+	float3 OutlineColor = ColorTex.rgb * ResolvedOutlineColor;
+	OutlineColor = lerp(
+		OutlineColor,
+		OutlineColor * MainLightColor,
+		saturate(lilOutlineControls.x));
+	if (bTransparent)
+	{
+		OutlineColor *= saturate(Alpha);
+	}
+	// BRP ForwardAdd is a separate contribution, outside the base light clamp.
+	OutlineColor = Blend_lilToon_ForwardAdd(OutlineColor, ForwardAddColor, lilLightControls.x);
+	OutColor = float4(
+		Prepare_lilToon_FoggedSourceColor(max(OutlineColor, 0.0f.xxx), Alpha, bTransparent, TranslatedWorldPosition, GetEyeIndex(StereoInput)),
+		saturate(Alpha));
+	#else
+	const float3 TranslatedWorldPosition = Get_lilToon_PixelTranslatedWorldPosition(SvPosition);
+	if (ShouldDiscard_lilToon_UDIMPixel(Get_lilToon_UDIMDiscardUV(Input)))
+	{
+		discard;
+	}
+	bool bIDMaskDissolveActive = false;
+	bool bIDMaskDissolveInvert = false;
+	const bool bIDMaskControlsDissolve =
+		Decode_lilToon_IDMaskDissolve(InlilIDMask, bIDMaskDissolveActive, bIDMaskDissolveInvert);
+	// OVERRIDE_ANIMATE_OUTLINE_UV is lilCalcUV(fd.uv0, _OutlineTex_ST, _OutlineTex_ScrollRotate):
+	// the outline branch has no parallax and no _ShiftBackfaceUV.
+	const float2 OutlineUV = Transform_lilToon_UVAnimated(
+		UV0,
+		lilOutlineColorTexST,
+		lilOutlineColorTexScrollRotate);
+	float4 ColorTex = Sample_lilToon_ColorTexture(
+		lilOutlineColorTex,
+		LIL_TEXTURE_SLOT_lilOutlineColorTex,
+		lilOutlineColorTexSampler,
+		OutlineUV);
+	ColorTex.rgb = ToneCorrect_lilToon(ColorTex.rgb, lilOutlineTexHSVG);
+	const float DissolveClipAlpha = Get_lilToon_ResolvedDissolveClipAlpha(
+		UV0,
+		UnityObjectPositionAndDistance.xyz,
+		bIDMaskControlsDissolve,
+		bIDMaskDissolveActive,
+		bIDMaskDissolveInvert);
+	#if LIL_OPAQUE_COVERAGE
+	float Alpha = 1.0f;
+	const bool bTransparent = false;
+	#else
+	float Alpha = Apply_lilToon_AlphaMask(
+		ColorTex.a * lilOutlineColor.a,
+		OutlineUV) * DissolveClipAlpha;
+	const bool bOpaque = abs(lilRenderStateControls.x) < 0.5f;
+	const bool bCutout = abs(lilRenderStateControls.x - 1.0f) < 0.5f ||
+		abs(lilRenderStateControls.x - 7.0f) < 0.5f;
+	const bool bTransparent = !bOpaque && !bCutout;
+	if (bOpaque)
+	{
+		Alpha = 1.0f;
+	}
+	else if (bCutout)
+	{
+		if (lilDitherControls.x > 0.5f)
+		{
+			// lil_common_frag.hlsl applies distance-fade alpha only in the
+			// cutout dither stage; ordinary cutout clipping is unaffected.
+			Alpha = Apply_lilToon_DistanceFadeAlphaOnly(
+				Alpha,
+				TranslatedWorldPosition,
+				UnityObjectPositionAndDistance.w);
+			Alpha = Apply_lilToon_DitherAlpha(Alpha, SvPosition);
+		}
+		// The outline Cutout always remaps alpha by fwidth, after Dither too, and
+		// discards only zero. Without AlphaToMask its blend ignores that alpha, so
+		// the target keeps 1 (the composite reads its alpha as coverage).
+		Alpha = saturate(
+			(Alpha - lilMainLightDirectionAndCutoff.w) /
+			max(fwidth(Alpha), 1.0e-4f) + 0.5f);
+		if (Alpha == 0.0f) discard;
+		// AlphaToMask on a single-sample target keeps the sample from alpha 0.5.
+		if (lilAlphaToCoverage > 0.1f && lilAlphaToCoverage <= 0.5f) clip(Alpha - 0.5f);
+		if (lilAlphaToCoverage <= 0.5f) Alpha = 1.0f;
+	}
+	else
+	{
+		clip(Alpha - lilMainLightDirectionAndCutoff.w);
+	}
+	#endif
+	clip(DissolveClipAlpha - 1.0e-4f);
+	#if LIL_TEMPORAL_OUTPUT
+	Write_lilToon_Temporal(SvPosition, TemporalCurrentClip, TemporalPreviousClip, OutColor, TemporalSurfaceDepth);
+	return;
+	#elif LIL_ATTENUATION_EXPORT
+	OutColor = Evaluate_lilToon_ExportFragment(SvPosition).xxxx;
+	return;
+	#endif
+
+
+	const float3 NormalWS = normalize(Input.TangentToWorld2.xyz);
+	const FlilToonEnvironmentLighting EnvironmentLighting = Resolve_lilToon_EnvironmentLighting(
+		TranslatedWorldPosition, lilMainLightDirectionAndCutoff.xyz, Get_lilToon_PipelineMainColor(),
+		Get_lilToon_CustomLightDirection(Input), 0.0f.xxx, 0.0f.xxx, GetEyeIndex(StereoInput));
+	// The outline v2f carries no light direction: fd.L keeps lilInitFragData's
+	// Unity up (0,1,0), to which SRP's LIL_GET_MAINLIGHT adds the additional lights.
+	float3 WeightedDirection = float3(0.0f, 0.0f, 1.0f);
+	float3 ForwardAddColor;
+    const float3 AdditionalColor = Evaluate_lilToon_OutlineAdditionalLights(
+		TranslatedWorldPosition, OriginalTranslatedWorldPosition, NormalWS,
+		bTransparent, WeightedDirection, ColorTex.rgb, Alpha, ForwardAddColor);
+    const float3 LightDirectionWS = Normalize_lilToon_EnvironmentDirection(WeightedDirection, float3(0.0f, 0.0f, 1.0f));
+	const float3 NormalVS = Transform_lilToon_WorldDirToViewCenter(NormalWS);
+	const float3 LightDirectionVS = Transform_lilToon_WorldDirToViewCenter(LightDirectionWS);
+	const float OutlineNdotL = dot(normalize(NormalVS.xy), normalize(LightDirectionVS.xy)) * 0.5f + 0.5f;
+    float3 MainLightColor = lilEnvironmentControls.x > 0.5f
+        ? Clamp_lilToon_OutlineMainLightColor(EnvironmentLighting.DirectSHColor, AdditionalColor)
+        : Clamp_lilToon_LightColor(lilMainLightColor.rgb);
+	MainLightColor = min(MainLightColor, Get_lilToon_LightMaxLimit());
+	const float3 ResolvedOutlineColor =
+		lilOutlineColor.rgb;
+	const float3 ResolvedOutlineLitColor =
+		lilOutlineLitColor.rgb;
+	const float3 OutlineBaseColor = ColorTex.rgb * ResolvedOutlineColor;
+	const float3 OutlineLitColor = lilOutlineControls2.x > 0.5f
+		? ColorTex.rgb * ResolvedOutlineLitColor
+		: ResolvedOutlineLitColor;
+	// Both lilOutlineLitColor.a and lilOutlineControls2.w are per-material uniforms (quad-uniform safe).
+	float SceneShadowAttenuation = 1.0f;
+	[branch] if (lilOutlineLitColor.a > 0.0f && lilOutlineControls2.w > 0.0f)
+	{
+		SceneShadowAttenuation = Evaluate_lilToon_OutlineSceneShadow(
+			TranslatedWorldPosition,
+			OriginalTranslatedWorldPosition,
+			normalize(lilMainLightDirectionAndCutoff.xyz),
+			NormalWS,
+			max(lilSceneShadowControls.y, 0.0f),
+			lilOutlineControls2.w,
+			Does_lilToon_MainLightCastSceneShadow());
+	}
+	// lilToon-master/Assets/lilToon/Shader/Includes/lil_common_frag.hlsl 386
+	const float OutlineLitFactor =
+		saturate(OutlineNdotL * lilOutlineControls2.y + lilOutlineControls2.z) *
+		saturate(lilOutlineLitColor.a) *
+		SceneShadowAttenuation;
+	float3 OutlineColor = lerp(OutlineBaseColor, OutlineLitColor, OutlineLitFactor);
+	OutlineColor = lerp(OutlineColor, OutlineColor * MainLightColor, saturate(lilOutlineControls.x));
+	// LIL_PREMULTIPLY closes the outline branch; lilDistanceFade runs after it.
+	if (bTransparent)
+	{
+		OutlineColor *= saturate(Alpha);
+	}
+	float DistanceFade;
+	OutlineColor = Apply_lilToon_OutlineDistanceFade(
+		OutlineColor,
+		Alpha,
+		TranslatedWorldPosition,
+		UnityObjectPositionAndDistance.w,
+		bTransparent,
+		DistanceFade);
+	ForwardAddColor *= 1.0f - DistanceFade;
+	OutlineColor = Blend_lilToon_ForwardAdd(OutlineColor, ForwardAddColor, lilLightControls.x);
+	OutColor = float4(
+		Prepare_lilToon_FoggedSourceColor(OutlineColor, Alpha, bTransparent, TranslatedWorldPosition, GetEyeIndex(StereoInput)),
+		saturate(Alpha));
+	#endif
+	if (lilEnvironmentControls.w > 0.5f)
+		OutColor.rgb = lilEnvironmentControls.w > 1.5f ? Get_lilToon_ReflectionSourceColor(LIL_REFLECTION_SOURCE_OFF, 0.0f)
+			: Get_lilToon_EnvironmentSourceColor(EnvironmentLighting.Source);
+	#if LIL_OPAQUE_COVERAGE
+	OutMask = float2(1.0f, 0.0f);
+	#else
+	OutMask = float2(1.0f, bCutout && lilAlphaToCoverage > 0.5f ? 1.0f : 0.0f);
+	#endif
+}
+#endif

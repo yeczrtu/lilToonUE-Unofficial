@@ -1,0 +1,40 @@
+// lilToon origin: Assets/lilToon/Shader/lts.shader, lts_gem.shader, lts_ref.shader, lts_ref_blur.shader.
+// UE port note: Base pass entry is intentionally thin; C++ selects the original lilToon shader family permutation.
+#define LIL_PIPELINE_FOG_USE_ATLAS 1
+#ifndef LIL_GEM
+#define LIL_GEM 0
+#endif
+#ifndef LIL_REFRACTION
+#define LIL_REFRACTION 0
+#endif
+#ifndef LIL_REFRACTION_BLUR2
+#define LIL_REFRACTION_BLUR2 0
+#endif
+#ifndef LIL_SHADOW_RECEIVER_OUTPUT
+#define LIL_SHADOW_RECEIVER_OUTPUT 0
+#endif
+#ifndef LIL_UE_SHADER_PROFILE
+#define LIL_UE_SHADER_PROFILE 0
+#endif
+// The Base pixel shader is at D3D's 64 SRV limit. It reads the primitive's transform from
+// per-draw constants (AddlilToonPrimitiveTransformBindings) instead of GPUScene, whose
+// instance and primitive buffers would take two slots.
+#define LIL_PRIMITIVE_DRAW_CONSTANTS PIXELSHADER
+
+#if LIL_SHADOW_RECEIVER_OUTPUT
+uint lilReceiverLightingChannelMask;
+#endif
+
+#if LIL_GEM_SHADOW_CASTER
+#include "/Plugin/lilToonUE/Private/lil_pass_shadowcaster_gem.ush"
+#elif LIL_UE_SHADER_PROFILE == 1
+#include "/Plugin/lilToonUE/Private/lil_pass_forward_lite.ush"
+#elif LIL_GEM
+#include "/Plugin/lilToonUE/Private/lil_pass_forward_gem.ush"
+#elif LIL_REFRACTION_BLUR2
+#include "/Plugin/lilToonUE/Private/lil_pass_forward_refblur.ush"
+#elif LIL_REFRACTION
+#include "/Plugin/lilToonUE/Private/lil_pass_forward_refraction.ush"
+#else
+#include "/Plugin/lilToonUE/Private/lil_pass_forward_normal.ush"
+#endif

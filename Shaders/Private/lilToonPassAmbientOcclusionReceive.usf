@@ -1,0 +1,24 @@
+// lilToonPassAmbientOcclusionReceive.usf
+// Receive mask of the ambient occlusion of the lilToon Post Process Volume (lilToonAmbientOcclusion.cpp): the meshes
+// whose material receives it at a strength other than 1 are drawn again with the vertex stages of the pass that wrote
+// their depth (lilToonPassDepth.usf, lilToonPassOutline.usf, lilToonPassFur.usf) and a depth test for equality, so
+// each sample of the mask gets the strength of the surface that owns its depth.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+
+// RenderState.AmbientOcclusionReceive of the material.
+float lilAmbientOcclusionReceive;
+
+void MainPS(
+	in INPUT_POSITION_QUALIFIERS float4 SvPosition : SV_Position
+	OPTIONAL_OutDepthConservative,
+	out float OutReceive : SV_Target0)
+{
+#if OUTPUT_PIXEL_DEPTH_OFFSET
+	// The passes that wrote the depth output it like this; the same output keeps the depths equal.
+	OutDepth = SvPosition.z;
+#endif
+	OutReceive = lilAmbientOcclusionReceive;
+}

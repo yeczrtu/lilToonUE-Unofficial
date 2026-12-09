@@ -1,0 +1,14 @@
+// lilToon origin: lil_pass_forward_gem.hlsl / lts_gem.shader.
+#ifndef LIL_PASS_FORWARD_GEM_UE_INCLUDED
+#define LIL_PASS_FORWARD_GEM_UE_INCLUDED
+#define LIL_GEM 1
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+#include "/Plugin/lilToonUE/Private/lil_common.ush"
+#include "/Plugin/lilToonUE/Private/lilToonGemVertexLighting.ush"
+#include "/Plugin/lilToonUE/Private/lil_common_appdata.ush"
+#include "/Plugin/lilToonUE/Private/lil_common_vert.ush"
+#include "/Plugin/lilToonUE/Private/lil_common_frag_gem.ush"
+#endif

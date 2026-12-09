@@ -1,0 +1,15 @@
+#ifndef LIL_SHADOW_MASK_TYPES_INCLUDED
+#define LIL_SHADOW_MASK_TYPES_INCLUDED
+
+static const uint LIL_SHADOW_MASK_TYPE_STRENGTH = 0u;
+static const uint LIL_SHADOW_MASK_TYPE_FLAT = 1u;
+static const uint LIL_SHADOW_MASK_TYPE_SDF = 2u;
+
+float Resolve_lilToon_ShadowAAStrength(uint ShadowMaskType, float AAStrength)
+{
+	// Upstream lil_common_frag.hlsl sets its local aastrencth to zero for SDF
+	// shadows. Other shadow-mask modes retain the material's _AAStrength.
+	return ShadowMaskType == LIL_SHADOW_MASK_TYPE_SDF ? 0.0f : saturate(AAStrength);
+}
+
+#endif

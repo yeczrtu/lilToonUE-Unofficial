@@ -1,0 +1,56 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+#include "/Engine/Private/TonemapCommon.ush"
+#include "lilToonTonemappers.ush"
+
+float4 SvPositionToSourceUV;
+float2 SourceUVMin;
+float2 SourceUVMax;
+uint Mode;
+uint OutputDevice;
+uint OutputGamut;
+uint SDRInvEOTF;
+Texture2D SourceColor;
+SamplerState SourceSampler;
+
+void MainPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	float2 UV = clamp(ApplyScreenTransform(SvPosition.xy, SvPositionToSourceUV), SourceUVMin, SourceUVMax);
+	float4 Source = SourceColor.SampleLevel(SourceSampler, UV, 0);
+	const float3x3 AP1ToRec709 = mul(XYZ_2_sRGB_MAT, mul(D60_2_D65_CAT, AP1_2_XYZ_MAT));
+	const float3x3 Rec709ToAP1 = mul(XYZ_2_AP1_MAT, mul(D65_2_D60_CAT, sRGB_2_XYZ_MAT));
+	float3 Linear709 = WorkingColorSpace.bIsSRGB ? Source.rgb :
+		mul(AP1ToRec709, mul((float3x3)WorkingColorSpace.ToAP1, Source.rgb));
+	// UE's exposed scene values are relative to SDR white. The GT7 reference
+	// uses 100-nit framebuffer units and a 250-nit SDR white; convert the input
+	// units as well as the reference's reciprocal output normalization.
+	// Exposure has already been applied by UE and is not applied again here.
+	const float GT7SDRWhiteToFramebuffer = 250.0 / 100.0;
+	float3 OperatorInput = Mode == 3u ? Linear709 * GT7SDRWhiteToFramebuffer : Linear709;
+	// Preserve signed operator results until the actual display gamut is known.
+	float3 Color = LilApplyTonemapperRaw(OperatorInput, Mode);
+	if (OutputGamut != TONEMAPPER_GAMUT_sRGB_D65)
+	{
+		Color = mul(OutputGamutMappingMatrix(OutputGamut), mul(Rec709ToAP1, Color));
+	}
+	Color = LilMapTonemapperOutputGamut(Color, RGBtoXYZMatrix(OutputGamut)[1]);
+	// Apply display gamma only after resolving the output gamut: fractional
+	// powers of the signed intermediate components are undefined.
+	Color = pow(Color, InverseGamma.y);
+	if (OutputDevice == TONEMAPPER_OUTPUT_sRGB)
+	{
+		Color = SDRInvEOTF == 0 ? LinearToSrgb(Color) : pow(Color, 1.0 / 2.4);
+	}
+	else if (OutputDevice == TONEMAPPER_OUTPUT_Rec709)
+	{
+		Color = LinearTo709Branchless(Color);
+	}
+	else if (OutputDevice == TONEMAPPER_OUTPUT_ExplicitGammaMapping)
+	{
+		Color = pow(Color, InverseGamma.z);
+	}
+	// TONEMAPPER_OUTPUT_WithToneCurve (Movie Render Queue, Final Color (with tone
+	// curve) captures, a Float RGBA back buffer) stays linear like UE's own output;
+	// the writer applies the transfer function. InverseGamma.y is 1 there.
+	OutColor = float4(Color, Source.a);
+}

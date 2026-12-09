@@ -1,0 +1,9 @@
+// lilToon origin: Assets/lilToon/Shader/Includes/lil_pass_forward_normal.hlsl with lts_ref.shader defines.
+// UE port note: Refraction keeps the normal forward entry point. The C++ family permutation sets
+// LIL_REFRACTION, which enables the original refraction family resources (SetlilToonOriginalFamilyDefines).
+#ifndef LIL_PASS_FORWARD_REFRACTION_UE_INCLUDED
+#define LIL_PASS_FORWARD_REFRACTION_UE_INCLUDED
+
+#include "/Plugin/lilToonUE/Private/lil_pass_forward_normal.ush"
+
+#endif // LIL_PASS_FORWARD_REFRACTION_UE_INCLUDED

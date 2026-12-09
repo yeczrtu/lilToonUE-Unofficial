@@ -1,0 +1,47 @@
+#pragma once
+
+#if VERTEXSHADER
+// UE's vertex factories rotate TangentX/TangentZ by LocalToWorld with its scale
+// removed (CalcTangentToWorld). lilToon's lilGetVertexNormalInputs transforms the
+// normal by the inverse transpose and the tangent by the object matrix, normalizing
+// each per vertex. The two agree only under uniform scale, where callers keep the
+// VF's values bit for bit.
+bool Has_lilToon_NonUniformScale(FVertexFactoryIntermediates VFIntermediates)
+{
+	const float3 InvScale = GetInstanceData(VFIntermediates).InvNonUniformScale;
+	return InvScale.x != InvScale.y || InvScale.y != InvScale.z;
+}
+
+// lilTransformNormalOStoWS(normalOS, true). LocalToWorld is Scale * Rotation, so its
+// inverse transpose is InvScale * Rotation = InvScale^2 * LocalToWorld.
+float3 Transform_lilToon_UnityNormalToWorld(FVertexFactoryIntermediates VFIntermediates, float3 NormalLS)
+{
+	const FInstanceSceneData InstanceData = GetInstanceData(VFIntermediates);
+	return normalize(mul(NormalLS * Square(InstanceData.InvNonUniformScale), DFToFloat3x3(InstanceData.LocalToWorld)));
+}
+
+// lilTransformDirOStoWS(tangentOS.xyz, true).
+float3 Transform_lilToon_UnityTangentToWorld(FVertexFactoryIntermediates VFIntermediates, float3 TangentLS)
+{
+	return normalize(mul(TangentLS, DFToFloat3x3(GetInstanceData(VFIntermediates).LocalToWorld)));
+}
+
+// Rewrites the VF's interpolated basis with Unity's per-vertex transforms. TangentToWorld2.w
+// (binormal sign times determinant sign) stays as the VF wrote it, and the tessellation and
+// fur geometry shaders interpolate the rewritten vectors.
+void Apply_lilToon_UnityTangentToWorld(
+	inout FVertexFactoryInterpolantsVSToPS Interps,
+	FVertexFactoryIntermediates VFIntermediates,
+	float3x3 TangentToLocal)
+{
+	if (!Has_lilToon_NonUniformScale(VFIntermediates))
+	{
+		return;
+	}
+	Interps.TangentToWorld0.xyz = Transform_lilToon_UnityTangentToWorld(VFIntermediates, TangentToLocal[0]);
+	Interps.TangentToWorld2.xyz = Transform_lilToon_UnityNormalToWorld(VFIntermediates, TangentToLocal[2]);
+#if USE_WORLDVERTEXNORMAL_CENTER_INTERPOLATION
+	Interps.TangentToWorld2_Center.xyz = Interps.TangentToWorld2.xyz;
+#endif
+}
+#endif

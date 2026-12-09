@@ -1,0 +1,113 @@
+// Full Gem: lil_pass_shadowcaster.hlsl / lil_common_frag_alpha.hlsl.
+// Multi Gem declares no transparent keyword in this pass, hence LIL_RENDER == 0.
+// The Depth processor draws every family's depth through this pass: the depth
+// prepass (lil_pass_depthonly.hlsl), the ScreenSpace scene shadow depth and the
+// light-view casters (lil_pass_shadowcaster.hlsl).
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+#include "/Plugin/lilToonUE/Private/lil_common.ush"
+#include "/Plugin/lilToonUE/Private/lilToonInterpolatorSemantics.ush"
+#include "/Plugin/lilToonUE/Private/lilToonIDMask.ush"
+
+#if PIXELSHADER
+float lilReferenceShadowProjection;
+float4 lilShadowMapCasterControls;
+float4 lilShadowMapLightPosition;
+// Unity's runtime _DitherMaskLOD volume (4x4x16, Point, Repeat on all axes), sampled at every texel in a
+// Unity 2022.3.62f3 shader and read back. Bit y*4+x of slice z is
+// texel (x, y, z); the lookup is UnityStandardShadow.cginc's float3(vpos.xy * 0.25, alpha * 0.9375).
+float Sample_lilToon_GemShadowDither(float2 PixelPosition, float Alpha)
+{
+	static const uint Slices[16] = {0x0000u, 0x0001u, 0x0401u, 0x0501u, 0x0505u, 0x0525u, 0x8525u, 0xa525u, 0x5adau, 0x7adau, 0xfadau, 0xfafau, 0xfafeu, 0xfbfeu, 0xfffeu, 0xffffu};
+	const uint2 XY = (uint2)floor(frac(PixelPosition * 0.25f) * 4.0f);
+	const uint Z = (uint)floor(frac(Alpha * 0.9375f) * 16.0f);
+	return (float)((Slices[Z] >> (XY.y * 4u + XY.x)) & 1u);
+}
+
+void MainPS(
+	in INPUT_POSITION_QUALIFIERS float4 SvPosition : SV_Position,
+	FVertexFactoryInterpolantsVSToPS Input,
+	float4 UnityObjectPositionAndDistance : LILTOON_UNITY_OBJECT_POSITION_SEMANTIC,
+	float4 InlilIDMask : LILTOON_IDMASK_SEMANTIC,
+	in FStereoPSInput StereoInput
+	OPTIONAL_IsFrontFace
+	OPTIONAL_OutDepthConservative)
+{
+	StereoSetupPS(StereoInput);
+#if OUTPUT_PIXEL_DEPTH_OFFSET
+	OutDepth = SvPosition.z;
+#endif
+	// lilReferenceShadowProjection: 1 or 0 for a light-view caster with or without the
+	// 3D dither, -1 for the ScreenSpace scene shadow depth, -2 for the depth prepass,
+	// -3 for an early scene depth veto, which covers the whole geometry.
+	if (lilReferenceShadowProjection < -2.5f) return;
+	const bool Caster = lilReferenceShadowProjection > -1.5f;
+	const bool Gem = abs(lilRenderStateControls.x - 5.0f) < 0.25f;
+	// The Depth processor marks the Lite profile, whose alpha has no UDIM, layer,
+	// alpha mask, dissolve or dither stage (!defined(LIL_LITE) upstream).
+	const bool Lite = lilShadowMapLightPosition.w > 0.5f;
+	const uint Mode = (uint)round(lilRenderStateControls.x);
+	if (!Lite && ShouldDiscard_lilToon_UDIMPixel(Get_lilToon_UDIMDiscardUV(Input))) discard;
+	if (Gem && lilGemPassControls.x > 0.5f) return;
+	if (Mode == 0u) return;
+	const float2 UV = Get_lilToon_UV(Input, 0);
+	const float Facing = Get_lilToon_FacingSign(Input, bIsFrontFace);
+	const float3 Position = Get_lilToon_PixelTranslatedWorldPosition(SvPosition);
+	// The depth prepass keeps the colour pass's parallax (lil_common_frag.ush) so its
+	// depth follows the drawn silhouette. Casters have none.
+	float2 ParallaxOffset = 0.0f.xx;
+	// Apply_lilToon_ParallaxUV takes and returns the main UV after _MainTex_ST (lilParallax).
+	float2 MainUV = Calc_lilToon_MainUV(Calc_lilToon_DoubleSideUV(UV, Facing));
+	if (!Caster && !Lite)
+	{
+		MainUV = Apply_lilToon_ParallaxUV(MainUV, Input, Position, ParallaxOffset);
+	}
+	float4 Unlit2, Unlit3;
+	float3 LayerEdge;
+	// No AudioLink fragment evaluation, normal mapping or HSVG in this pass.
+	float Alpha = Get_lilToon_MainColor(UV + ParallaxOffset, MainUV, Input, 0.0f.xxx, Facing,
+		Position, UnityObjectPositionAndDistance.xyz, 0.0f, 1.0f, Unlit2, Unlit3, LayerEdge).a;
+	if (Lite) Alpha = Convert_lilToon_SourceTextureSample(lilMainTex.Sample(lilMainTexSampler, MainUV), LIL_TEXTURE_SLOT_lilMainTex).a * lilBaseColor.a;
+	else Alpha = Apply_lilToon_AlphaMask(Alpha, MainUV);
+	// Upstream ShadowCaster keeps ID-masked vertices but still applies the ID-driven dissolve flags.
+	bool Active = false;
+	bool Invert = false;
+	const bool Controls = Decode_lilToon_IDMaskDissolve(InlilIDMask, Active, Invert);
+	const float DissolveAlpha = Lite ? 1.0f : Get_lilToon_ResolvedDissolveClipAlpha(
+		UV + ParallaxOffset, UnityObjectPositionAndDistance.xyz, Controls, Active, Invert);
+	Alpha *= DissolveAlpha;
+	// The prepass must not keep depth the colour pass discards: lil_common_frag.ush also
+	// clips the dissolve itself.
+	if (!Caster) clip(DissolveAlpha - 1.0e-4f);
+	if (Mode == 1u || Mode == 7u)
+	{
+		const bool bDither = !Lite && lilDitherControls.x > 0.5f;
+		if (bDither)
+		{
+			// OVERRIDE_DITHER: a ShadowCaster fades only under a perspective light
+			// (LIL_MATRIX_P._m33 == 0); the ScreenSpace scene shadow depth stands for
+			// the directional light.
+			if (!Caster || (lilReferenceShadowProjection > -0.5f && ResolvedView.ViewToClip[3][3] == 0.0f))
+			{
+				Alpha = Apply_lilToon_DistanceFadeAlphaOnly(Alpha, Position, UnityObjectPositionAndDistance.w, Facing);
+			}
+			Alpha = Apply_lilToon_DitherAlpha(Alpha, SvPosition);
+		}
+		// Casters clip the dithered alpha at _Cutoff (lil_common_frag_alpha.hlsl); the
+		// colour pass discards only a dithered 0, which the prepass follows.
+		clip(Alpha - (bDither && !Caster ? 0.5f : lilMainLightDirectionAndCutoff.w));
+		return;
+	}
+	clip(Alpha - lilMainLightDirectionAndCutoff.w);
+	// LIL_SUBPASS_TRANSPARENT_MODE 0: directional and point casters dither; a spot
+	// SHADOWS_DEPTH and the depth prepass compare with _SubpassCutoff directly.
+	float AlphaRef = Alpha;
+	if (Caster && (lilReferenceShadowProjection >= 0.0f ? lilReferenceShadowProjection : lilGemPassControls.y) > 0.5f)
+	{
+		AlphaRef = Sample_lilToon_GemShadowDither(SvPosition.xy, Alpha);
+	}
+	clip(AlphaRef - lilRenderStateControls4.x);
+}
+#endif

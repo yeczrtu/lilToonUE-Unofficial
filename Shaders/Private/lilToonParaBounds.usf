@@ -1,0 +1,40 @@
+// lilToonParaBounds.usf
+// The rectangle around every covered lilToon texel of a view, for paras in lilToon Bounds space
+// (lilToonPostProcessEffects.cpp). The result stays on the GPU: lilToonPostProcessColor.ush reads it.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D lilColorTexture;
+// The lilToon viewport in lilToon texels: xy min, zw max (exclusive).
+uint4 BoundsViewRect;
+// Cleared to 0xFFFFFFFF. Every element is a minimum: minX, minY, ~maxX, ~maxY.
+RWBuffer<uint> RWParaBounds;
+
+groupshared uint GroupBounds[4];
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID, uint GroupIndex : SV_GroupIndex)
+{
+	if (GroupIndex < 4u)
+	{
+		GroupBounds[GroupIndex] = 0xFFFFFFFFu;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	const uint2 Texel = BoundsViewRect.xy + DispatchThreadId.xy;
+	// Coverage of at least one 8-bit step, so filtering leftovers do not widen the rectangle.
+	if (all(Texel < BoundsViewRect.zw) && lilColorTexture.Load(int3(Texel, 0)).a >= 1.0f / 255.0f)
+	{
+		InterlockedMin(GroupBounds[0], Texel.x);
+		InterlockedMin(GroupBounds[1], Texel.y);
+		InterlockedMin(GroupBounds[2], ~Texel.x);
+		InterlockedMin(GroupBounds[3], ~Texel.y);
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	// One global atomic per element and group.
+	if (GroupIndex < 4u && GroupBounds[GroupIndex] != 0xFFFFFFFFu)
+	{
+		InterlockedMin(RWParaBounds[GroupIndex], GroupBounds[GroupIndex]);
+	}
+}

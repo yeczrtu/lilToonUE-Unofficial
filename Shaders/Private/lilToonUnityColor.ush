@@ -1,0 +1,23 @@
+#ifndef LILTOON_UNITY_COLOR_INCLUDED
+#define LILTOON_UNITY_COLOR_INCLUDED
+
+// Unity built-in shaders, UnityCG.cginc GammaToLinearSpaceExact / LinearToGammaSpaceExact
+// (MIT; ThirdParty/UnityBuiltinShaders/LICENSE). The exact transfer functions include a distinct >1 HDR branch.
+float GammaToLinear_lilToon_Unity(float V)
+{
+    return V <= 0.04045f ? V / 12.92f : (V < 1.0f ? pow((V + 0.055f) / 1.055f, 2.4f) : pow(V, 2.2f));
+}
+float LinearToGamma_lilToon_Unity(float V)
+{
+    return V <= 0.0f ? 0.0f : (V <= 0.0031308f ? 12.92f * V : (V < 1.0f ? 1.055f * pow(V, 0.4166667f) - 0.055f : pow(V, 0.45454545f)));
+}
+float3 GammaToLinear_lilToon_Unity(float3 V)
+{
+    return float3(GammaToLinear_lilToon_Unity(V.r), GammaToLinear_lilToon_Unity(V.g), GammaToLinear_lilToon_Unity(V.b));
+}
+float3 LinearToGamma_lilToon_Unity(float3 V)
+{
+    return float3(LinearToGamma_lilToon_Unity(V.r), LinearToGamma_lilToon_Unity(V.g), LinearToGamma_lilToon_Unity(V.b));
+}
+
+#endif

@@ -1,0 +1,273 @@
+// Edge-aware, frame-independent a-trous filter for lilToon RT visibility.
+
+#include "/Engine/Private/Common.ush"
+
+Texture2D<float2> InputVisibilityAndHitDistance;
+Texture2D<float> ReceiverDepth;
+Texture2D<float2> ReceiverNormal;
+Texture2D<uint> ReceiverCoverageAndLightingChannels;
+RWTexture2D<float2> OutputVisibilityAndHitDistance;
+
+int4 ReceiverViewRect;
+int4 ViewRect;
+int2 OutputExtent;
+uint LightLightingChannelMask;
+uint FilterStep;
+float DepthWeightScale;
+float NormalWeightExponent;
+float HitDistanceWeightScale;
+
+static const uint LILTOON_RECEIVER_COVERAGE_BIT = 0x80u;
+static const uint LILTOON_RECEIVER_LIGHTING_CHANNEL_BITS = 0x07u;
+static const uint LILTOON_SHADOW_FILTER_SHARED_HALO = 4u;
+static const uint LILTOON_SHADOW_FILTER_SHARED_WIDTH =
+	LILTOON_SHADOW_FILTER_GROUP_SIZE_X + LILTOON_SHADOW_FILTER_SHARED_HALO * 2u;
+static const uint LILTOON_SHADOW_FILTER_SHARED_HEIGHT =
+	LILTOON_SHADOW_FILTER_GROUP_SIZE_Y + LILTOON_SHADOW_FILTER_SHARED_HALO * 2u;
+groupshared float2 GlilToonShadowSignalTile
+	[LILTOON_SHADOW_FILTER_SHARED_HEIGHT]
+	[LILTOON_SHADOW_FILTER_SHARED_WIDTH];
+
+float3 Decode_lilToon_FilterOctahedralNormal(float2 Encoded)
+{
+	float3 Normal = float3(Encoded, 1.0f - abs(Encoded.x) - abs(Encoded.y));
+	if (Normal.z < 0.0f)
+	{
+		Normal.xy = (1.0f - abs(Normal.yx)) * select(Normal.xy >= 0.0f, 1.0f, -1.0f);
+	}
+	return normalize(Normal);
+}
+
+float2 Get_lilToon_FilterViewportUV(uint2 OutputPixel)
+{
+	return (float2(OutputPixel) + 0.5f) / float2(OutputExtent);
+}
+
+uint2 Get_lilToon_FilterReceiverPixel(uint2 OutputPixel)
+{
+	const float2 ViewportUV = Get_lilToon_FilterViewportUV(OutputPixel);
+	const float2 ReceiverViewMin = float2(ReceiverViewRect.xy);
+	const float2 ReceiverViewSize = float2(ReceiverViewRect.zw - ReceiverViewRect.xy);
+	return (uint2)clamp(
+		floor(ReceiverViewMin + ViewportUV * ReceiverViewSize),
+		ReceiverViewMin,
+		float2(ReceiverViewRect.zw - 1));
+}
+
+float3 Reconstruct_lilToon_FilterTranslatedWorldPosition(
+	uint2 ReceiverPixel,
+	float DeviceZ)
+{
+	// Use the center of the exact depth/normal texel selected for this output
+	// sample. This keeps the geometric guides mutually aligned when the shadow
+	// signal runs below full resolution or the receiver/view rects differ.
+	const float2 ReceiverViewMin = float2(ReceiverViewRect.xy);
+	const float2 ReceiverViewSize = max(
+		float2(ReceiverViewRect.zw - ReceiverViewRect.xy),
+		1.0f.xx);
+	const float2 ReceiverViewportUV =
+		((float2(ReceiverPixel) + 0.5f) - ReceiverViewMin) / ReceiverViewSize;
+	const float2 ViewSvPosition =
+		float2(ViewRect.xy) +
+		ReceiverViewportUV * float2(ViewRect.zw - ViewRect.xy);
+	float4 Position = mul(
+		float4(ViewSvPosition, DeviceZ, 1.0f),
+		View.SVPositionToTranslatedWorld);
+	return Position.xyz * rcp(Position.w);
+}
+
+bool Load_lilToon_FilterGuide(
+	uint2 OutputPixel,
+	out float3 TranslatedWorldPosition,
+	out float3 WorldNormal)
+{
+	const uint2 ReceiverPixel = Get_lilToon_FilterReceiverPixel(OutputPixel);
+	const uint PackedCoverageAndChannels =
+		ReceiverCoverageAndLightingChannels.Load(int3(ReceiverPixel, 0));
+	const bool bCovered =
+		(PackedCoverageAndChannels & LILTOON_RECEIVER_COVERAGE_BIT) != 0u;
+	const bool bLightingChannelMatches =
+		((PackedCoverageAndChannels & LILTOON_RECEIVER_LIGHTING_CHANNEL_BITS) &
+		 LightLightingChannelMask) != 0u;
+
+	if (!bCovered || !bLightingChannelMatches)
+	{
+		TranslatedWorldPosition = 0.0f.xxx;
+		WorldNormal = float3(0.0f, 0.0f, 1.0f);
+		return false;
+	}
+
+	const float DeviceZ = ReceiverDepth.Load(int3(ReceiverPixel, 0));
+	if (DeviceZ <= 0.0f)
+	{
+		TranslatedWorldPosition = 0.0f.xxx;
+		WorldNormal = float3(0.0f, 0.0f, 1.0f);
+		return false;
+	}
+
+	TranslatedWorldPosition =
+		Reconstruct_lilToon_FilterTranslatedWorldPosition(ReceiverPixel, DeviceZ);
+	WorldNormal = Decode_lilToon_FilterOctahedralNormal(
+		ReceiverNormal.Load(int3(ReceiverPixel, 0)));
+	return true;
+}
+
+float Get_lilToon_ATrousKernelWeight(int Offset)
+{
+	const int AbsoluteOffset = abs(Offset);
+	return AbsoluteOffset == 0 ? 0.375f :
+		(AbsoluteOffset == 1 ? 0.25f : 0.0625f);
+}
+
+[numthreads(LILTOON_SHADOW_FILTER_GROUP_SIZE_X, LILTOON_SHADOW_FILTER_GROUP_SIZE_Y, 1)]
+void MainCS(
+	uint3 DispatchThreadId : SV_DispatchThreadID,
+	uint3 GroupId : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID,
+	uint GroupIndex : SV_GroupIndex)
+{
+	const uint2 OutputPixel = DispatchThreadId.xy;
+	const bool bUseSharedSignalTile =
+		(FilterStep == 1u || FilterStep == 2u);
+	if (bUseSharedSignalTile)
+	{
+		const uint SharedElementCount =
+			LILTOON_SHADOW_FILTER_SHARED_WIDTH *
+			LILTOON_SHADOW_FILTER_SHARED_HEIGHT;
+		const uint GroupThreadCount =
+			LILTOON_SHADOW_FILTER_GROUP_SIZE_X *
+			LILTOON_SHADOW_FILTER_GROUP_SIZE_Y;
+		for (uint SharedIndex = GroupIndex;
+			 SharedIndex < SharedElementCount;
+			 SharedIndex += GroupThreadCount)
+		{
+			const uint2 SharedPixel = uint2(
+				SharedIndex % LILTOON_SHADOW_FILTER_SHARED_WIDTH,
+				SharedIndex / LILTOON_SHADOW_FILTER_SHARED_WIDTH);
+			const int2 SourcePixel = clamp(
+				int2(GroupId.xy) * int2(
+					LILTOON_SHADOW_FILTER_GROUP_SIZE_X,
+					LILTOON_SHADOW_FILTER_GROUP_SIZE_Y) +
+				int2(SharedPixel) - int(LILTOON_SHADOW_FILTER_SHARED_HALO),
+				int2(0, 0),
+				OutputExtent - 1);
+			GlilToonShadowSignalTile[SharedPixel.y][SharedPixel.x] =
+				InputVisibilityAndHitDistance.Load(int3(SourcePixel, 0));
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	if (any(OutputPixel >= (uint2)OutputExtent))
+	{
+		return;
+	}
+
+	const uint2 SharedCenterPixel =
+		GroupThreadId.xy + LILTOON_SHADOW_FILTER_SHARED_HALO;
+	const float2 CenterSignal = bUseSharedSignalTile
+		? GlilToonShadowSignalTile[SharedCenterPixel.y][SharedCenterPixel.x]
+		: InputVisibilityAndHitDistance.Load(int3(OutputPixel, 0));
+	float3 CenterPosition;
+	float3 CenterNormal;
+	if (!Load_lilToon_FilterGuide(
+		OutputPixel,
+		CenterPosition,
+		CenterNormal))
+	{
+		OutputVisibilityAndHitDistance[OutputPixel] = CenterSignal;
+		return;
+	}
+	const float CenterHitDistance = CenterSignal.y;
+
+	float WeightedVisibility = 0.0f;
+	float TotalWeight = 0.0f;
+
+	UNROLL
+	for (int OffsetY = -2; OffsetY <= 2; ++OffsetY)
+	{
+		UNROLL
+		for (int OffsetX = -2; OffsetX <= 2; ++OffsetX)
+		{
+			const int2 SamplePosition = clamp(
+				int2(OutputPixel) + int2(OffsetX, OffsetY) * int(FilterStep),
+				int2(0, 0),
+				OutputExtent - 1);
+			const uint2 SamplePixel = (uint2)SamplePosition;
+
+			float3 SampleWorldPosition;
+			float3 SampleWorldNormal;
+			float2 SampleSignal;
+			// The center guide and signal were loaded before the loop. Reusing them
+			// removes redundant texture reads without changing the tap order.
+			if (OffsetX == 0 && OffsetY == 0)
+			{
+				SampleWorldPosition = CenterPosition;
+				SampleWorldNormal = CenterNormal;
+				SampleSignal = CenterSignal;
+			}
+			else
+			{
+				if (!Load_lilToon_FilterGuide(
+					SamplePixel,
+					SampleWorldPosition,
+					SampleWorldNormal))
+				{
+					continue;
+				}
+				if (bUseSharedSignalTile)
+				{
+					const int2 SharedSamplePixel =
+						int2(SharedCenterPixel) +
+						int2(OffsetX, OffsetY) * int(FilterStep);
+					SampleSignal = GlilToonShadowSignalTile
+						[SharedSamplePixel.y][SharedSamplePixel.x];
+				}
+				else
+				{
+					SampleSignal = InputVisibilityAndHitDistance.Load(
+						int3(SamplePixel, 0));
+				}
+			}
+			const float SampleHitDistance = SampleSignal.y;
+
+			const float KernelWeight =
+				Get_lilToon_ATrousKernelWeight(OffsetX) *
+				Get_lilToon_ATrousKernelWeight(OffsetY);
+			const float PlaneDistance = abs(dot(
+				SampleWorldPosition - CenterPosition,
+				CenterNormal));
+			const float DepthWeight = exp2(-PlaneDistance * DepthWeightScale);
+			const float NormalWeight = pow(
+				saturate(dot(CenterNormal, SampleWorldNormal)),
+				NormalWeightExponent);
+
+			float HitDistanceWeight = 1.0f;
+			const bool bCenterHit = CenterHitDistance >= 0.0f;
+			const bool bSampleHit = SampleHitDistance >= 0.0f;
+			if (bCenterHit != bSampleHit)
+			{
+				HitDistanceWeight = 0.05f;
+			}
+			else if (bCenterHit)
+			{
+				const float LogDistanceDelta = abs(
+					log2(1.0f + CenterHitDistance) -
+					log2(1.0f + SampleHitDistance));
+				HitDistanceWeight = exp2(
+					-LogDistanceDelta * HitDistanceWeightScale);
+			}
+
+			const float Weight =
+				KernelWeight * DepthWeight * NormalWeight * HitDistanceWeight;
+			WeightedVisibility += SampleSignal.x * Weight;
+			TotalWeight += Weight;
+		}
+	}
+
+	const float FilteredVisibility = TotalWeight > 1.0e-6f
+		? WeightedVisibility / TotalWeight
+		: CenterSignal.x;
+	OutputVisibilityAndHitDistance[OutputPixel] = float2(
+		saturate(FilteredVisibility),
+		CenterSignal.y);
+}

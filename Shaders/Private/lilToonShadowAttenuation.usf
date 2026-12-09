@@ -1,0 +1,14 @@
+#include "/Engine/Private/Common.ush"
+Texture2D<float> lilSceneShadowRawTexture;
+#define lilSceneShadowFilteredTexture lilSceneShadowRawTexture
+#define lilSceneShadowEngineSpotTexture lilSceneShadowRawTexture
+TextureCube lilSceneShadowEngineCubeTexture;
+static const float4 lilSceneShadowControls = 0;
+static const float4 lilSceneShadowBackendControls = 0;
+#include "/Plugin/lilToonUE/Private/lilToonShadowMap.ush"
+#include "/Plugin/lilToonUE/Private/lilToonShadowAttenuation.ush"
+void MainPS(float4 Position : SV_Position, out float Attenuation : SV_Target0)
+{
+    ResolvedView = ResolveView();
+    Attenuation = Evaluate_lilToon_ExportBackground(Position.xy);
+}

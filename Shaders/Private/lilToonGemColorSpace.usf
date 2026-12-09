@@ -1,0 +1,39 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#if LIL_GEM_SAMPLES > 1
+Texture2DMS<float4, LIL_GEM_SAMPLES> GemColorMS;
+#else
+Texture2D<float4> GemColor;
+#endif
+uint ToGamma;
+// Unity 2022.3 UnityCG: exact source-space conversion, including its HDR branch
+// (Unity built-in shaders, MIT; ThirdParty/UnityBuiltinShaders/LICENSE).
+float UnityGammaToLinear(float V)
+{
+ return V <= 0.04045f ? V / 12.92f : (V < 1.0f ? pow((V + 0.055f) / 1.055f, 2.4f) : pow(V, 2.2f));
+}
+float UnityLinearToGamma(float V)
+{
+ return V <= 0.0f ? 0.0f : (V <= 0.0031308f ? 12.92f * V : (V < 1.0f ? 1.055f * pow(V, 0.4166667f) - 0.055f : pow(V, 0.45454545f)));
+}
+void MainPS(float4 Position : SV_Position,
+#if LIL_GEM_SAMPLES > 1
+	uint SampleIndex : SV_SampleIndex,
+#endif
+	out float4 Color : SV_Target0)
+{
+#if LIL_GEM_SAMPLES > 1
+	Color = GemColorMS.Load(uint2(Position.xy), SampleIndex);
+#else
+	Color = GemColor.Load(int3(Position.xy, 0));
+#endif
+	if ((ToGamma & 2u) != 0u)
+ {
+  Color.rgb = (ToGamma & 1u) != 0u
+   ? float3(UnityLinearToGamma(Color.r), UnityLinearToGamma(Color.g), UnityLinearToGamma(Color.b))
+   : float3(UnityGammaToLinear(Color.r), UnityGammaToLinear(Color.g), UnityGammaToLinear(Color.b));
+ }
+ else Color.rgb = ToGamma != 0u ? LinearToSrgb(Color.rgb) : sRGBToLinear(Color.rgb);
+	Color.rgb = float3(isfinite(Color.r) ? Color.r : 0.0f,
+		isfinite(Color.g) ? Color.g : 0.0f, isfinite(Color.b) ? Color.b : 0.0f);
+}

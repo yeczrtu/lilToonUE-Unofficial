@@ -1,0 +1,37 @@
+#include "/Engine/Private/Common.ush"
+
+float4 SceneRect;
+float2 LilSize;
+Texture2D<float4> TemporalVelocity;
+Texture2D<float4> LilColor;
+Texture2DMS<float4> LilColorMS;
+#if LIL_TEMPORAL_AUXILIARY_DEPTH
+Texture2D<float> TemporalRasterDepth;
+Texture2D<float> LilDepth;
+Texture2DMS<float> LilDepthMS;
+#endif
+
+void MainPS(float4 SvPosition : SV_POSITION, out float4 OutVelocity : SV_Target0)
+{
+	const uint2 Pixel = min(uint2((SvPosition.xy - SceneRect.xy) / SceneRect.zw * LilSize), uint2(LilSize) - 1u);
+	const float4 Velocity = TemporalVelocity.Load(int3(Pixel, 0));
+	// Clear is invalid; encoded zero motion is ~0.5 and must still be written.
+	clip(Velocity.x - 1.0e-8f);
+#if LIL_TEMPORAL_SAMPLES > 1
+	clip(LilColorMS.Load(Pixel, 0).a - 1.0e-4f);
+	#if LIL_TEMPORAL_AUXILIARY_DEPTH
+	const float VisibleDepth = LilDepthMS.Load(Pixel, 0);
+	#endif
+#else
+	clip(LilColor.Load(int3(Pixel, 0)).a - 1.0e-4f);
+	#if LIL_TEMPORAL_AUXILIARY_DEPTH
+	const float VisibleDepth = LilDepth.Load(int3(Pixel, 0));
+	#endif
+#endif
+#if LIL_TEMPORAL_AUXILIARY_DEPTH
+	const float RasterDepth = TemporalRasterDepth.Load(int3(Pixel, 0));
+	// Reject UE foreground, holes, and surfaces occluded by unsupported passes.
+	clip(max(abs(VisibleDepth) * 8.0e-7f, 2.0e-7f) - abs(RasterDepth - VisibleDepth));
+#endif
+	OutVelocity = Velocity;
+}

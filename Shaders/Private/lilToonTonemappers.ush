@@ -1,0 +1,271 @@
+// Analytic SDR tone mapping operators. Input and output are linear Rec.709.
+// PBR Neutral: Copyright 2024 The Khronos Group, Inc. (Apache-2.0).
+// AgX and color matrices: Copyright 2020-2021 The Android Open Source Project
+// (Apache-2.0), adapted from Filament; AgX Look is NONE.
+// GT7: Copyright 2025 Polyphony Digital Inc. (MIT), SDR ICtCp preset.
+// AllenWP: Copyright 2025 Allen Pestaluky (MIT), RGB preset.
+// UE/HLSL adaptations: lilToonUE contributors.
+// Pinned sources, adaptation notes and complete licenses: ThirdParty/Tonemapping/.
+
+#pragma once
+
+// PF_FloatRGBA scene color's finite range. Guard NaN by bits so fast-math
+// optimizations cannot remove an isnan() comparison; infinities clamp normally.
+float LilSanitizeTonemapperChannel(float Value)
+{
+    if ((asuint(Value) & 0x7fffffffu) > 0x7f800000u)
+    {
+        return 0.0;
+    }
+    return clamp(Value, 0.0, 65504.0);
+}
+
+float LilSanitizeSignedTonemapperChannel(float Value)
+{
+    if ((asuint(Value) & 0x7fffffffu) > 0x7f800000u)
+    {
+        return 0.0;
+    }
+    return clamp(Value, -65504.0, 65504.0);
+}
+
+float3 LilTonemapperRec709ToRec2020(float3 Color)
+{
+    // XYZ_to_Rec2020 * sRGB_to_XYZ from Filament ColorSpaceUtils.h.
+    return mul(float3x3(
+        0.627507418070910, 0.329277709501600, 0.043303871239300,
+        0.069107736968670, 0.919504431271200, 0.011359081586300,
+        0.016396479796870, 0.088024340889600, 0.895513524403200), Color);
+}
+
+float3 LilTonemapperRec2020ToRec709(float3 Color)
+{
+    // XYZ_to_sRGB * Rec2020_to_XYZ from Filament ColorSpaceUtils.h.
+    return mul(float3x3(
+         1.660213353238050, -0.587564310668160, -0.072827582236370,
+        -0.124552038556360,  1.132946192843240, -0.008348329956280,
+        -0.018155026525770, -0.100604790852340,  1.118831672221050), Color);
+}
+
+float3 LilPBRNeutralTonemap(float3 Color)
+{
+    const float StartCompression = 0.8 - 0.04;
+    const float Desaturation = 0.15;
+    float X = min(Color.r, min(Color.g, Color.b));
+    float Offset = X < 0.08 ? X - 6.25 * X * X : 0.04;
+    Color -= Offset;
+
+    float Peak = max(Color.r, max(Color.g, Color.b));
+    if (Peak < StartCompression)
+    {
+        return Color;
+    }
+    const float D = 1.0 - StartCompression;
+    float NewPeak = 1.0 - D * D / (Peak + D - StartCompression);
+    Color *= NewPeak / Peak;
+    float G = 1.0 - 1.0 / (Desaturation * (Peak - NewPeak) + 1.0);
+    return lerp(Color, NewPeak.xxx, G);
+}
+
+// As attributed in Filament's ToneMapper.cpp: the AgX matrices are taken from Blender's
+// implementation of AgX (https://github.com/EaryChow/AgX_LUT_Gen/blob/main/AgXBaseRec2020.py),
+// and the contrast approximation is adapted from
+// https://iolite-engine.com/blog_posts/minimal_agx_implementation.
+float3 LilAgXTonemap(float3 Color)
+{
+    // Signed Rec.709 can describe valid wide-gamut colors after UE grading.
+    // Filament's nonnegative input guard belongs in its Rec.2020 input space.
+    float3 V = max(LilTonemapperRec709ToRec2020(Color), 0.0);
+    // Filament's matrix constructors are column-major; HLSL rows are explicit.
+    V = mul(float3x3(
+        0.856627153315983, 0.095121240538159, 0.048251606145858,
+        0.137318972929847, 0.761241990602591, 0.101439036467562,
+        0.111898212999950, 0.076799418603190, 0.811302368396859), V);
+
+    const float MinEv = -12.47393;
+    const float MaxEv = 4.026069;
+    V = saturate((log2(max(V, 1e-10)) - MinEv) / (MaxEv - MinEv));
+    float3 X2 = V * V;
+    float3 X4 = X2 * X2;
+    float3 X6 = X4 * X2;
+    V = -17.86 * X6 * V + 78.01 * X6 - 126.7 * X4 * V
+        + 92.06 * X4 - 28.72 * X2 * V + 4.361 * X2 - 0.1718 * V + 0.002857;
+
+    V = mul(float3x3(
+         1.127100581814437, -0.110606643096603, -0.016493938717835,
+        -0.141329763498438,  1.157823702216272, -0.016493938717834,
+        -0.141329763498438, -0.110606643096603,  1.251936406595040), V);
+    return LilTonemapperRec2020ToRec709(pow(max(V, 0.0), 2.2));
+}
+
+// GT7 represents input 1.0 as 100 cd/m^2. These PQ conversions are internal
+// to ICtCp and do not encode the final SDR output.
+float3 LilGT7InverseEotf(float3 Color)
+{
+    float3 Ym = pow(max(Color, 0.0) / 100.0, 0.1593017578125);
+    return exp2(78.84375 * (log2(0.8359375 + 18.8515625 * Ym)
+        - log2(1.0 + 18.6875 * Ym)));
+}
+
+float3 LilGT7Eotf(float3 Color)
+{
+    float3 Np = pow(saturate(Color), 1.0 / 78.84375);
+    float3 L = max(Np - 0.8359375, 0.0) / (18.8515625 - 18.6875 * Np);
+    return 100.0 * pow(L, 1.0 / 0.1593017578125);
+}
+
+float3 LilGT7RGBToICtCp(float3 Color)
+{
+    float3 LMS = mul(float3x3(
+        1688.0, 2146.0, 262.0,
+        683.0, 2951.0, 462.0,
+        99.0, 309.0, 3688.0), Color) / 4096.0;
+    float3 PQ = LilGT7InverseEotf(LMS);
+    return mul(float3x3(
+        2048.0, 2048.0, 0.0,
+        6610.0, -13613.0, 7003.0,
+        17933.0, -17390.0, -543.0), PQ) / 4096.0;
+}
+
+float3 LilGT7ICtCpToRGB(float3 Color)
+{
+    float3 LMS = mul(float3x3(
+        1.0, 0.00860904, 0.11103,
+        1.0, -0.00860904, -0.11103,
+        1.0, 0.560031, -0.320627), Color);
+    LMS = LilGT7Eotf(LMS);
+    return max(mul(float3x3(
+        3.43661, -2.50645, 0.0698454,
+        -0.79133, 1.9836, -0.192271,
+        -0.0259499, -0.0989137, 1.12486), LMS), 0.0);
+}
+
+float3 LilGT7Curve(float3 Color)
+{
+    // initializeCurve(250 / 100, 0.25, 0.538, 0.444, 1.280).
+    // Shoulder constants are precomputed from the upstream initialization.
+    float3 Shoulder = 2.963333333333334 - 3.373351238064431
+        * exp(Color * -0.539568345323741);
+    float3 Weight = smoothstep(0.0, 0.538, Color);
+    float3 Toe = 0.538 * pow(Color / 0.538, 1.280);
+    float3 LinearToe = lerp(Toe, Color, Weight);
+    return float3(
+        Color.r < 1.11 ? LinearToe.r : Shoulder.r,
+        Color.g < 1.11 ? LinearToe.g : Shoulder.g,
+        Color.b < 1.11 ? LinearToe.b : Shoulder.b);
+}
+
+float3 LilGT7Tonemap(float3 Color)
+{
+    // The PQ/curve domain is nonnegative native Rec.2020, not Rec.709.
+    float3 RGB = max(LilTonemapperRec709ToRec2020(Color), 0.0);
+    float3 UCS = LilGT7RGBToICtCp(RGB);
+    float3 SkewedRGB = LilGT7Curve(RGB);
+    float3 SkewedUCS = LilGT7RGBToICtCp(SkewedRGB);
+    // PQ-encoded ICtCp intensity of neutral 250 cd/m^2 (2.5 framebuffer units).
+    const float TargetUCS = 0.6025591549907524;
+    float ChromaScale = 1.0 - smoothstep(0.98, 1.16, UCS.x / TargetUCS);
+    float3 ScaledUCS = float3(SkewedUCS.x, UCS.yz * ChromaScale);
+    float3 ScaledRGB = LilGT7ICtCpToRGB(ScaledUCS);
+    float3 Output = 0.4 * min(lerp(SkewedRGB, ScaledRGB, 0.6), 2.5);
+    return LilTonemapperRec2020ToRec709(Output);
+}
+
+float3 LilAllenWPTonemap(float3 Color)
+{
+    // Upstream CPU constants: contrast=1.25, high_clip=16, output_max_value=1.
+    const float Crossover = 0.1841865;
+    const float ToeA = 0.5344478527247173;
+    const float Slope = 1.019766875;
+    const float ShoulderMax = 1.0 - Crossover;
+    const float W = 312.67494583347786;
+    float3 S = Color - Crossover;
+    float3 SlopeS = Slope * S;
+    S = SlopeS * (1.0 + S / W) / (1.0 + SlopeS / ShoulderMax) + Crossover;
+    float3 T = pow(Color, 1.25);
+    T /= T + ToeA;
+    return float3(
+        Color.r < Crossover ? T.r : S.r,
+        Color.g < Crossover ? T.g : S.g,
+        Color.b < Crossover ? T.b : S.b);
+}
+
+// Preserve out-of-gamut components until the final display gamut is known.
+// The curves themselves still use their reference input/output conventions.
+float3 LilApplyTonemapperRaw(float3 LinearRec709, uint Mode)
+{
+    if (Mode == 2u || Mode == 3u)
+    {
+        float3 SignedColor = float3(
+            LilSanitizeSignedTonemapperChannel(LinearRec709.r),
+            LilSanitizeSignedTonemapperChannel(LinearRec709.g),
+            LilSanitizeSignedTonemapperChannel(LinearRec709.b));
+        return Mode == 2u ? LilAgXTonemap(SignedColor) : LilGT7Tonemap(SignedColor);
+    }
+    float3 Color = float3(
+        LilSanitizeTonemapperChannel(LinearRec709.r),
+        LilSanitizeTonemapperChannel(LinearRec709.g),
+        LilSanitizeTonemapperChannel(LinearRec709.b));
+    if (Mode == 1u) return LilPBRNeutralTonemap(Color);
+    if (Mode == 4u) return LilAllenWPTonemap(Color);
+    // UE standard is bypassed by C++; this identity is only a defensive fallback.
+    return Color;
+}
+
+float LilSanitizeTonemapperOutputChannel(float Value)
+{
+    if ((asuint(Value) & 0x7fffffffu) > 0x7f800000u)
+    {
+        return 0.0;
+    }
+    // Keep negative components from the gamut conversion. Limit only exceptional
+    // inputs to the finite range of the intermediate scene-color format.
+    return clamp(Value, -65504.0, 65504.0);
+}
+
+// Map display-linear RGB into its destination gamut before display gamma/OETF.
+// Reduce chroma along the constant-luminance ray toward neutral; do not clip
+// individual channels. In-gamut colors, including all SDR neutrals, are unchanged.
+float3 LilMapTonemapperOutputGamut(float3 Color, float3 LuminanceWeights)
+{
+    Color = float3(
+        LilSanitizeTonemapperOutputChannel(Color.r),
+        LilSanitizeTonemapperOutputChannel(Color.g),
+        LilSanitizeTonemapperOutputChannel(Color.b));
+    if (all(Color >= 0.0) && all(Color <= 1.0))
+    {
+        return Color;
+    }
+
+    // RGB-to-XYZ Y coefficients are normalized to make neutral RGB have Y=RGB.
+    // Valid destination matrices may include negative coefficients (e.g. AP0).
+    float WeightSum = dot(LuminanceWeights, 1.0.xxx);
+    if (any((asuint(LuminanceWeights) & 0x7fffffffu) >= 0x7f800000u)
+        || (asuint(WeightSum) & 0x7fffffffu) >= 0x7f800000u
+        || abs(WeightSum) < 1e-6)
+    {
+        LuminanceWeights = float3(0.2126, 0.7152, 0.0722);
+    }
+    else
+    {
+        LuminanceWeights /= WeightSum;
+    }
+
+    float Y = dot(Color, LuminanceWeights);
+    if ((asuint(Y) & 0x7fffffffu) >= 0x7f800000u)
+    {
+        // Invalid/extreme coefficients cannot define a useful luminance ray.
+        return saturate(Color);
+    }
+    if (Y <= 0.0) return 0.0.xxx;
+    if (Y >= 1.0) return 1.0.xxx;
+
+    float3 Chroma = Color - Y;
+    float MaxChroma = max(Chroma.r, max(Chroma.g, Chroma.b));
+    float MinChroma = min(Chroma.r, min(Chroma.g, Chroma.b));
+    float Scale = 1.0;
+    if (MaxChroma > 0.0) Scale = min(Scale, (1.0 - Y) / MaxChroma);
+    if (MinChroma < 0.0) Scale = min(Scale, -Y / MinChroma);
+    // The ray intersection is in gamut analytically; guard floating-point drift.
+    return saturate(Y + Scale * Chroma);
+}

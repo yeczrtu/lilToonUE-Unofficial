@@ -1,0 +1,11 @@
+#ifndef LILTOON_TIME_INCLUDED
+#define LILTOON_TIME_INCLUDED
+
+// Unity LIL_TIME is _Time.y: scaled world time, including pause. Editor views
+// retain the time supplied by their FSceneViewFamily, including preview clocks.
+float Get_lilToon_Time()
+{
+	return ResolvedView.GameTime;
+}
+
+#endif

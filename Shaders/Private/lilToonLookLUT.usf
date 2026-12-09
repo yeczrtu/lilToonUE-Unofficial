@@ -1,0 +1,484 @@
+// lilToonLookLUT.usf
+// Tables of the Toon Look tonemap compensation (lilToonLookLUT.cpp). Three passes:
+//
+//   InverseCS  display color T -> film curve input u, with the solver's residual in alpha.
+//              The residual tells which display colors the film curve can show. Depends on
+//              the view's film curve only.
+//   TargetCS   authored display color D -> look target T at the reference exposure.
+//              Depends on the film curve and the look settings.
+//   ComposeCS  per frame: D -> look target T at each exposure the view's materials use,
+//              with the film curve input of T (its largest channel) in alpha. The mesh
+//              shaders read this table with one trilinear fetch (LilTonemapComp_ToonLookTarget
+//              in lilToonTonemapCompensation.ush) and write T, so the lilToon color target
+//              blends display-referred colors; the composite inverts the film curve once,
+//              taking the white level of the view's region from this table
+//              (LilTonemapComp_ToonLookToU).
+//
+// All axes are the square root of the color, so 1 is the last texel.
+//
+// The look target, display-referred linear sRGB:
+//   1. Value shoulder. Authored white is shown at the display level of the white intensity,
+//      so a white surface does not need an unbounded scene value. Values below the knee stay
+//      as authored.
+//   2. Punch. Dark and middle values follow the view's own film response (deeper darks,
+//      slightly brighter middle values). Bright values never do: the film's shoulder is what
+//      makes toon colors look dull.
+//   3. Chroma. Vibrance for moderately saturated colors, and richer color where punch
+//      darkened. The gain is limited so that no channel leaves the range of step 1.
+//
+// The film curve cannot show every hue at full brightness: pushed too far, a saturated
+// color washes out toward white. So the white level of step 1 is found per texel as the
+// brightest value at which the curve still shows the texel's hue and saturation. The
+// shoulder ends there, which keeps hue and saturation and gives up brightness.
+//
+// Exposure is part of the look. Away from the reference exposure the target becomes:
+//   lightness  the reference lightness times the change the film curve gives a scene
+//              surface of the same brightness, so lilToon brightens and darkens with the
+//              scene. Toon colors are shown brighter than any diffuse surface; when the
+//              exposure goes down, the brightest of them respond like a bright diffuse
+//              surface, so a character does not stay lit like a light source in a dark
+//              scene.
+//   hue        the hue of the reference target
+//   chroma     the reference chroma carried along with the lightness, which keeps the
+//              color that the curve's shoulder would wash out. Where the film curve gives
+//              that surface more chroma, the color takes that change: all of it when the
+//              exposure goes up, part of it when it goes down, so pale colors such as skin
+//              do not deepen in a dark scene. Lowered only as far as the curve needs.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/TonemapCommon.ush"
+#include "lilToonTonemapCompensation.ush"
+
+// x: scene intensity of authored white, y: punch, z: vibrance.
+float3 LookParameters;
+// Exposure relative to the reference, per region of the composed table.
+float4 LookExposures;
+uint LookLUTSize;
+float LookLUTInvSizeMinusOne;
+Texture3D LookInverseLUT;
+SamplerState LookInverseLUTSampler;
+Texture3D<float4> LookTargetLUT;
+RWTexture3D<float4> RWLookLUT;
+
+// The shoulder starts this many times (1 - white) below authored white, and never below
+// this share of the white level.
+static const float LilLookShoulderWidth = 4.0f;
+static const float LilLookKneeMin = 0.6f;
+// Oklab distance within which the film curve counts as showing a target.
+static const float LilLookReached = 0.004f;
+// Lowest value scale the white level search tries.
+static const float LilLookSearchFloor = 0.5f;
+// Punch measures brightness between luminance (0) and the largest channel (1), so that
+// saturated colors are darkened less than grays of the same luminance.
+static const float LilLookPunchNorm = 0.75f;
+// Punch fades out over this range; above it the film curve's shoulder begins.
+static const float2 LilLookPunchFade = float2(0.4f, 0.6f);
+// Extra saturation per unit of punch darkening.
+static const float LilLookShadowColor = 0.5f;
+// Exposure: the chroma carried along, the floor under the film curve's own chroma change,
+// is the reference chroma times (lightness ratio)^this. 1 would keep the saturation, 0 the
+// chroma.
+static const float LilLookChromaFollow = 0.25f;
+// Exposure below the reference: film curve input that the response of brighter colors is
+// limited to (soft knee). A white diffuse surface is about 1; authored white is written
+// with the white intensity (3.5 by default). Lower darkens characters more in dark scenes
+// and flattens the contrast between their bright colors.
+static const float LilLookDiffuseWhite = 2.0f;
+// Exposure below the reference: how much of the film curve's own chroma change the color
+// takes on top of the chroma carried along. The film curve gives a bright surface more
+// chroma as the exposure drops, which deepens pale colors such as skin. 1 follows the film
+// curve like a scene surface, 0 only carries the chroma along. Half keeps skin from turning
+// tanned while a dark scene still gains some color.
+static const float LilLookDarkFilmChroma = 0.5f;
+// Exposure: brightening toward white leaves less room for chroma. The chroma carried along
+// shrinks with (remaining headroom ratio)^this.
+static const float LilLookWhitePath = 0.5f;
+// The exposure target fades in over this many stops, so the reference exposure is exact.
+static const float LilLookExposureBlendStops = 0.25f;
+
+static const float LilLookLogMin = -13.815511f; // log(1e-6)
+static const float LilLookLogMax = 4.1588831f;  // log(64)
+
+float LilLook_FilmGray(float Value)
+{
+	return LilEvalFilmToneMap(Value.xxx).g;
+}
+
+// ---------------------------------------------------------------------------
+// Inverse table access.
+// ---------------------------------------------------------------------------
+
+float4 LilLook_SampleInverse(float3 Display)
+{
+	const float Size = (float)LookLUTSize;
+	const float3 UVW = sqrt(saturate(Display)) * ((Size - 1.0f) / Size) + 0.5f / Size;
+	return LookInverseLUT.SampleLevel(LookInverseLUTSampler, UVW, 0);
+}
+
+// Solver residual at a display color. Colors outside the display range count as not shown.
+float LilLook_Residual(float3 Display)
+{
+	const float Low = min3(Display.r, Display.g, Display.b);
+	const float High = max3(Display.r, Display.g, Display.b);
+	if (Low < -1.0e-4f || High > 1.0f + 1.0e-4f)
+	{
+		return 1.0f;
+	}
+	return LilLook_SampleInverse(Display).a;
+}
+
+// ---------------------------------------------------------------------------
+// Look target at the reference exposure.
+// ---------------------------------------------------------------------------
+
+// WhiteLevel: display level that authored white maps to for this hue and saturation.
+float3 LilLook_Target(float3 Authored, float WhiteLevel)
+{
+	const float Punch = LookParameters.y;
+	const float Vibrance = LookParameters.z;
+	const float3 LuminanceWeights = float3(0.2126f, 0.7152f, 0.0722f);
+
+	const float3 D = saturate(Authored);
+	const float Value = max3(D.r, D.g, D.b);
+	const float Saturation = (Value - min3(D.r, D.g, D.b)) / max(Value, 1.0e-6f);
+
+	// 1. Value shoulder: slope one at the knee, reaches the white level at authored white.
+	const float Knee = max(1.0f - LilLookShoulderWidth * (1.0f - WhiteLevel), LilLookKneeMin * WhiteLevel);
+	const float Curve = (WhiteLevel - Knee) / max(1.0f - WhiteLevel, 1.0e-5f);
+	const float T = saturate((Value - Knee) / max(1.0f - Knee, 1.0e-5f));
+	const float ShoulderValue = Value > Knee
+		? Knee + (WhiteLevel - Knee) * T * (1.0f + Curve) / max(T + Curve, 1.0e-6f)
+		: Value;
+	const float Scale = ShoulderValue / max(Value, 1.0e-6f);
+
+	// 2. Punch: the film response of a gray of this brightness, relative to the gray itself.
+	// Above middle gray only a brightening response counts.
+	const float ToneNorm = lerp(dot(D, LuminanceWeights), Value, LilLookPunchNorm) * Scale;
+	float Ratio = LilLook_FilmGray(ToneNorm) / max(ToneNorm, 1.0e-6f);
+	Ratio = ToneNorm < 0.18f ? Ratio : max(Ratio, 1.0f);
+	const float PunchWindow = 1.0f - smoothstep(LilLookPunchFade.x, LilLookPunchFade.y, ToneNorm);
+	float3 Target = D * (Scale * (1.0f + (Ratio - 1.0f) * Punch * PunchWindow));
+
+	// 3. Chroma around the target's luminance. The limits keep every channel at or above
+	// zero and at or below the white level of step 1.
+	float Gain = 1.0f + Vibrance * 4.0f * Saturation * (1.0f - Saturation) +
+		LilLookShadowColor * Punch * PunchWindow * max(1.0f - Ratio, 0.0f);
+	const float Luminance = dot(Target, LuminanceWeights);
+	const float GainLow = Luminance / max(Luminance - min3(Target.r, Target.g, Target.b), 1.0e-6f);
+	const float GainHigh = max(WhiteLevel - Luminance, 0.0f) / max(max3(Target.r, Target.g, Target.b) - Luminance, 1.0e-6f);
+	Gain = min(Gain, max(min(GainLow, GainHigh), 0.0f));
+	Target = Luminance + (Target - Luminance) * Gain;
+	return max(Target, 0.0f);
+}
+
+// Display level that a hue and saturation, given at full value, can reach: the white
+// level where the film curve shows its look target, otherwise the largest share of it,
+// found by bisection, at which the curve still shows the target's hue and saturation.
+float LilLook_WhiteLevel(float3 FullValueColor)
+{
+	const float White = min(LilLook_FilmGray(LookParameters.x), 1.0f);
+	const float3 Target = LilLook_Target(FullValueColor, White);
+	if (LilLook_Residual(Target) <= LilLookReached)
+	{
+		return White;
+	}
+
+	float Low = LilLookSearchFloor;
+	float High = 1.0f;
+	LOOP
+	for (uint Step = 0u; Step < 7u; ++Step)
+	{
+		const float Mid = 0.5f * (Low + High);
+		if (LilLook_Residual(Target * Mid) <= LilLookReached)
+		{
+			Low = Mid;
+		}
+		else
+		{
+			High = Mid;
+		}
+	}
+	return White * Low;
+}
+
+// ---------------------------------------------------------------------------
+// Exposure as part of the look.
+// ---------------------------------------------------------------------------
+
+float3 LilLook_OklabColor(float Lightness, float2 Hue, float Chroma)
+{
+	return OklabToLinearSrgb(float3(Lightness, Hue * Chroma));
+}
+
+// Display target of a reference target at an exposure relative to the reference.
+float3 LilLook_Expose(float3 Reference, float Exposure)
+{
+	const float Stops = log2(max(Exposure, 1.0e-8f));
+	if (abs(Stops) < 1.0e-6f)
+	{
+		return Reference;
+	}
+
+	// The scene surface whose response the color follows. Below the reference exposure the
+	// film curve input is limited to that of a bright diffuse surface (soft knee); above it
+	// the curve's own shoulder already limits the response.
+	const float3 ReferenceU = LilLook_SampleInverse(Reference).rgb;
+	float3 SurfaceU = ReferenceU;
+	if (Stops < 0.0f)
+	{
+		const float Peak = max3(ReferenceU.r, ReferenceU.g, ReferenceU.b);
+		const float Limited = Peak / pow(1.0f + pow(Peak / LilLookDiffuseWhite, 4.0f), 0.25f);
+		SurfaceU = ReferenceU * (Limited / max(Peak, 1.0e-8f));
+	}
+	const float3 SurfaceLab = LinearSrgbToOklab(max(LilEvalFilmToneMap(SurfaceU), 0.0f));
+	const float3 ExposedLab = LinearSrgbToOklab(max(LilEvalFilmToneMap(SurfaceU * Exposure), 0.0f));
+
+	const float3 ReferenceLab = LinearSrgbToOklab(max(Reference, 0.0f));
+	const float ReferenceChroma = length(ReferenceLab.yz);
+	const float ExposedChroma = length(ExposedLab.yz);
+	const float2 Hue = ReferenceChroma > 1.0e-5f
+		? ReferenceLab.yz / max(ReferenceChroma, 1.0e-8f)
+		: ExposedLab.yz / max(ExposedChroma, 1.0e-8f);
+
+	// Chroma: the change the film curve gives the surface, and at least the reference
+	// chroma carried along with the lightness. Brightening toward white leaves less room
+	// for chroma, so the carried chroma shrinks with the remaining headroom. Below the
+	// reference exposure only part of the film curve's gain is taken (LilLookDarkFilmChroma).
+	const float Lightness = min(ReferenceLab.x * ExposedLab.x / max(SurfaceLab.x, 1.0e-5f), 1.0f);
+	const float Headroom = saturate((1.0f - Lightness) / max(1.0f - ReferenceLab.x, 0.02f));
+	const float LightnessRatio = max(Lightness / max(ReferenceLab.x, 1.0e-5f), 0.05f);
+	const float FilmChange = min(ExposedChroma / max(length(SurfaceLab.yz), 1.0e-4f), 4.0f);
+	const float Carried = pow(LightnessRatio, LilLookChromaFollow) * pow(Headroom, LilLookWhitePath);
+	float ChromaGain = max(FilmChange, Carried);
+	if (Stops < 0.0f)
+	{
+		ChromaGain = Carried * pow(ChromaGain / max(Carried, 1.0e-4f), LilLookDarkFilmChroma);
+	}
+	const float Wanted = ReferenceChroma * ChromaGain;
+
+	// Lower the chroma only as far as the film curve needs to show the color.
+	float Chroma = Wanted;
+	if (LilLook_Residual(LilLook_OklabColor(Lightness, Hue, Wanted)) > LilLookReached)
+	{
+		float Low = 0.0f;
+		float High = Wanted;
+		LOOP
+		for (uint Step = 0u; Step < 6u; ++Step)
+		{
+			const float Mid = 0.5f * (Low + High);
+			if (LilLook_Residual(LilLook_OklabColor(Lightness, Hue, Mid)) <= LilLookReached)
+			{
+				Low = Mid;
+			}
+			else
+			{
+				High = Mid;
+			}
+		}
+		Chroma = Low;
+	}
+
+	const float3 Exposed = saturate(LilLook_OklabColor(Lightness, Hue, Chroma));
+	return lerp(Reference, Exposed, smoothstep(0.0f, LilLookExposureBlendStops, abs(Stops)));
+}
+
+// ---------------------------------------------------------------------------
+// Inverse of the film curve (InverseCS).
+// ---------------------------------------------------------------------------
+
+// Residual space of the solver. The offset keeps near-black targets from dominating.
+float3 LilLook_Encode(float3 Display)
+{
+	return LinearSrgbToOklab(max(Display, 0.0f) + 1.0e-5f);
+}
+
+float3 LilLook_Forward(float3 LogU)
+{
+	return LilEvalFilmToneMap(exp(LogU));
+}
+
+// Per channel, the gray input whose film response equals the target channel. A seed that
+// holds for any film settings; the engine's approximate inverse assumes the default curve.
+float3 LilLook_GrayInverse(float3 Target)
+{
+	float3 Low = LilLookLogMin;
+	float3 High = LilLookLogMax;
+	LOOP
+	for (uint Step = 0u; Step < 18u; ++Step)
+	{
+		const float3 Mid = 0.5f * (Low + High);
+		const float3 U = exp(Mid);
+		const float3 Response = float3(LilLook_FilmGray(U.r), LilLook_FilmGray(U.g), LilLook_FilmGray(U.b));
+		const float3 Below = 1.0f - step(Target, Response); // 1 where Response < Target
+		Low = lerp(Low, Mid, Below);
+		High = lerp(Mid, High, Below);
+	}
+	return exp(0.5f * (Low + High));
+}
+
+struct FLilLookSolution
+{
+	float3 LogU;
+	float Cost;
+};
+
+// Levenberg-Marquardt on LilLook_Encode(Film(exp(x))) == LilLook_Encode(Target), with a
+// finite-difference Jacobian. For a target the film curve cannot show, it ends at the
+// closest color the curve can show.
+FLilLookSolution LilLook_Solve(float3 Target, float3 Seed, uint Iterations)
+{
+	const float3 EncodedTarget = LilLook_Encode(Target);
+	if (!all(isfinite(Seed)))
+	{
+		Seed = 0.18f;
+	}
+	Seed = max(Seed, 0.0f);
+	Seed = max(Seed, 0.02f * max3(Seed.r, Seed.g, Seed.b) + 1.0e-4f);
+
+	float3 X = clamp(log(Seed), LilLookLogMin, LilLookLogMax);
+	float3 F = LilLook_Forward(X);
+	float3 R = LilLook_Encode(F) - EncodedTarget;
+	float Cost = dot(R, R);
+	float Lambda = 1.0e-2f;
+
+	LOOP
+	for (uint Iteration = 0u; Iteration < Iterations; ++Iteration)
+	{
+		// A channel the forward model clips to zero has no gradient: raise it until it shows.
+		const float3 Stuck = step(F, 1.0e-5f) * step(2.0e-4f, Target);
+		if (dot(Stuck, 1.0f) > 0.0f)
+		{
+			X = clamp(X + Stuck * 0.69314718f, LilLookLogMin, LilLookLogMax);
+			F = LilLook_Forward(X);
+			R = LilLook_Encode(F) - EncodedTarget;
+			Cost = dot(R, R);
+		}
+
+		const float H = 0.05f;
+		const float3 J0 = (LilLook_Encode(LilLook_Forward(X + float3(H, 0.0f, 0.0f))) - EncodedTarget - R) / H;
+		const float3 J1 = (LilLook_Encode(LilLook_Forward(X + float3(0.0f, H, 0.0f))) - EncodedTarget - R) / H;
+		const float3 J2 = (LilLook_Encode(LilLook_Forward(X + float3(0.0f, 0.0f, H))) - EncodedTarget - R) / H;
+
+		// Damped normal equations (J^T J + damping) * Step = -J^T R, solved by cofactors.
+		float A00 = dot(J0, J0);
+		float A11 = dot(J1, J1);
+		float A22 = dot(J2, J2);
+		const float A01 = dot(J0, J1);
+		const float A02 = dot(J0, J2);
+		const float A12 = dot(J1, J2);
+		const float3 G = float3(dot(J0, R), dot(J1, R), dot(J2, R));
+		const float Damping = Lambda * ((A00 + A11 + A22) / 3.0f + 1.0e-7f);
+		A00 += Damping;
+		A11 += Damping;
+		A22 += Damping;
+		const float C00 = A11 * A22 - A12 * A12;
+		const float C01 = A02 * A12 - A01 * A22;
+		const float C02 = A01 * A12 - A02 * A11;
+		const float C11 = A00 * A22 - A02 * A02;
+		const float C12 = A01 * A02 - A00 * A12;
+		const float C22 = A00 * A11 - A01 * A01;
+		const float Determinant = A00 * C00 + A01 * C01 + A02 * C02;
+		float3 Step = -float3(
+			C00 * G.x + C01 * G.y + C02 * G.z,
+			C01 * G.x + C11 * G.y + C12 * G.z,
+			C02 * G.x + C12 * G.y + C22 * G.z) / Determinant;
+		if (!all(isfinite(Step)))
+		{
+			Step = 0.0f;
+		}
+		Step = clamp(Step, -1.5f, 1.5f);
+
+		const float3 XN = clamp(X + Step, LilLookLogMin, LilLookLogMax);
+		const float3 FN = LilLook_Forward(XN);
+		const float3 RN = LilLook_Encode(FN) - EncodedTarget;
+		const float CostN = dot(RN, RN);
+		const bool Better = CostN < Cost;
+		if (Better)
+		{
+			X = XN;
+			F = FN;
+			R = RN;
+			Cost = CostN;
+		}
+		Lambda = clamp(Better ? Lambda * 0.3f : Lambda * 5.0f, 1.0e-5f, 1.0e4f);
+	}
+
+	FLilLookSolution Solution;
+	Solution.LogU = X;
+	Solution.Cost = Cost;
+	return Solution;
+}
+
+// ---------------------------------------------------------------------------
+// Passes.
+// ---------------------------------------------------------------------------
+
+[numthreads(THREADGROUP_SIZE, THREADGROUP_SIZE, THREADGROUP_SIZE)]
+void InverseCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= LookLUTSize))
+	{
+		return;
+	}
+
+	const float3 Encoded = float3(DispatchThreadId) * LookLUTInvSizeMinusOne;
+	const float3 Target = Encoded * Encoded;
+
+	// The better of two seeds: the engine's approximate inverse, and the gray inverse.
+	const FLilLookSolution FromEngineInverse = LilLook_Solve(Target, FilmToneMapInverse(saturate(Target)), 12u);
+	const FLilLookSolution FromGrayInverse = LilLook_Solve(Target, LilLook_GrayInverse(Target), 12u);
+	const bool UseGray = FromGrayInverse.Cost < FromEngineInverse.Cost;
+	float3 U = exp(UseGray ? FromGrayInverse.LogU : FromEngineInverse.LogU);
+	float Residual = sqrt(max(UseGray ? FromGrayInverse.Cost : FromEngineInverse.Cost, 0.0f));
+	if (!all(isfinite(U)) || !isfinite(Residual))
+	{
+		U = Target;
+		Residual = 1.0f;
+	}
+	// Black is exactly black.
+	if (all(DispatchThreadId == 0u))
+	{
+		U = 0.0f;
+		Residual = 0.0f;
+	}
+	RWLookLUT[DispatchThreadId] = float4(U, Residual);
+}
+
+[numthreads(THREADGROUP_SIZE, THREADGROUP_SIZE, THREADGROUP_SIZE)]
+void TargetCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= LookLUTSize))
+	{
+		return;
+	}
+
+	const float3 Encoded = float3(DispatchThreadId) * LookLUTInvSizeMinusOne;
+	const float3 Authored = Encoded * Encoded;
+	const float Value = max3(Authored.r, Authored.g, Authored.b);
+	const float3 FullValueColor = Value > 1.0e-6f ? Authored / Value : 1.0f.xxx;
+	const float WhiteLevel = LilLook_WhiteLevel(FullValueColor);
+	RWLookLUT[DispatchThreadId] = float4(LilLook_Target(Authored, WhiteLevel), WhiteLevel);
+}
+
+// The composed table stacks one table per exposure region along Z.
+[numthreads(THREADGROUP_SIZE, THREADGROUP_SIZE, THREADGROUP_SIZE)]
+void ComposeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Region = DispatchThreadId.z / LookLUTSize;
+	const uint3 Texel = uint3(DispatchThreadId.xy, DispatchThreadId.z % LookLUTSize);
+	if (any(DispatchThreadId.xy >= LookLUTSize) || Region >= 3u)
+	{
+		return;
+	}
+
+	const float3 Reference = LookTargetLUT.Load(int4(Texel, 0)).rgb;
+	float3 Target = max(LilLook_Expose(Reference, LookExposures[Region]), 0.0f);
+	float3 U = LilLook_SampleInverse(Target).rgb;
+	// Authored black stays exactly black.
+	if (all(Texel == 0u))
+	{
+		Target = 0.0f;
+		U = 0.0f;
+	}
+	RWLookLUT[DispatchThreadId] = float4(Target, max(max3(U.r, U.g, U.b), 0.0f));
+}

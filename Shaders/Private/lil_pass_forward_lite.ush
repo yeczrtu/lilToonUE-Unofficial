@@ -1,0 +1,18 @@
+// lilToon origin: Assets/lilToon/Shader/Includes/lil_pass_forward_lite.hlsl (2.3.4).
+// UE port note: Lite is a dedicated profile, not Full with feature defaults.
+#ifndef LIL_PASS_FORWARD_LITE_UE_INCLUDED
+#define LIL_PASS_FORWARD_LITE_UE_INCLUDED
+
+#define LIL_LITE 1
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+
+#include "/Plugin/lilToonUE/Private/lil_common.ush"
+#include "/Plugin/lilToonUE/Private/lil_common_appdata.ush"
+#include "/Plugin/lilToonUE/Private/lil_common_vert.ush"
+#include "/Plugin/lilToonUE/Private/lil_common_frag_lite.ush"
+
+#endif // LIL_PASS_FORWARD_LITE_UE_INCLUDED

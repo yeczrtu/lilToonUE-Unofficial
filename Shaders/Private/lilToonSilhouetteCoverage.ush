@@ -1,0 +1,170 @@
+#pragma once
+
+// Pure silhouette operations shared by the material passes. Texture sampling
+// and vertex-factory access stay in lilToonAlphaClip.ush; every pass evaluates
+// these operations identically.
+
+bool ShouldDiscard_lilToon_UDIMCoverage(
+	float2 UV,
+	float4 Row0,
+	float4 Row1,
+	float4 Row2,
+	float4 Row3)
+{
+	// UDIM tiles are numbered in Unity UV space; mesh UVs are V-flipped.
+	UV.y = 1.0f - UV.y;
+	const float4 XMask = float4(
+		(UV.x >= 0.0f && UV.x < 1.0f) ? 1.0f : 0.0f,
+		(UV.x >= 1.0f && UV.x < 2.0f) ? 1.0f : 0.0f,
+		(UV.x >= 2.0f && UV.x < 3.0f) ? 1.0f : 0.0f,
+		(UV.x >= 3.0f && UV.x < 4.0f) ? 1.0f : 0.0f);
+	float DiscardValue = 0.0f;
+	DiscardValue += (UV.y >= 0.0f && UV.y < 1.0f) ? dot(Row0, XMask) : 0.0f;
+	DiscardValue += (UV.y >= 1.0f && UV.y < 2.0f) ? dot(Row1, XMask) : 0.0f;
+	DiscardValue += (UV.y >= 2.0f && UV.y < 3.0f) ? dot(Row2, XMask) : 0.0f;
+	DiscardValue += (UV.y >= 3.0f && UV.y < 4.0f) ? dot(Row3, XMask) : 0.0f;
+	const bool bInsideGrid = UV.x >= 0.0f && UV.x < 4.0f && UV.y >= 0.0f && UV.y < 4.0f;
+	return bInsideGrid && DiscardValue > 0.001f;
+}
+
+// lilToon origin: lilCalcDissolveWithNoise's line shape, dot(Position, normalize(Direction)).
+// Returns false where upstream's normalize() of a zero direction is NaN.
+bool Get_lilToon_DissolveLineValue(float3 Position, float3 Direction, out float OutValue)
+{
+	const float LengthSquared = dot(Direction, Direction);
+	const bool bValid = LengthSquared > 0.0f;
+	OutValue = bValid ? dot(Position, Direction * rsqrt(LengthSquared)) : 0.0f;
+	return bValid;
+}
+
+// lilToon origin: lilCalcDissolveWithNoise. lilToon 2.3.4 defines LIL_FEATURE_DissolveNoiseMask in every
+// build (editor, optimized and Multi), so lilCalcDissolve never compiles: the UV line follows
+// _DissolvePos.xy, _DissolvePos.w is unused, and the noise term applies with or without a noise mask
+// (DissolveNoiseSample is the mask's default then).
+float Get_lilToon_DissolveCoverage(
+	float2 UV,
+	float3 UnityObjectPositionM,
+	float DissolveMaskSample,
+	float DissolveNoiseSample,
+	float UseDissolveMask,
+	float DissolveNoiseStrength,
+	float4 DissolveControls,
+	float4 DissolvePosition,
+	out float OutDissolveEdge)
+{
+	OutDissolveEdge = 0.0f;
+	const uint DissolveMode = (uint)round(DissolveControls.x);
+	if (DissolveMode == 0u)
+	{
+		return 1.0f;
+	}
+
+	const uint DissolveShape = (uint)round(DissolveControls.y);
+	const float Threshold = DissolveControls.z;
+	const float Border = DissolveControls.w;
+	float DissolveValue = 1.0f;
+	bool bValidDirection = true;
+	if (DissolveMode == 1u)
+	{
+		DissolveValue = UseDissolveMask > 0.5f ? DissolveMaskSample : 1.0f;
+	}
+	else if (DissolveMode == 2u)
+	{
+		// DissolvePosition is in Unity UV space; mesh UVs are V-flipped.
+		const float2 UnityUV = float2(UV.x, 1.0f - UV.y);
+		if (DissolveShape == 1u)
+		{
+			bValidDirection = Get_lilToon_DissolveLineValue(
+				float3(UnityUV, 0.0f),
+				float3(DissolvePosition.xy, 0.0f),
+				DissolveValue);
+		}
+		else
+		{
+			DissolveValue = distance(UnityUV, DissolvePosition.xy);
+		}
+	}
+	else if (DissolveShape == 1u)
+	{
+		bValidDirection = Get_lilToon_DissolveLineValue(UnityObjectPositionM, DissolvePosition.xyz, DissolveValue);
+	}
+	else
+	{
+		DissolveValue = distance(UnityObjectPositionM, DissolvePosition.xyz);
+	}
+
+	// A NaN value never exceeds the threshold, and saturate(NaN) = 0 makes the border band 1.
+	if (!bValidDirection)
+	{
+		OutDissolveEdge = 1.0f;
+		return 0.0f;
+	}
+	DissolveValue += (DissolveNoiseSample - 0.5f) * DissolveNoiseStrength;
+	// A zero border divides by zero upstream: +INF saturates to one, 0/0 is NaN and saturates to zero.
+	const float EdgeDistance = abs(DissolveValue - Threshold);
+	OutDissolveEdge = 1.0f - (Border != 0.0f
+		? saturate(EdgeDistance / Border)
+		: (EdgeDistance > 0.0f ? 1.0f : 0.0f));
+	return DissolveValue > Threshold ? 1.0f : 0.0f;
+}
+
+void Resolve_lilToon_IDMaskDissolveCoverage(
+	float DissolveCoverage,
+	float DissolveEdge,
+	bool bIDMaskControlsDissolve,
+	bool bIDMaskDissolveActive,
+	bool bIDMaskDissolveInvert,
+	out float OutDissolveCoverage,
+	out float OutDissolveEdge)
+{
+	OutDissolveCoverage = (!bIDMaskControlsDissolve || bIDMaskDissolveActive)
+		? DissolveCoverage
+		: 1.0f;
+	OutDissolveEdge = (!bIDMaskControlsDissolve || bIDMaskDissolveActive)
+		? DissolveEdge
+		: 0.0f;
+	// lilToon origin: lil_pass_forward_normal.hlsl inverts only the alpha of an appearing part.
+	// dissolveAlpha keeps its border band, so the edge emission stays on the dissolve border.
+	if (bIDMaskDissolveActive && bIDMaskDissolveInvert)
+	{
+		OutDissolveCoverage = 1.0f - OutDissolveCoverage;
+	}
+}
+
+float Apply_lilToon_AlphaMaskCoverage(float Alpha, float AlphaMask, float AlphaMaskMode)
+{
+	const uint Mode = (uint)round(AlphaMaskMode);
+	if (Mode == 0u)
+	{
+		return Alpha;
+	}
+	if (Mode == 1u)
+	{
+		return AlphaMask;
+	}
+	if (Mode == 2u)
+	{
+		return Alpha * AlphaMask;
+	}
+	if (Mode == 3u)
+	{
+		return saturate(Alpha + AlphaMask);
+	}
+	return saturate(Alpha - AlphaMask);
+}
+
+// lilToon origin: OVERRIDE_DITHER. DitherTextureSample is _DitherTex's point-repeat texel,
+// which is the "white" default (1) when no texture is assigned.
+float Apply_lilToon_DitherCoverage(
+	float Alpha,
+	float UseDither,
+	float DitherTextureSample,
+	float DitherMaxValue)
+{
+	if (UseDither <= 0.5f)
+	{
+		return Alpha;
+	}
+	const float Threshold = (DitherTextureSample * 255.0f + 1.0f) / (DitherMaxValue + 2.0f);
+	return Alpha >= Threshold ? 1.0f : 0.0f;
+}

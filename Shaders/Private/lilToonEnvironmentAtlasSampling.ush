@@ -1,0 +1,58 @@
+// Atlas filtering shared by the receiver and the independent GPU validation.
+// Resource arguments keep the interpolation testable without any View globals.
+#ifndef LILTOON_ENVIRONMENT_ATLAS_SAMPLING_INCLUDED
+#define LILTOON_ENVIRONMENT_ATLAS_SAMPLING_INCLUDED
+
+float3 Sample_lilToon_EnvironmentVolumeSlice(
+	Texture2D<float4> Atlas, SamplerState AtlasSampler, float2 AtlasInvSize,
+	float2 XYTexelPosition, uint Slice, uint HistoryIndex,
+	int3 TextureSize, int2 AtlasOrigin, uint TilesPerRow)
+{
+	const uint2 Tile = uint2(Slice % TilesPerRow, Slice / TilesPerRow);
+	const float2 TexelPosition = AtlasOrigin + Tile * uint2(2u * TextureSize.x, TextureSize.y) +
+		float2(HistoryIndex * TextureSize.x, 0u) + XYTexelPosition + 0.5f;
+	return Atlas.SampleLevel(AtlasSampler, TexelPosition * AtlasInvSize, 0).xyz;
+}
+
+float3 Sample_lilToon_EnvironmentVolumeHistory(
+	Texture2D<float4> Atlas, SamplerState AtlasSampler, float2 AtlasInvSize,
+	float3 UV, uint HistoryIndex, int3 TextureSize, int2 AtlasOrigin, uint TilesPerRow)
+{
+	// Clamp to source texel centers before bilinear filtering so adjacent atlas
+	// tiles cannot leak. Interpolate Z explicitly to reproduce Texture3D linear.
+	const float3 Texel = clamp(UV * TextureSize - 0.5f, 0.0f.xxx, (float3)TextureSize - 1.0f);
+	const uint Z0 = (uint)floor(Texel.z);
+	const uint Z1 = min(Z0 + 1u, (uint)TextureSize.z - 1u);
+	return lerp(
+		Sample_lilToon_EnvironmentVolumeSlice(Atlas, AtlasSampler, AtlasInvSize,
+			Texel.xy, Z0, HistoryIndex, TextureSize, AtlasOrigin, TilesPerRow),
+		Sample_lilToon_EnvironmentVolumeSlice(Atlas, AtlasSampler, AtlasInvSize,
+			Texel.xy, Z1, HistoryIndex, TextureSize, AtlasOrigin, TilesPerRow),
+		frac(Texel.z));
+}
+
+float4 Sample_lilToon_FogVolumeSlice(
+	Texture2D<float4> Atlas, SamplerState AtlasSampler, float2 AtlasInvSize,
+	float2 XYTexelPosition, uint Slice, int3 TextureSize, int2 AtlasOrigin, uint TilesPerRow)
+{
+	const uint2 Tile = uint2(Slice % TilesPerRow, Slice / TilesPerRow);
+	const float2 TexelPosition = AtlasOrigin + Tile * uint2(TextureSize.xy) + XYTexelPosition + 0.5f;
+	return Atlas.SampleLevel(AtlasSampler, TexelPosition * AtlasInvSize, 0);
+}
+
+float4 Sample_lilToon_FogVolume(
+	Texture2D<float4> Atlas, SamplerState AtlasSampler, float2 AtlasInvSize,
+	float3 UV, int3 TextureSize, int2 AtlasOrigin, uint TilesPerRow)
+{
+	// Texture3D clamp/trilinear filtering, including the last integrated slice
+	// beyond the volume range. Clamp XY before sampling to avoid tile bleeding.
+	const float3 Texel = clamp(UV * TextureSize - 0.5f, 0.0f.xxx, (float3)TextureSize - 1.0f);
+	const uint Z0 = (uint)floor(Texel.z);
+	const uint Z1 = min(Z0 + 1u, (uint)TextureSize.z - 1u);
+	return lerp(
+		Sample_lilToon_FogVolumeSlice(Atlas, AtlasSampler, AtlasInvSize, Texel.xy, Z0, TextureSize, AtlasOrigin, TilesPerRow),
+		Sample_lilToon_FogVolumeSlice(Atlas, AtlasSampler, AtlasInvSize, Texel.xy, Z1, TextureSize, AtlasOrigin, TilesPerRow),
+		frac(Texel.z));
+}
+
+#endif

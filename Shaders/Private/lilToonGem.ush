@@ -1,0 +1,198 @@
+#ifndef LILTOON_GEM_INCLUDED
+#define LILTOON_GEM_INCLUDED
+#include "/Plugin/lilToonUE/Private/lilToonUnityReflection.ush"
+
+// lilToon 2.3.4: lil_pass_forward_gem.hlsl. Keep this path independent of
+// forward-normal color/coverage; the caster has its own alpha contract.
+float3 Finite_lilToon_Gem(float3 Value)
+{
+	return float3(isfinite(Value.x) ? Value.x : 0.0f,
+		isfinite(Value.y) ? Value.y : 0.0f, isfinite(Value.z) ? Value.z : 0.0f);
+}
+
+float3 Contrast_lilToon_Gem(float3 Color, float Contrast)
+{
+	Color = pow(saturate(Color), Contrast) * Contrast;
+	return Finite_lilToon_Gem(lerp(dot(Color, (1.0f / 3.0f).xxx).xxx,
+		Color, saturate(1.0f / Contrast)));
+}
+
+float3 Get_lilToon_GemNormal(
+	FVertexFactoryInterpolantsVSToPS Input, float2 MainUV,
+	float3 ViewDirection, float FacingSign, out float3 OriginalNormal)
+{
+	const float3 N = Input.TangentToWorld2.xyz;
+	const float3 T = Input.TangentToWorld0.xyz;
+	const float3 B = cross(N, T) * Input.TangentToWorld2.w;
+	OriginalNormal = normalize(N);
+	float3 NormalTS = float3(0.0f, 0.0f, 1.0f);
+	if (lilTextureFeatureFlags.x > 0.5f)
+	{
+		NormalTS = Unpack_lilToon_NormalScale(Convert_lilToon_SourceTextureSample(lilNormalMap.Sample(lilMainTexSampler,
+			Transform_lilToon_UV(MainUV, lilNormalMapST)), LIL_TEXTURE_SLOT_lilNormalMap), lilNormalControls.x);
+	}
+	if (lilTextureFeatureFlags3.x > 0.5f)
+	{
+		const uint UVIndex = min((uint)round(lilNormalControls.y), 3u);
+		const float Scale = lilNormalControls.z * Convert_lilToon_SourceTextureSample(lilNormalMap2ndScaleMask.Sample(
+			lilMainTexSampler, Transform_lilToon_UV(MainUV, lilNormalMap2ndScaleMaskST)), LIL_TEXTURE_SLOT_lilNormalMap2ndScaleMask).r;
+		const float3 Second = Unpack_lilToon_NormalScale(Convert_lilToon_SourceTextureSample(lilNormalMap2nd.Sample(
+			GlobalTrilinearWrappedSampler,
+			Transform_lilToon_UV(Get_lilToon_UV(Input, UVIndex), lilNormalMap2ndST)), LIL_TEXTURE_SLOT_lilNormalMap2nd), Scale);
+		NormalTS = float3(NormalTS.xy + Second.xy, NormalTS.z * Second.z);
+	}
+	float3 Normal = NormalTS.x * T + NormalTS.y * B + NormalTS.z * N;
+	Normal = FacingSign < 0.0f ? -Normal - ViewDirection * 0.2f : Normal;
+	return normalize(Normal);
+}
+
+float3 OrthoNormalize_lilToon_Gem(float3 Tangent, float3 Normal)
+{
+	return normalize(Tangent - Normal * dot(Normal, Tangent));
+}
+
+float3 Get_lilToon_GemAnisotropyNormal(
+	FVertexFactoryInterpolantsVSToPS Input, float2 UV, float3 N, float3 V,
+	out float RoughnessScale)
+{
+	RoughnessScale = 1.0f;
+	if (lilAnisotropyControls.x <= 0.5f) return N;
+	float3 TangentTS = float3(0.0f, 0.0f, 1.0f);
+	if (lilTextureFeatureFlags10.x > 0.5f)
+	{
+		TangentTS = Unpack_lilToon_NormalScale(Convert_lilToon_SourceTextureSample(lilAnisotropyTangentMap.Sample(
+			lilMainTexSampler, Transform_lilToon_UV(UV, lilAnisotropyTangentMapST)), LIL_TEXTURE_SLOT_lilAnisotropyTangentMap), 1.0f);
+	}
+	const float3 MeshN = Input.TangentToWorld2.xyz;
+	const float3 MeshT = Input.TangentToWorld0.xyz;
+	const float3 MeshB = cross(MeshN, MeshT) * Input.TangentToWorld2.w;
+	const float3 T = OrthoNormalize_lilToon_Gem(normalize(
+		TangentTS.x * MeshT + TangentTS.y * MeshB + TangentTS.z * MeshN), N);
+	const float3 B = cross(N, T);
+	float Anisotropy = lilAnisotropyControls.y;
+	if (lilTextureFeatureFlags10.y > 0.5f)
+	{
+		Anisotropy *= Convert_lilToon_SourceTextureSample(lilAnisotropyScaleMask.Sample(lilMainTexSampler,
+			Transform_lilToon_UV(UV, lilAnisotropyScaleMaskST)), LIL_TEXTURE_SLOT_lilAnisotropyScaleMask).r;
+	}
+	if (lilAnisotropyControls.z > 0.5f) RoughnessScale = saturate(1.2f - abs(Anisotropy));
+	const float3 Axis = Anisotropy > 0.0f ? B : T;
+	return normalize(lerp(N, OrthoNormalize_lilToon_Gem(V, Axis), abs(Anisotropy)));
+}
+
+float3 Sample_lilToon_GemCube(float3 V, float3 N, float P, float3 LightColor, float3 Position,
+	float SkyReflectionScale, out float3 OutSourceColor)
+{
+	const float3 Direction = reflect(-V, N);
+	const bool Reference = lilUnityProbeControls.x > 0.5f;
+	OutSourceColor = Get_lilToon_ReflectionSourceColor(LIL_REFLECTION_SOURCE_NONE, 0.0f);
+	if (Reference && lilUnityProbeControls.y > 0.5f && lilUnityProbeHDR[0].x != 0.0f && !Is_lilToon_UnityProbeEmpty() &&
+		lilReflectionControls2.y <= 0.5f)
+	{
+		OutSourceColor = Get_lilToon_ReflectionSourceColor(LIL_REFLECTION_SOURCE_UNITY_PROBE, 0.0f);
+		return Sample_lilToon_UnityProbes(Direction, Position, P) *
+            (Is_lilToon_HDRPPipeline() ? max(lilPipelineControls.z, 0.0f) : 1.0f);
+	}
+	if (Reference && lilUnityProbeControls.w > 0.5f)
+	{
+		OutSourceColor = Get_lilToon_ReflectionSourceColor(LIL_REFLECTION_SOURCE_CUSTOM_CUBE, 0.0f);
+		// Unity's roughness-to-mip mapping (UnityImageBasedLighting.cginc, Unity built-in shaders, MIT).
+		const float Mip = P * (10.2f - 4.2f * P);
+		const float4 Raw = lilReflectionCubeTex.SampleLevel(GlobalTrilinearWrappedSampler,
+			Convert_lilToon_UnrealWorldDirectionToUnityWorld(Direction), Mip);
+		return Decode_lilToon_UnityCube(Raw, 2u) * lilReflectionCubeColor.rgb *
+			lerp(1.0f.xxx, LightColor, lilReflectionControls2.z);
+	}
+	const bool bSceneCube = lilReflectionControls2.w > 0.5f;
+	const bool bCustomCube = lilTextureFeatureFlags7.y > 0.5f && !bSceneCube;
+	if (bCustomCube)
+	{
+		OutSourceColor = Get_lilToon_ReflectionSourceColor(LIL_REFLECTION_SOURCE_CUSTOM_CUBE, 0.0f);
+		const float Mip = P * (10.2f - 4.2f * P);
+		const float3 Sample = lilReflectionCubeTex.SampleLevel(
+			GlobalTrilinearWrappedSampler, Get_lilToon_CustomCubeDirection(Direction), Mip).rgb;
+		return Convert_lilToon_SourceLinearLightColor(Sample) * lilReflectionCubeColor.rgb *
+			lerp(1.0f.xxx, LightColor, lilReflectionControls2.z);
+	}
+	if (!Reference && bSceneCube)
+	{
+		// Local captures in front, the SkyLight in the share they leave uncovered.
+		const FlilToonReflectionCaptureComposite Captures = Composite_lilToon_ReflectionCaptures(Position, Direction, P);
+		const bool bSky = lilGemSkyLightParameters.y > 0.5f;
+		float3 Sky = 0.0f.xxx;
+		if (bSky)
+		{
+			const float Mip = clamp(ComputeReflectionCaptureMipFromRoughness(
+				P, lilGemSkyLightParameters.x), 0.0f, max(lilGemSkyLightParameters.x - 1.0f, 0.0f));
+			Sky = lilReflectionCubeTex.SampleLevel(lilReflectionCubeTexSampler, Direction, Mip).rgb *
+				lilGemSkyLightColor.rgb * SkyReflectionScale;
+		}
+		OutSourceColor = Get_lilToon_ReflectionSourceColor(
+			bSky ? LIL_REFLECTION_SOURCE_SKY : LIL_REFLECTION_SOURCE_NONE, 1.0f - Captures.RemainingAlpha);
+		return Convert_lilToon_SourceLinearLightColor(Expose_lilToon_PipelineReflection(Captures.Color + Captures.RemainingAlpha * Sky));
+	}
+	return 0.0f.xxx;
+}
+
+float3 Evaluate_lilToon_Gem(
+	float3 BaseColor, float3 N, float3 V, float3 WorldPosition, float4 SvPosition,
+	float2 MainUV, float FacingSign, float RoughnessScale, float3 LightColor, float SkyReflectionScale,
+	out float4 Debug, out float3 OutReflectionSourceColor)
+{
+	const float NV = abs(dot(N, V));
+	const float3 HeadV = Get_lilToon_HeadViewDirectionWS(WorldPosition, V);
+	const float3 GemV = lerp(HeadV, V, lilGemControls2.x);
+	// The particle pattern permutes Unity world axes.
+	const float3 UnityN = Convert_lilToon_UnrealWorldDirectionToUnityWorld(N);
+	const float3 UnityV = Convert_lilToon_UnrealWorldDirectionToUnityWorld(GemV);
+	const float3 ParticleNV = abs(float3(dot(UnityN, UnityV),
+		dot(UnityN, UnityV.yzx), dot(UnityN, UnityV.zxy)));
+	const float Aberration = lilGemControls.y;
+	const float Contrast = lilGemControls.z;
+	const float Smoothness = lilSpecularControls2.y * Convert_lilToon_SourceTextureSample(lilSmoothnessTex.Sample(lilMainTexSampler, MainUV), LIL_TEXTURE_SLOT_lilSmoothnessTex).r;
+	const float P = RoughnessScale * (1.0f - Smoothness);
+	const float Roughness = P * P;
+	const float3 Base = BaseColor * NV;
+	const float3 ViewNormal = mul(N, (float3x3)ResolvedView.TranslatedWorldToView);
+	const float2 UV = Get_lilToon_SceneColorUV(SvPosition);
+	// View-space Y points up; the captured UE texture uses downward pixel Y (same as Refraction).
+	const float2 Offset = float2(ViewNormal.x, -ViewNormal.y) * pow(saturate(1.0f - NV), lilGemControls2.z) *
+		Get_lilToon_SceneColorUVScale();
+	float3 Background;
+	Background.r = lilSceneColorTexture.SampleLevel(lilSceneColorSampler, UV + Offset * lilGemControls2.y, 0).r;
+	Background.g = lilSceneColorTexture.SampleLevel(lilSceneColorSampler, UV + Offset * (lilGemControls2.y + Aberration), 0).g;
+	Background.b = lilSceneColorTexture.SampleLevel(lilSceneColorSampler, UV + Offset * (lilGemControls2.y + 2.0f * Aberration), 0).b;
+	if (lilReferenceTargetControls.x > 0.5f)
+	{
+		if ((lilReferenceTargetControls.y > 0.5f) != (Is_lilToon_SourceGamma()))
+			Background = lilReferenceTargetControls.y > 0.5f ? GammaToLinear_lilToon_Unity(Background) : LinearToGamma_lilToon_Unity(Background);
+	}
+	else Background = Convert_lilToon_SourceLinearLightColor(Resolve_lilToon_PipelineGrabColor(Background));
+	Background = Contrast_lilToon_Gem(Background, Contrast);
+	const float3 NG = FacingSign < 0.0f ? normalize(N + V * (1.0f - ParticleNV.x) * Aberration) : N;
+	const float3 NB = FacingSign < 0.0f ? normalize(N + V * (1.0f - ParticleNV.x) * 2.0f * Aberration) : N;
+	float3 SourceColorG, SourceColorB;
+	float3 Environment = float3(
+		Sample_lilToon_GemCube(V, N, P, LightColor, WorldPosition, SkyReflectionScale, OutReflectionSourceColor).r,
+		Sample_lilToon_GemCube(V, NG, P, LightColor, WorldPosition, SkyReflectionScale, SourceColorG).g,
+		Sample_lilToon_GemCube(V, NB, P, LightColor, WorldPosition, SkyReflectionScale, SourceColorB).b);
+	// The tint precedes the contrast's desaturation in the source.
+	Environment = pow(saturate(Environment), Contrast) * Contrast * lilGemEnvColor.rgb;
+	Environment = Finite_lilToon_Gem(lerp(dot(Environment, (1.0f / 3.0f).xxx).xxx,
+		Environment, saturate(1.0f / Contrast)));
+	const float EnvironmentLuma = Luminance_lilToon(Environment);
+	if (FacingSign < 0.0f) Environment *= Base;
+	const bool bGamma = Is_lilToon_SourceGamma();
+	const float Grazing = saturate(Smoothness + (bGamma ? 0.220916301f : 0.04f));
+	const float Reduction = bGamma ? 1.0f - 0.28f * Roughness * P : rcp(Roughness * Roughness + 1.0f);
+	const float3 Steps = step(0.5f.xxx, frac(ParticleNV * lilGemControls.w));
+	const float Particle = Steps.x * Steps.y * Steps.z;
+	const float3 ParticleColor = FacingSign < 0.0f ? 1.0f.xxx + Particle * lilGemParticleColor.rgb : 1.0f.xxx;
+	const float Fresnel = lerp(lilSpecularControls2.w, Grazing, pow(1.0f - NV, 5.0f));
+	Debug = float4(Luminance_lilToon(Background), EnvironmentLuma,
+		FacingSign < 0.0f ? Particle : 0.0f, 1.0f);
+	return Finite_lilToon_Gem(Base * 0.75f * Background +
+		(Reduction * Fresnel + 0.5f) * 0.5f * ParticleColor * Environment);
+}
+
+#endif

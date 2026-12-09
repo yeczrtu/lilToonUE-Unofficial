@@ -1,0 +1,46 @@
+// Plugin-owned material shadow pass for UE-material casters. ShadowPassSwitch
+// must see a shadow pass, including while compiling the generated material
+// expressions.
+#define SHADOW_DEPTH_SHADER 1
+#if PIXELSHADER
+// The pixel stage reads the depth-only vertex shader's own output struct. With
+// conservative depth output (pixel depth offset), D3D needs SV_Position
+// interpolated with INPUT_POSITION_QUALIFIERS; Platform.ush leaves
+// INVARIANT_OUTPUT, the qualifier of that struct's position, to the includer.
+#define INVARIANT_OUTPUT INPUT_POSITION_QUALIFIERS
+#endif
+// Vertex stage: UE's depth-only vertex shader. Pixel stage: its FDepthOnlyVSToPS.
+#include "/Engine/Private/DepthOnlyVertexShader.usf"
+
+#if PIXELSHADER
+void Main(
+	FDepthOnlyVSToPS Interpolated,
+	in FStereoPSInput StereoInput
+	OPTIONAL_IsFrontFace
+	OPTIONAL_OutDepthConservative)
+{
+	StereoSetupPS(StereoInput);
+	const float4 SvPosition = Interpolated.Position;
+#if MATERIALBLENDING_SOLID && !OUTPUT_PIXEL_DEPTH_OFFSET
+	// Opaque casters without depth offset evaluate no material; only a dithered
+	// LOD transition removes pixels.
+	ClipLODTransition(SvPosition.xy);
+#else
+	// Masked casters clip by the material's shadow-depth mask, and pixel depth
+	// offset moves the written depth, as UE's shadow depth pass does.
+	FMaterialPixelParameters MaterialParameters = GetMaterialPixelParameters(Interpolated.FactoryInterpolants, SvPosition);
+	FPixelMaterialInputs PixelMaterialInputs;
+#if USE_RAW_WORLD_POSITION
+	CalcMaterialParametersEx(MaterialParameters, PixelMaterialInputs, SvPosition,
+		SvPositionToResolvedScreenPosition(SvPosition), bIsFrontFace,
+		Interpolated.PixelPosition.xyz, Interpolated.PixelPositionExcludingWPO);
+#else
+	CalcMaterialParameters(MaterialParameters, PixelMaterialInputs, SvPosition, bIsFrontFace);
+#endif
+	GetMaterialClippingShadowDepth(MaterialParameters, PixelMaterialInputs);
+#if OUTPUT_PIXEL_DEPTH_OFFSET
+	ApplyPixelDepthOffsetToMaterialParameters(MaterialParameters, PixelMaterialInputs, OutDepth);
+#endif
+#endif
+}
+#endif

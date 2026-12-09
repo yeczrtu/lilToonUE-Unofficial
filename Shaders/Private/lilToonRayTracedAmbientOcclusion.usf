@@ -1,0 +1,84 @@
+// lilToonRayTracedAmbientOcclusion.usf
+// Ray Traced method of the ambient occlusion of the lilToon Post Process Volume (lilToonRayTracedAmbientOcclusion.cpp):
+// the visibility of every receiver of the prepared depth, from rays against the scene's ray tracing geometry. It
+// replaces the visibility bitmask pass of lilToonAmbientOcclusion.usf; the passes before and after it are shared.
+// Occluders need not be on screen, and a material's any-hit shader decides where a masked surface blocks a ray.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/MonteCarlo.ush"
+#include "/Engine/Private/RayTracing/RayTracingCommon.ush"
+#include "/Plugin/lilToonUE/Private/lilToonAmbientOcclusionCommon.ush"
+
+// A ray starts this far off the surface along its normal: a constant, plus a share of the receiver's depth for what
+// the depth and the ray tracing geometry disagree by farther away. Centimeters.
+#define AO_RAY_BIAS 0.1f
+#define AO_RAY_BIAS_PER_DEPTH 0.0005f
+#define AO_RAY_TMIN 0.01f
+
+RaytracingAccelerationStructure TLAS;
+RWTexture2D<float> OutVisibility;
+// First texel of the dispatch in the lilToon view.
+int2 AORectMin;
+// Length of the rays in centimeters.
+float AORadius;
+uint AORayCount;
+
+RAY_TRACING_ENTRY_RAYGEN(MainRGS)
+{
+	const int2 Texel = AORectMin + int2(DispatchRaysIndex().xy);
+	const float CenterDepth = AODepthTexture.Load(int3(Texel, 0));
+	if (CenterDepth <= 0.0f)
+	{
+		// Not a receiver.
+		OutVisibility[Texel] = 1.0f;
+		return;
+	}
+	const float2 Center = float2(Texel) + 0.5f;
+	const float3 Position = Get_lilToon_AOViewPosition(Center, CenterDepth);
+	const float3 ViewVector = AOPerspective != 0.0f ? -normalize(Position) : float3(0.0f, 0.0f, -1.0f);
+	const float3 Normal = Get_lilToon_AONormal(Texel, Position, ViewVector);
+
+	// The view of the lilToon passes: the space of the ray tracing scene is its translated world.
+	const float3 WorldNormal = normalize(mul(float4(Normal, 0.0f), View.ViewToTranslatedWorld).xyz);
+	const float3 Origin = mul(float4(Position, 1.0f), View.ViewToTranslatedWorld).xyz +
+		WorldNormal * (AO_RAY_BIAS + AO_RAY_BIAS_PER_DEPTH * CenterDepth);
+
+	// Each pixel starts its directions at its own point of the sample square. Both coordinates are interleaved gradient
+	// noise, which averages out over a few pixels; the second one runs across the first (x and y swapped), so the two
+	// do not repeat together and the denoise passes see well spread directions around every pixel.
+	// The same directions every frame: nothing after this accumulates over time, so a pattern that changed would flicker.
+	const float2 PixelOffset = float2(
+		InterleavedGradientNoise(Center, 0.0f),
+		InterleavedGradientNoise(Center.yx + 31.0f, 0.0f));
+
+	float Visible = 0.0f;
+	for (uint RayIndex = 0u; RayIndex < AORayCount; ++RayIndex)
+	{
+		// R2 sequence steps from the pixel's own point, spread over the hemisphere by the cosine to the normal.
+		const float2 E = frac(PixelOffset + RayIndex * float2(0.7548776662f, 0.5698402910f));
+
+		FRayDesc Ray;
+		Ray.Origin = Origin;
+		Ray.Direction = TangentToWorld(CosineSampleHemisphere(E).xyz, WorldNormal);
+		Ray.TMin = AO_RAY_TMIN;
+		Ray.TMax = AORadius;
+
+		// Only whether anything opaque lies within the radius matters: the first accepted hit ends the ray and no
+		// closest-hit shader runs. The material any-hit shaders still clip masked surfaces by their opacity mask.
+		FPackedMaterialClosestHitPayload Payload = (FPackedMaterialClosestHitPayload)0;
+		Payload.SetMinimalPayloadMode();
+		Payload.SetIgnoreTranslucentMaterials();
+		FRayCone RayCone = (FRayCone)0;
+		TraceMaterialRayPacked(
+			Payload,
+			TLAS,
+			RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
+			RAY_TRACING_MASK_OPAQUE,
+			Ray,
+			RayCone,
+			false,
+			false);
+		Visible += Payload.IsMiss() ? 1.0f : 0.0f;
+	}
+	OutVisibility[Texel] = Visible / AORayCount;
+}

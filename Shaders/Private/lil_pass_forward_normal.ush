@@ -1,0 +1,16 @@
+// lilToon origin: Assets/lilToon/Shader/Includes/lil_pass_forward_normal.hlsl
+// UE port note: Engine pipeline includes replace lil_pipeline_brp/urp/hdrp; shader logic is in lil_common_*.ush.
+#ifndef LIL_PASS_FORWARD_NORMAL_UE_INCLUDED
+#define LIL_PASS_FORWARD_NORMAL_UE_INCLUDED
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+
+#include "/Plugin/lilToonUE/Private/lil_common.ush"
+#include "/Plugin/lilToonUE/Private/lil_common_appdata.ush"
+#include "/Plugin/lilToonUE/Private/lil_common_vert.ush"
+#include "/Plugin/lilToonUE/Private/lil_common_frag.ush"
+
+#endif // LIL_PASS_FORWARD_NORMAL_UE_INCLUDED

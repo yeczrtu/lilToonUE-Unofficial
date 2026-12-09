@@ -1,0 +1,422 @@
+// Dedicated UE implementation of lil_pass_forward_lite.hlsl (lilToon 2.3.4).
+#ifndef LIL_COMMON_FRAG_LITE_INCLUDED
+#define LIL_COMMON_FRAG_LITE_INCLUDED
+
+#ifndef LIL_UE_DEBUG_OUTPUTS
+#define LIL_UE_DEBUG_OUTPUTS 0
+#endif
+
+static const uint LIL_LITE_FEATURE_SHADOW = 1u << 0;
+static const uint LIL_LITE_FEATURE_MATCAP = 1u << 8;
+static const uint LIL_LITE_FEATURE_RIM = 1u << 10;
+static const uint LIL_LITE_FEATURE_EMISSION = 1u << 11;
+
+#if PIXELSHADER
+float3 Apply_lilToon_LiteMatCap(
+	float3 Color,
+	FVertexFactoryInterpolantsVSToPS Interps,
+	float3 NormalWS,
+	float3 TranslatedWorldPosition,
+	float TriMask)
+{
+	if ((lilMaterialFeatureMask & LIL_LITE_FEATURE_MATCAP) == 0u ||
+		lilTextureFeatureFlags.y <= 0.5f)
+	{
+		return Color;
+	}
+
+	const float2 MatCapUV = Calc_lilToon_MatCapUV(
+		NormalWS,
+		Get_lilToon_UV(Interps, 1),
+		TranslatedWorldPosition,
+		lilMatCapTexST,
+		lilMatCapProjection,
+		lilMatCapProjection2);
+	const float3 MatCap = Sample_lilToon_ColorTexture(
+		lilMatCapTex,
+		LIL_TEXTURE_SLOT_lilMatCapTex,
+		lilMatCapTexSampler,
+		MatCapUV).rgb;
+	const bool bMultiply = (uint)round(lilBlendModeControls.x) == 3u;
+	const float3 MatCapColor = bMultiply ? Color * MatCap : Color + MatCap;
+	return lerp(Color, MatCapColor, saturate(TriMask));
+}
+
+float3 Evaluate_lilToon_LiteShading(
+	float3 Albedo,
+	float3 NormalWS,
+	float FacingSign,
+	float2 MainUV,
+	float3 MainLightColor,
+	float3 IndirectLightColor,
+	float3 LightDirectionWS,
+	out float OutShadowMix,
+	out float OutNoL,
+	out float3 OutDirectColor,
+	out float3 OutShadowColor)
+{
+	OutNoL = ToonLightInput_lilToon(NormalWS, LightDirectionWS);
+	OutDirectColor = Albedo * MainLightColor;
+	OutShadowColor = OutDirectColor;
+	OutShadowMix = 1.0f;
+	if ((lilMaterialFeatureMask & LIL_LITE_FEATURE_SHADOW) == 0u)
+	{
+		return OutDirectColor;
+	}
+
+	float ShadowMix = ToonScale_lilToon(
+		OutNoL,
+		saturate(lilShadowControls.x),
+		saturate(lilShadowControls.y));
+	float Shadow2ndMix = ToonScale_lilToon(
+		OutNoL,
+		saturate(lilShadowControls2.x),
+		saturate(lilShadowControls2.y));
+	float ShadowBorderMix = ToonScale_lilToon(
+		OutNoL,
+		saturate(lilShadowControls.x),
+		saturate(lilShadowControls.y),
+		saturate(lilShadowLayerControls2.x));
+
+	const float BackfaceShadow = FacingSign < 0.0f
+		? 1.0f - saturate(lilShadowLayerControls2.y)
+		: 1.0f;
+	ShadowMix *= BackfaceShadow;
+	Shadow2ndMix *= BackfaceShadow;
+	ShadowBorderMix *= BackfaceShadow;
+	OutShadowMix = ShadowMix;
+
+	// ltsl.shader defaults both slots to "black" (alpha 0): an empty slot leaves the colour unchanged.
+	const float4 ShadowTexture = lilTextureFeatureFlags10.w > 0.5f
+		? Sample_lilToon_ColorTexture(lilShadowColorTex, LIL_TEXTURE_SLOT_lilShadowColorTex, lilMainTexSampler, MainUV)
+		: 0.0f.xxxx;
+	float3 IndirectColor = lerp(Albedo, ShadowTexture.rgb, ShadowTexture.a);
+	const float4 Shadow2ndTexture = lilTextureFeatureFlags3.z > 0.5f
+		? Sample_lilToon_ColorTexture(lilShadow2ndColorTex, LIL_TEXTURE_SLOT_lilShadow2ndColorTex, lilMainTexSampler, MainUV)
+		: 0.0f.xxxx;
+	IndirectColor = lerp(
+		IndirectColor,
+		Shadow2ndTexture.rgb,
+		Shadow2ndTexture.a * (1.0f - Shadow2ndMix));
+	IndirectColor *= MainLightColor;
+	IndirectColor = lerp(
+		IndirectColor,
+		Albedo,
+		saturate(IndirectLightColor * lilShadowLayerControls3.y));
+	IndirectColor = min(IndirectColor, OutDirectColor);
+	IndirectColor = lerp(
+		IndirectColor,
+		OutDirectColor,
+		ShadowBorderMix * lilShadowBorderColor.rgb);
+	OutShadowColor = IndirectColor;
+	return lerp(IndirectColor, OutDirectColor, ShadowMix);
+}
+
+float3 Apply_lilToon_LiteRim(
+	float3 Color,
+	float3 NormalWS,
+	float3 ViewDirectionWS,
+	float3 LightColor,
+	float ShadowMix,
+	float TriMask,
+	out float OutRimAmount)
+{
+	OutRimAmount = 0.0f;
+	if ((lilMaterialFeatureMask & LIL_LITE_FEATURE_RIM) == 0u)
+	{
+		return Color;
+	}
+
+	float Rim = pow(
+		saturate(1.0f - abs(dot(NormalWS, ViewDirectionWS))),
+		max(lilFeatureControls0.y, 1.0e-4f));
+	Rim = ToonScale_lilToon(
+		Rim,
+		saturate(lilRimControls.x),
+		saturate(lilRimControls.y));
+	Rim = lerp(Rim, Rim * ShadowMix, saturate(lilRimControls.w));
+	OutRimAmount = saturate(Rim * TriMask);
+	return Color + Rim * saturate(TriMask) * lilRimColor.rgb * LightColor;
+}
+
+// OVERRIDE_BLEND_EMISSION adds fd.emissionColor * fd.col.a in Transparent, before
+// LIL_PREMULTIPLY multiplies by alpha again; EmissionAlpha carries that first factor.
+float3 Apply_lilToon_LiteEmission(
+	float3 Color,
+	FVertexFactoryInterpolantsVSToPS Interps,
+	float2 UV0,
+	float2 RimUV,
+	float TriMask,
+	float EmissionAlpha,
+	out float3 OutEmissionColor)
+{
+	OutEmissionColor = 0.0f.xxx;
+	if ((lilMaterialFeatureMask & LIL_LITE_FEATURE_EMISSION) == 0u ||
+		lilTextureFeatureFlags.w <= 0.5f)
+	{
+		return Color;
+	}
+
+	const uint UVMode = (uint)round(lilEmissionUVControls.x);
+	float2 EmissionUV = UV0;
+	if (UVMode == 1u)
+	{
+		EmissionUV = Get_lilToon_UV(Interps, 1);
+	}
+	else if (UVMode == 2u)
+	{
+		EmissionUV = Get_lilToon_UV(Interps, 2);
+	}
+	else if (UVMode == 3u)
+	{
+		EmissionUV = Get_lilToon_UV(Interps, 3);
+	}
+	else if (UVMode == 4u)
+	{
+		EmissionUV = RimUV;
+	}
+
+	const float3 Emission = (
+		Sample_lilToon_ColorTexture(
+			lilEmissionTex,
+			LIL_TEXTURE_SLOT_lilEmissionTex,
+			lilEmissionTexSampler,
+			Transform_lilToon_UVAnimated(
+				EmissionUV,
+				lilEmissionTexST,
+				lilEmissionTexScrollRotate)) *
+		lilEmissionColor).rgb;
+	OutEmissionColor =
+		Calc_lilToon_Blink(lilEmissionBlink) * saturate(TriMask) * Emission;
+	return Color + OutEmissionColor * EmissionAlpha;
+}
+
+// lilToon origin: lil_pass_forward_lite.hlsl::frag.
+#if LIL_ATTENUATION_EXPORT
+#include "/Plugin/lilToonUE/Private/lilToonShadowAttenuation.ush"
+#endif
+
+#include "/Plugin/lilToonUE/Private/lilToonTemporal.ush"
+void MainPS(
+	in INPUT_POSITION_QUALIFIERS float4 SvPosition : SV_Position,
+	FVertexFactoryInterpolantsVSToPS Input,
+	float4 UnityObjectPositionAndDistance : LILTOON_UNITY_OBJECT_POSITION_SEMANTIC,
+#if LIL_TEMPORAL_OUTPUT
+	float4 TemporalCurrentClip : LIL_TEMPORAL_CURRENT,
+	float4 TemporalPreviousClip : LIL_TEMPORAL_PREVIOUS,
+#endif
+	float4 InlilIDMask : LILTOON_IDMASK_SEMANTIC,
+	in FStereoPSInput StereoInput
+	OPTIONAL_IsFrontFace
+	OPTIONAL_OutDepthConservative,
+	out float4 OutColor : SV_Target0
+#if LIL_TEMPORAL_OUTPUT
+#if !LIL_TEMPORAL_NO_SURFACE_DEPTH
+	, out float TemporalSurfaceDepth : SV_Target1
+#endif
+#elif !LIL_ATTENUATION_EXPORT
+	,
+#if LIL_UE_DEBUG_OUTPUTS
+	out float4 OutNormal : SV_Target1,
+	out float4 OutMask : SV_Target2,
+	out float4 OutLightingDebug : SV_Target3,
+	out float4 OutFeatureDebug0 : SV_Target4,
+	out float4 OutFeatureDebug1 : SV_Target5,
+	out float4 OutBaseColorDebug : SV_Target6,
+	out float4 OutFeatureDebug2 : SV_Target7
+#else
+	out float4 OutMask : SV_Target1
+#endif
+#endif // !LIL_ATTENUATION_EXPORT
+)
+{
+#if LIL_TEMPORAL_OUTPUT && LIL_TEMPORAL_NO_SURFACE_DEPTH
+	float TemporalSurfaceDepth;
+#endif
+#if LIL_ATTENUATION_EXPORT || LIL_TEMPORAL_OUTPUT
+	float4 OutMask;
+#endif
+	StereoSetupPS(StereoInput);
+#if LIL_TEMPORAL_OUTPUT && LIL_TEMPORAL_DEPTH_MODE == 2
+	Clip_lilToon_TemporalVisibleSurface(SvPosition);
+#endif
+#if OUTPUT_PIXEL_DEPTH_OFFSET
+	OutDepth = SvPosition.z;
+#endif
+	const float2 UV0 = Get_lilToon_UV(Input, 0);
+	const float FacingSign = Get_lilToon_FacingSign(Input, bIsFrontFace);
+	const float3 TranslatedWorldPosition = Get_lilToon_PixelTranslatedWorldPosition(SvPosition);
+	const float2 SurfaceUV = Calc_lilToon_DoubleSideUV(UV0, FacingSign);
+	const float2 MainUV = Calc_lilToon_MainUV(SurfaceUV);
+	const float4 TriMask = Sample_lilToon_TriMask(MainUV);
+	float4 MainColor = Sample_lilToon_ColorTexture(
+		lilMainTex,
+		LIL_TEXTURE_SLOT_lilMainTex,
+		lilMainTexSampler,
+		MainUV) * lilBaseColor;
+	const bool bCutout = Is_lilToon_CutoutBlendMode();
+	const bool bTransparent = Is_lilToon_TransparentRenderBlendMode();
+	if (!bCutout && !bTransparent)
+	{
+		MainColor.a = 1.0f;
+	}
+	else
+	{
+		clip(MainColor.a - lilMainLightDirectionAndCutoff.w);
+		// Official Lite passes its original alpha to AlphaToMask, without Full's derivative remap.
+		// AlphaToMask on a single-sample target keeps the sample from alpha 0.5.
+		if (bCutout && lilAlphaToCoverage > 0.1f && lilAlphaToCoverage <= 0.5f) clip(MainColor.a - 0.5f);
+		if (bCutout && lilAlphaToCoverage <= 0.5f) MainColor.a = 1.0f;
+	}
+
+	// lil_pass_forward_lite.hlsl has no LIL_TRANSPARENT_PRE stage (_PreColor, _PreCutoff,
+	// _PreOutType): its back pass shades like the front, clipped only at _Cutoff above.
+	const bool bTransparentPrePass = lilPreControls.z > 0.5f;
+
+	#if LIL_TEMPORAL_OUTPUT
+	Write_lilToon_Temporal(SvPosition, TemporalCurrentClip, TemporalPreviousClip, OutColor, TemporalSurfaceDepth);
+	return;
+	#elif LIL_ATTENUATION_EXPORT
+	OutColor = Evaluate_lilToon_ExportFragment(SvPosition).xxxx;
+	return;
+	#endif
+	const float BackfaceNormalSign = Calc_lilToon_BackfaceNormalSign(FacingSign);
+	const float3 NormalWS = normalize(Input.TangentToWorld2.xyz * BackfaceNormalSign);
+	const float3 ViewDirectionWS = normalize(
+		ResolvedView.TranslatedWorldCameraOrigin - TranslatedWorldPosition);
+	const FlilToonEnvironmentLighting EnvironmentLighting = Get_lilToon_PixelEnvironmentLighting(
+		TranslatedWorldPosition, Input, GetEyeIndex(StereoInput));
+	float3 LightDirectionWS = EnvironmentLighting.LightDirection;
+	float3 SRPAdditionalColor = 0.0f.xxx;
+	Apply_lilToon_SRPAdditionalLights(TranslatedWorldPosition, NormalWS, EnvironmentLighting.RawLightDirection, LightDirectionWS, SRPAdditionalColor);
+	float3 MainLightColor = Clamp_lilToon_MainLightColor(
+		Get_lilToon_PipelineMainColor(),
+		EnvironmentLighting.DirectSHColor, SRPAdditionalColor);
+	float3 IndirectLightColor = Clamp_lilToon_IndirectLightColor(
+		EnvironmentLighting.IndirectSHColor);
+
+	// lil_common_vert.hlsl computes uvMat from the vertex normal, before _FlipNormal.
+	float3 Albedo = Apply_lilToon_LiteMatCap(
+		MainColor.rgb,
+		Input,
+		normalize(Input.TangentToWorld2.xyz),
+		TranslatedWorldPosition,
+		TriMask.r);
+	float ShadowMix = 1.0f;
+	float NoL = 1.0f;
+	float3 DirectColor = Albedo * MainLightColor;
+	float3 ShadowColor = DirectColor;
+	float3 ToonColor = Evaluate_lilToon_LiteShading(
+		Albedo,
+		NormalWS,
+		FacingSign,
+		MainUV,
+		MainLightColor,
+		IndirectLightColor,
+		LightDirectionWS,
+		ShadowMix,
+		NoL,
+		DirectColor,
+		ShadowColor);
+
+	float AdditionalLightStrength = 0.0f;
+	float3 AdditionalLightColor = 0.0f.xxx;
+	float3 AdditionalDebugColor = 0.0f.xxx;
+
+	const float NoV = abs(dot(NormalWS, ViewDirectionWS));
+	float RimAmount = 0.0f;
+	ToonColor = Apply_lilToon_LiteRim(
+		ToonColor,
+		NormalWS,
+		ViewDirectionWS,
+		MainLightColor,
+		ShadowMix,
+		TriMask.g,
+		RimAmount);
+	float3 EmissionColor = 0.0f.xxx;
+	ToonColor = Apply_lilToon_LiteEmission(
+		ToonColor,
+		Input,
+		UV0,
+		// fd.uvRim = (nv, nv) in Unity UV space, V-flipped for the mesh-convention transform.
+		float2(NoV, 1.0f - NoV),
+		TriMask.b,
+		bTransparent ? saturate(MainColor.a) : 1.0f,
+		EmissionColor);
+	if (bTransparent)
+	{
+		ToonColor *= saturate(MainColor.a);
+	}
+
+	// Lite ForwardAdd runs its own two-layer shadow and rim, with no emission.
+	// The two-pass FORWARD_BACK has no ForwardAdd pass.
+	if (Is_lilToon_BuiltInPipeline() && !Is_lilToon_AdditionalLightBlendDisabled(lilLightControls.x) &&
+		!(bTransparent && Get_lilToon_TransparentPassMode() == 1u) && !bTransparentPrePass)
+	{
+		float3 ForwardAddColor = 0.0f.xxx;
+		[loop]
+		for (uint LightIndex = 0u; LightIndex < min(lilAdditionalLightCount, lilToonMaxAdditionalLights); ++LightIndex)
+		{
+			if (((uint)round(lilAdditionalLightChannelMask[LightIndex].x) &
+				(uint)round(lilLightControls.y)) == 0u) continue;
+			float3 AddDirection, AddColor;
+			float Attenuation;
+			if (!Decode_lilToon_AdditionalLight(TranslatedWorldPosition, NormalWS,
+				LightIndex, AddDirection, AddColor, Attenuation)) continue;
+			float AddShadowMix, AddNoL, AddRim;
+			float3 AddDirect, AddShadow;
+			float3 Contribution = Evaluate_lilToon_LiteShading(Albedo, NormalWS,
+				FacingSign, MainUV, AddColor, 0.0f.xxx, AddDirection,
+				AddShadowMix, AddNoL, AddDirect, AddShadow);
+			Contribution = Apply_lilToon_LiteRim(Contribution, NormalWS,
+				ViewDirectionWS, AddColor, AddShadowMix, TriMask.g, AddRim);
+			if (bTransparent) Contribution *= saturate(MainColor.a * max(lilAlphaMaskControls.w, 0.0f));
+			ForwardAddColor = Blend_lilToon_ForwardAdd(ForwardAddColor, Contribution, lilLightControls.x);
+			AdditionalDebugColor += AddColor;
+			AdditionalLightStrength = max(AdditionalLightStrength, max(AddColor.r, max(AddColor.g, AddColor.b)));
+		}
+		ToonColor = Blend_lilToon_ForwardAdd(ToonColor, ForwardAddColor, lilLightControls.x);
+	}
+
+	ToonColor = Clamp_lilToon_DisplayColorPreserveHue(ToonColor);
+	const float3 LinearToonColor = Convert_lilToon_SourceDisplayColorToLinear(ToonColor);
+	OutColor = float4(
+		Prepare_lilToon_FoggedSourceColor(ToonColor, MainColor.a, bTransparent, TranslatedWorldPosition, GetEyeIndex(StereoInput)),
+		bTransparent || bCutout ? saturate(MainColor.a) : 1.0f);
+	OutMask = float4(1.0f, bCutout && lilAlphaToCoverage > 0.5f ? 1.0f : 0.0f, 0.0f, 0.0f);
+	if (lilEnvironmentControls.w > 0.5f)
+		OutColor.rgb = lilEnvironmentControls.w > 1.5f ? Get_lilToon_ReflectionSourceColor(LIL_REFLECTION_SOURCE_OFF, 0.0f)
+			: Get_lilToon_EnvironmentSourceColor(EnvironmentLighting.Source);
+#if LIL_UE_DEBUG_OUTPUTS
+	if (!Is_lilToon_BuiltInPipeline())
+	{
+		AdditionalDebugColor = SRPAdditionalColor;
+		AdditionalLightStrength = saturate(max(SRPAdditionalColor.r, max(SRPAdditionalColor.g, SRPAdditionalColor.b)));
+	}
+	const float2 MatCapUV = Get_lilToon_RawMatCapUV(NormalWS);
+	const float EmissionLuma = saturate(Luminance_lilToon(EmissionColor));
+	OutNormal = float4(Encode_lilToon_Normal(NormalWS), AdditionalLightStrength);
+	OutLightingDebug = float4(
+		Convert_lilToon_SourceDisplayColorToLinear(max(Albedo * AdditionalDebugColor, 0.0f.xxx)),
+		AdditionalLightStrength);
+	OutFeatureDebug0 = float4(1.0f, 1.0f, RimAmount, EmissionLuma);
+	OutFeatureDebug1 = float4(MatCapUV, 0.0f, NoL);
+	OutBaseColorDebug = float4(
+		Convert_lilToon_SourceDisplayColorToLinear(max(Albedo, 0.0f.xxx)),
+		MainColor.a);
+	OutFeatureDebug2 = float4(
+		Convert_lilToon_SourceDisplayColorToLinear(max(ShadowColor, 0.0f.xxx)),
+		ShadowMix);
+	const uint DebugView = (uint)round(lilDebugControls.x);
+	if (DebugView == 23u || DebugView == 25u)
+	{
+		const float3 SHColor = DebugView == 23u ? EnvironmentLighting.IndirectSHColor : EnvironmentLighting.DirectSHColor;
+		const float3 DebugSHColor = max(Convert_lilToon_SourceSHColor(SHColor), 0.0f.xxx);
+		// Keep valid dark SH visible instead of treating it as missing coverage.
+		OutFeatureDebug2 = Make_lilToon_SourceDisplayDebugColor(DebugSHColor, 1.0f);
+	}
+#endif
+}
+#endif // PIXELSHADER
+
+#endif // LIL_COMMON_FRAG_LITE_INCLUDED

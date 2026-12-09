@@ -1,0 +1,40 @@
+// lilToon origin: Assets/lilToon/Shader/Includes/lil_common_appdata.hlsl
+// UE port note: This maps Unity appdata/v2f concerns to UE VertexFactory interpolants.
+#ifndef LIL_COMMON_APPDATA_INCLUDED
+#define LIL_COMMON_APPDATA_INCLUDED
+
+#include "/Plugin/lilToonUE/Private/lilToonIDMask.ush"
+#include "/Plugin/lilToonUE/Private/lilToonInterpolatorSemantics.ush"
+#include "/Plugin/lilToonUE/Private/lilToonIDMaskVertex.ush"
+
+struct FlilToonBaseVSToPS
+{
+	INVARIANT_OUTPUT float4 Position : SV_POSITION;
+	FVertexFactoryInterpolantsVSToPS Interps;
+	float4 UnityObjectPositionAndDistance : LILTOON_UNITY_OBJECT_POSITION_SEMANTIC;
+#if LIL_TEMPORAL_OUTPUT
+	// Keep the order identical to MainPS, including centroid VF interpolants.
+	float4 TemporalCurrentClip : LIL_TEMPORAL_CURRENT;
+	float4 TemporalPreviousClip : LIL_TEMPORAL_PREVIOUS;
+#endif
+#if LIL_GEM
+	float3 GemVertexLight : LILTOON_GEM_LIGHT;
+	float UnityFogFactor : LILTOON_UNITY_FOG;
+#endif
+	// ID Mask slot: declared before the members pixel shaders do not read, so both stages pack it
+	// into the same register (lilToonIDMask.ush).
+	float4 lilIDMask : LILTOON_IDMASK_SEMANTIC;
+
+#if LIL_UE_TESSELLATION
+	float3 TessTranslatedWorldPosition : TEXCOORD8;
+#endif
+
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	float3 PixelPositionExcludingWPO : TEXCOORD7;
+#endif
+};
+
+#define FlilToonBaseVSOutput FlilToonBaseVSToPS
+#define VertexFactoryGetInterpolants VertexFactoryGetInterpolantsVSToPS
+
+#endif // LIL_COMMON_APPDATA_INCLUDED

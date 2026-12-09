@@ -1,0 +1,139 @@
+#include "/Engine/Private/Common.ush"
+
+int2 AtlasSize;
+int4 ReferenceAtlasRect;
+float4 SkyColorAndEnabled;
+float4 SkyColorAndEnabledISR;
+StructuredBuffer<float4> SkySH;
+StructuredBuffer<float4> SkySHISR;
+StructuredBuffer<float4> FogSky;
+StructuredBuffer<float4> FogSkyISR;
+float2 FogSkyEnabled;
+int3 EyeTextureSize;
+int2 EyeAtlasOrigin;
+uint EyeTilesPerRow;
+int3 EyeISRTextureSize;
+int2 EyeISRAtlasOrigin;
+uint EyeISRTilesPerRow;
+Texture3D<float4> EyeHistory0;
+Texture3D<float4> EyeHistory1;
+Texture3D<float4> EyeISRHistory0;
+Texture3D<float4> EyeISRHistory1;
+int3 FogTextureSize;
+int2 FogAtlasOrigin;
+uint FogTilesPerRow;
+int3 FogISRTextureSize;
+int2 FogISRAtlasOrigin;
+uint FogISRTilesPerRow;
+Texture3D<float4> FogVolume;
+Texture3D<float4> FogISRVolume;
+Texture2D<float> ReferenceShadowAtlas;
+int FilmLUTSize;
+int2 FilmLUTAtlasOrigin;
+uint FilmLUTTilesPerRow;
+Texture3D<float4> FilmLUT;
+int LookLUTSize;
+int LookLUTDepth;
+int2 LookLUTAtlasOrigin;
+uint LookLUTTilesPerRow;
+Texture3D<float4> LookLUT;
+RWTexture2D<float4> RWEnvironmentAtlas;
+
+float4 TintSkyCoefficient(float4 Coefficient, uint Index, float3 Color)
+{
+	float4 Result = Index == 6 ? float4(Coefficient.xyz * Color, 0) :
+		Coefficient * Color[Index % 3];
+	return all(isfinite(Result)) ? Result : 0;
+}
+
+bool GetVolumeCoordinate(int2 Pixel, int2 Origin, int3 Size, uint TilesPerRow,
+	out int3 Source, out bool SecondHistory)
+{
+	Source = 0;
+	SecondHistory = false;
+	if (Size.z <= 0) return false;
+	int2 Local = Pixel - Origin;
+	int Rows = (Size.z + int(TilesPerRow) - 1) / int(TilesPerRow);
+	if (any(Local < 0) || Local.x >= int(TilesPerRow) * 2 * Size.x || Local.y >= Rows * Size.y) return false;
+	int TileX = Local.x / (2 * Size.x);
+	int TileY = Local.y / Size.y;
+	Source = int3(Local.x % Size.x, Local.y % Size.y, TileY * int(TilesPerRow) + TileX);
+	SecondHistory = Local.x % (2 * Size.x) >= Size.x;
+	return Source.z < Size.z;
+}
+
+bool GetFogVolumeCoordinate(int2 Pixel, int2 Origin, int3 Size, uint TilesPerRow, out int3 Source)
+{
+	Source = 0;
+	if (Size.z <= 0) return false;
+	const int2 Local = Pixel - Origin;
+	const int Rows = (Size.z + int(TilesPerRow) - 1) / int(TilesPerRow);
+	if (any(Local < 0) || Local.x >= int(TilesPerRow) * Size.x || Local.y >= Rows * Size.y) return false;
+	Source = int3(Local.x % Size.x, Local.y % Size.y, (Local.y / Size.y) * int(TilesPerRow) + Local.x / Size.x);
+	return Source.z < Size.z;
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	int2 Pixel = int2(DispatchThreadId.xy);
+	if (any(Pixel >= AtlasSize)) return;
+	float4 Value = 0;
+	int3 Source;
+	bool SecondHistory;
+	if (Pixel.y < 2 && Pixel.x < 7)
+	{
+		// Missing Sky is checked BEFORE touching UE's identity fallback buffer.
+		if (Pixel.y == 0)
+		{
+			[branch] if (SkyColorAndEnabled.w > 0)
+				Value = TintSkyCoefficient(SkySH[Pixel.x], Pixel.x, SkyColorAndEnabled.xyz);
+		}
+		else
+		{
+			[branch] if (SkyColorAndEnabledISR.w > 0)
+				Value = TintSkyCoefficient(SkySHISR[Pixel.x], Pixel.x, SkyColorAndEnabledISR.xyz);
+		}
+	}
+	else if (Pixel.y < 2 && Pixel.x == 7)
+	{
+		// Atmosphere fog uses UE's GPU distant-sky LUT, independent of lighting SH.
+		// Sharing the existing atlas avoids a 65th SRV in the Full pixel shader.
+		if (Pixel.y == 0 && FogSkyEnabled.x > 0) Value = FogSky[0];
+		else if (Pixel.y == 1 && FogSkyEnabled.y > 0) Value = FogSkyISR[0];
+		if (!all(isfinite(Value))) Value = 0;
+	}
+	else if (GetVolumeCoordinate(Pixel, EyeAtlasOrigin, EyeTextureSize, EyeTilesPerRow, Source, SecondHistory))
+	{
+		Value = SecondHistory ? EyeHistory1.Load(int4(Source, 0)) : EyeHistory0.Load(int4(Source, 0));
+	}
+	else if (GetVolumeCoordinate(Pixel, EyeISRAtlasOrigin, EyeISRTextureSize, EyeISRTilesPerRow, Source, SecondHistory))
+	{
+		Value = SecondHistory ? EyeISRHistory1.Load(int4(Source, 0)) : EyeISRHistory0.Load(int4(Source, 0));
+	}
+	else if (GetFogVolumeCoordinate(Pixel, FogAtlasOrigin, FogTextureSize, FogTilesPerRow, Source))
+	{
+		// Preserve pre-exposed RGB and transmittance A; un-preexpose at the receiver.
+		Value = FogVolume.Load(int4(Source, 0));
+	}
+	else if (GetFogVolumeCoordinate(Pixel, FogISRAtlasOrigin, FogISRTextureSize, FogISRTilesPerRow, Source))
+	{
+		Value = FogISRVolume.Load(int4(Source, 0));
+	}
+	else if (GetFogVolumeCoordinate(Pixel, FilmLUTAtlasOrigin, int3(FilmLUTSize, FilmLUTSize, FilmLUTSize), FilmLUTTilesPerRow, Source))
+	{
+		// Tonemap compensation's forward model; mesh shaders have no slot for the volume.
+		Value = FilmLUT.Load(int4(Source, 0));
+	}
+	else if (GetFogVolumeCoordinate(Pixel, LookLUTAtlasOrigin, int3(LookLUTSize, LookLUTSize, LookLUTDepth), LookLUTTilesPerRow, Source))
+	{
+		// Toon Look table of the tonemap compensation: one table per exposure region along Z.
+		Value = LookLUT.Load(int4(Source, 0));
+	}
+	else if (all(Pixel >= ReferenceAtlasRect.xy) && all(Pixel < ReferenceAtlasRect.xy + ReferenceAtlasRect.zw))
+	{
+		// Float32 storage retains the exact sampled depth used by reference PCF.
+		Value = float4(ReferenceShadowAtlas.Load(int3(Pixel - ReferenceAtlasRect.xy, 0)), 0, 0, 0);
+	}
+	RWEnvironmentAtlas[Pixel] = Value;
+}

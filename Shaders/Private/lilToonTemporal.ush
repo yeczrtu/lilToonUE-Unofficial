@@ -1,0 +1,36 @@
+#ifndef LIL_TEMPORAL_INCLUDED
+#define LIL_TEMPORAL_INCLUDED
+
+#include "/Engine/Private/VelocityCommon.ush"
+
+#if PIXELSHADER && LIL_TEMPORAL_OUTPUT
+#if LIL_TEMPORAL_DEPTH_MODE == 2
+Texture2DMS<float> lilTemporalVisibleDepth;
+
+void Clip_lilToon_TemporalVisibleSurface(float4 SvPosition)
+{
+	// The viewport translation already places this fragment at color sample 0.
+	const uint2 Pixel = uint2(SvPosition.xy);
+	const float VisibleDepth = lilTemporalVisibleDepth.Load(Pixel, 0);
+	if (VisibleDepth <= 0.0f) discard;
+	clip(max(abs(VisibleDepth) * 8.0e-7f, 2.0e-7f) - abs(SvPosition.z - VisibleDepth));
+}
+#endif
+
+void Write_lilToon_Temporal(float4 SvPosition, float4 CurrentClip, float4 PreviousClip,
+	out float4 Velocity, out float SurfaceDepth)
+{
+	// Raster coverage is evaluated at MSAA sample zero. Motion is evaluated at
+	// the pixel center: an MSAA sample offset must not become object motion.
+	const float2 Offset = -lilTemporal.SampleOffset;
+	CurrentClip += ddx(CurrentClip) * Offset.x + ddy(CurrentClip) * Offset.y;
+	PreviousClip += ddx(PreviousClip) * Offset.x + ddy(PreviousClip) * Offset.y;
+	const bool Valid = CurrentClip.w > 0.0f && PreviousClip.w > 0.0f &&
+		all(isfinite(CurrentClip)) && all(isfinite(PreviousClip));
+	const float3 Motion = Valid && lilTemporal.ResetHistory == 0u
+		? Calculate3DVelocity(CurrentClip, PreviousClip) : 0.0f.xxx;
+	Velocity = EncodeVelocityToTexture(Motion);
+	SurfaceDepth = CurrentClip.z / max(CurrentClip.w, 1.0e-8f);
+}
+#endif
+#endif

@@ -1,0 +1,33 @@
+#include "/Engine/Private/Common.ush"
+
+uint PreserveAlpha;
+
+#if LIL_GEM_SAMPLES == 1
+Texture2D<float4> GemColor;
+Texture2D<float2> GemMask;
+#else
+Texture2DMS<float4, LIL_GEM_SAMPLES> GemColorMS;
+Texture2DMS<float2, LIL_GEM_SAMPLES> GemMaskMS;
+#endif
+
+float4 MainPS(float4 Position : SV_Position) : SV_Target0
+{
+	const int2 Pixel = int2(Position.xy);
+	float4 Result = 0.0f.xxxx;
+	UNROLL
+	for (uint Sample = 0u; Sample < LIL_GEM_SAMPLES; ++Sample)
+	{
+#if LIL_GEM_SAMPLES == 1
+		float4 Color = GemColor.Load(int3(Pixel, 0));
+		const float Erased = GemMask.Load(int3(Pixel, 0)).g;
+#else
+		float4 Color = GemColorMS.Load(Pixel, Sample);
+		const float Erased = GemMaskMS.Load(Pixel, Sample).g;
+#endif
+		// Material alpha was preserved throughout raster blending. Only now does
+		// alpha become coverage for the existing resolve/AA/composite contract.
+		if (PreserveAlpha == 0u) Color.a = max(saturate(Color.a), Erased);
+		Result += Color;
+	}
+	return Result / LIL_GEM_SAMPLES;
+}

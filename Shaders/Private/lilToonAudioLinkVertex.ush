@@ -1,0 +1,112 @@
+#include "/Plugin/lilToonUE/Private/lilToonTime.ush"
+#include "/Plugin/lilToonUE/Private/lilToonAudioLinkInput.ush"
+// _AudioLinkMask's default "blue" is no Unity built-in texture name, so Unity binds
+// its unnamed default: texel 128/255, read sRGB-decoded in a Linear project.
+float4 Get_lilToon_AudioLinkDefaultMask()
+{
+	const float Texel = 128.0f / 255.0f;
+	const float Value = Is_lilToon_SourceGamma() ? Texel : GammaToLinear_lilToon_Unity(Texel);
+	return float4(Value, Value, Value, Texel);
+}
+
+float2 Get_lilToon_AudioLinkVertexMaskUV(FMaterialVertexParameters VertexParameters, float2 UV0)
+{
+	const uint MaskUVMode = min((uint)round(lilAudioLinkControls3.x), 3u);
+	if (MaskUVMode == 1u)
+	{
+		return VertexParameters.TexCoords[1].xy;
+	}
+	if (MaskUVMode == 2u)
+	{
+		return VertexParameters.TexCoords[2].xy;
+	}
+	if (MaskUVMode == 3u)
+	{
+		return VertexParameters.TexCoords[3].xy;
+	}
+	return Transform_lilToon_UV(UV0, lilMainTexST);
+}
+
+float Calc_lilToon_AudioLinkVertexValue(
+	FMaterialVertexParameters VertexParameters,
+	float2 UV0,
+	float3 UnityObjectPositionM)
+{
+	// Multi enables vertex AudioLink independently of its fragment keyword.
+	const bool bMultiGem = lilGemControls.x > 0.5f && lilGemPassControls.x > 0.5f;
+	if ((!bMultiGem && lilAudioLinkControls.x <= 0.5f) || lilAudioLinkVertexControls.x <= 0.5f)
+	{
+		return 0.0f;
+	}
+
+	const uint AudioLinkVertexUVMode = (uint)round(lilAudioLinkVertexControls.y);
+	float2 AudioLinkUV = float2(lilAudioLinkVertexUVParams.y, lilAudioLinkVertexUVParams.w);
+	float4 AudioLinkMask = float4(1.0f, 1.0f, 1.0f, 1.0f);
+	if (AudioLinkVertexUVMode == 1u)
+	{
+		AudioLinkUV.x = distance(UnityObjectPositionM, lilAudioLinkVertexStart.xyz) * lilAudioLinkVertexUVParams.x + lilAudioLinkVertexUVParams.y;
+	}
+	else if (AudioLinkVertexUVMode == 2u)
+	{
+		// lilRotateUV of the Unity mesh UV (UV0 is V-flipped).
+		AudioLinkUV.x = Rotate_lilToon_UV(Flip_lilToon_UnityV(UV0), lilAudioLinkVertexUVParams.z).x * lilAudioLinkVertexUVParams.x + lilAudioLinkVertexUVParams.y;
+	}
+	else if (AudioLinkVertexUVMode == 3u)
+	{
+		AudioLinkMask = Get_lilToon_AudioLinkDefaultMask();
+		if (lilAudioLinkControls3.y > 0.5f)
+		{
+			AudioLinkMask = Convert_lilToon_SourceTextureSample(lilAudioLinkMask.SampleLevel(
+				// The original vertex path deliberately uses lil_sampler_linear_repeat,
+				// while the fragment path uses the mask texture's own sampler.
+				lilAudioLinkLocalMapSampler,
+				Transform_lilToon_UVAnimated(Get_lilToon_AudioLinkVertexMaskUV(VertexParameters, UV0), lilAudioLinkMaskST, lilAudioLinkMaskScrollRotate),
+				0.0f), LIL_TEXTURE_SLOT_lilAudioLinkMask);
+		}
+		AudioLinkUV = AudioLinkMask.rg;
+	}
+
+	float AudioLinkValue =
+		lilAudioLinkDefaultValue.x -
+		saturate(frac(Get_lilToon_Time() * lilAudioLinkDefaultValue.z - AudioLinkUV.x) + lilAudioLinkDefaultValue.w) *
+		lilAudioLinkDefaultValue.y *
+		lilAudioLinkDefaultValue.x;
+	if (lilAudioLinkControls3.z > 0.5f)
+	{
+		AudioLinkUV.x += frac(-Get_lilToon_Time() * lilAudioLinkLocalMapParams.x * lilAudioLinkLocalMapParams.y / 60.0f) + lilAudioLinkLocalMapParams.z;
+		AudioLinkValue = Convert_lilToon_SourceTextureSample(lilAudioLinkLocalMap.SampleLevel(lilAudioLinkLocalMapSampler, AudioLinkUV, 0.0f), LIL_TEXTURE_SLOT_lilAudioLinkLocalMap).r;
+	}
+	else if (lilAudioLinkControls4.x > 0.5f)
+	{
+		AudioLinkUV.y *= 0.0625f;
+		AudioLinkValue = lilAudioLinkTexture.SampleLevel(lilAudioLinkTextureSampler, AudioLinkUV, 0.0f).r;
+	}
+	else if (lilAudioLinkLiveInput > 0.5f)
+	{
+		AudioLinkValue = Sample_lilToon_AudioLinkLiveHistory(AudioLinkUV);
+	}
+	return saturate(AudioLinkValue) * saturate(AudioLinkMask.b);
+}
+
+float3 Get_lilToon_AudioLinkVertexOffsetWS(
+	FMaterialVertexParameters VertexParameters,
+	float3 UnrealLocalNormal,
+	float2 UV0,
+	float3 UnityObjectPositionM,
+	out float3 OutUnityObjectOffsetM)
+{
+	OutUnityObjectOffsetM = 0.0f.xxx;
+	const float AudioLinkValue = Calc_lilToon_AudioLinkVertexValue(VertexParameters, UV0, UnityObjectPositionM);
+	if (AudioLinkValue <= 0.0f)
+	{
+		return 0.0f.xxx;
+	}
+
+	const float3 UnityObjectNormal = normalize(Convert_lilToon_UnrealLocalDirectionToUnityObject(UnrealLocalNormal));
+	OutUnityObjectOffsetM =
+		(UnityObjectNormal * lilAudioLinkVertexStrength.w + lilAudioLinkVertexStrength.xyz) *
+		AudioLinkValue;
+	const float3 UnrealLocalOffsetCm =
+		Convert_lilToon_UnityObjectMToUnrealLocalCm(OutUnityObjectOffsetM);
+	return TransformLocalVectorToWorld(VertexParameters, UnrealLocalOffsetCm);
+}

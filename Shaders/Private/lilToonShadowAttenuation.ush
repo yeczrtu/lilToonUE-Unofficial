@@ -1,0 +1,111 @@
+#ifndef LILTOON_ATTENUATION_EXPORT_INCLUDED
+#define LILTOON_ATTENUATION_EXPORT_INCLUDED
+
+#if LIL_ATTENUATION_SCENE_MSAA
+Texture2DMS<float> lilAttenuationSceneDepth;
+#else
+Texture2D<float> lilAttenuationSceneDepth;
+#endif
+
+float Load_lilToon_ExportSceneDepth(int2 Pixel)
+{
+#if LIL_ATTENUATION_SCENE_MSAA
+    return lilAttenuationSceneDepth.Load(Pixel, 0);
+#else
+    return lilAttenuationSceneDepth.Load(int3(Pixel, 0));
+#endif
+}
+
+float2 Get_lilToon_ExportSceneSampleOffset()
+{
+#if LIL_ATTENUATION_SCENE_MSAA
+    return lilAttenuationSceneDepth.GetSamplePosition(0);
+#else
+    return 0;
+#endif
+}
+#if LIL_ATTENUATION_MSAA
+Texture2DMS<float> lilAttenuationDepth;
+#else
+Texture2D<float> lilAttenuationDepth;
+#endif
+
+float3 Reconstruct_lilToon_ExportPosition(float2 UV, float Depth, float4x4 ClipToWorld)
+{
+    float4 P = mul(float4(UV * float2(2, -2) + float2(-1, 1), Depth, 1), ClipToWorld);
+    return P.xyz / P.w;
+}
+
+float Evaluate_lilToon_ExportBackground(float2 OutputPosition)
+{
+    const float4 Rect = lilAttenuationExport.SceneRect;
+    int2 Pixel = int2(Rect.xy + OutputPosition * lilAttenuationExport.OutputInvSize * Rect.zw);
+    float Depth = Load_lilToon_ExportSceneDepth(Pixel);
+    if (Depth <= 0) return 1;
+    float2 UV = (Pixel + 0.5f + Get_lilToon_ExportSceneSampleOffset() - Rect.xy) / Rect.zw;
+    return Evaluate_lilToon_ShadowMapMainUnmasked(
+        Reconstruct_lilToon_ExportPosition(UV, Depth, lilAttenuationExport.SceneClipToTranslatedWorld),
+        lilAttenuationExport.Strength, float3(0, 0, 0));
+}
+
+#if LIL_ATTENUATION_EXPORT
+float Evaluate_lilToon_ExportFragment(float4 SvPosition)
+{
+    const float4 Rect = lilAttenuationExport.LilRect;
+    // Rasterize at the existing lilToon depth resolution. A full-resolution replay
+    // cannot identify which triangle owns a nearest-neighbour depth sample.
+    float2 PixelPosition = Rect.xy + SvPosition.xy;
+    int2 Pixel = int2(PixelPosition);
+    uint2 SourceSize = (uint2)Rect.zw;
+    uint2 SourcePixel = (uint2)SvPosition.xy;
+    uint2 OutputSize = lilAttenuationOutput.Size;
+    // Integer inverse of floor((OutputPixel + 0.5) * SourceSize / OutputSize).
+    // Disjoint half-open rectangles prevent holes/overlaps at fractional scales.
+    uint2 Begin = (2u * SourcePixel * OutputSize + SourceSize - 1u) / (2u * SourceSize);
+    uint2 End = (2u * (SourcePixel + 1u) * OutputSize + SourceSize - 1u) / (2u * SourceSize);
+    if (any(Begin == End)) discard;
+    float2 Offset = 0;
+#if LIL_ATTENUATION_MSAA
+    // Sample zero's location is essential: depth is not a value at the pixel centre.
+    float Depth = lilAttenuationDepth.Load(Pixel, 0);
+    Offset = lilAttenuationDepth.GetSamplePosition(0);
+#else
+    float Depth = lilAttenuationDepth.Load(int3(Pixel, 0));
+#endif
+    float2 AcceptedPosition = Pixel + 0.5f + Offset;
+    // Raster coverage is shifted to sample zero too. Extrapolating the centre's
+    // triangle to sample zero cannot work when that sample belongs to its neighbour.
+    float2 Delta = AcceptedPosition - PixelPosition - lilAttenuationExport.RasterSampleOffset;
+    float2 DepthGradient = float2(ddx(SvPosition.z), ddy(SvPosition.z));
+    float FragmentDepth = SvPosition.z + dot(DepthGradient, Delta);
+    // Match the existing depth plane before any shadow lookup; never use the new fragment's world position.
+    float Tolerance = max(abs(Depth) * 8.0e-7f, 2.0e-7f);
+    if (Depth <= 0 || abs(FragmentDepth - Depth) > Tolerance) discard;
+    float2 UV = (AcceptedPosition - Rect.xy) / Rect.zw;
+    float3 P = Reconstruct_lilToon_ExportPosition(UV, Depth, lilAttenuationExport.LilClipToTranslatedWorld);
+    float4 SceneClip = mul(float4(P, 1), lilAttenuationExport.TranslatedWorldToSceneClip);
+    float3 NDC = SceneClip.xyz / SceneClip.w;
+    float2 SceneUV = NDC.xy * float2(0.5f, -0.5f) + 0.5f;
+    if (SceneClip.w <= 0 || any(SceneUV < 0) || any(SceneUV >= 1)) discard;
+    int2 ScenePixel = int2(lilAttenuationExport.SceneRect.xy + SceneUV * lilAttenuationExport.SceneRect.zw);
+    float SceneDepth = Load_lilToon_ExportSceneDepth(ScenePixel);
+    // Compare both planes at the chosen UE depth sample, including projection jitter.
+    float2 SceneDelta = (ScenePixel + 0.5f + Get_lilToon_ExportSceneSampleOffset() -
+        (lilAttenuationExport.SceneRect.xy + SceneUV * lilAttenuationExport.SceneRect.zw)) /
+        (lilAttenuationExport.SceneRect.zw / Rect.zw);
+    // Jitter changes clip X/Y only. Use the raster plane gradient, not derivatives
+    // of snapped depth samples (which become discontinuous at resolution changes).
+    float ProjectedDepth = NDC.z + dot(DepthGradient, SceneDelta);
+    // A steep plane extrapolated onto a coarser UE pixel can pass the far plane.
+    // Cleared reversed-Z depth still represents no occluder, not a surface at zero.
+    if (SceneDepth > 0 && SceneDepth > ProjectedDepth + Tolerance) discard;
+    float Attenuation = Evaluate_lilToon_ShadowMapMainUnmasked(P, lilAttenuationExport.Strength, float3(0, 0, 0));
+    // No intermediate image, no blending, and no UAV loads. Overlapping accepted
+    // surfaces reconstruct the same stored depth and therefore write the same value.
+    [loop] for (uint Y = Begin.y; Y < End.y; ++Y)
+        [loop] for (uint X = Begin.x; X < End.x; ++X)
+            lilAttenuationOutput.Texture[uint2(X, Y)] = Attenuation;
+    return Attenuation;
+}
+#endif
+#endif

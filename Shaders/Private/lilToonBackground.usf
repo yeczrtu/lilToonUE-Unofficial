@@ -1,0 +1,52 @@
+// lilToonBackground.usf
+// Background source of the lilToon Post Process Volume's light wrap and color cast (lilToonPostProcessEffects.cpp):
+// the scene behind the lilToon pixels, weighted by how uncovered each pixel is, at half the view size. The 2x
+// downsamples are lilToonGlow.usf's, the blurs the engine's AddGaussianBlurPass.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+// The composite's input: the scene before the lilToon pixels.
+Texture2D SceneColorTexture;
+SamplerState SceneColorSampler;
+Texture2D lilColorTexture;
+SamplerState lilColorSampler;
+FScreenTransform SvPositionToSceneUV;
+FScreenTransform SvPositionToLilUV;
+// Texture UV of each view's first and last texel centers, so no tap reads another view of a split screen.
+float4 SceneUVClamp;
+float4 LilUVClamp;
+// A quarter of an output texel in each texture's UV.
+float2 SceneTapOffset;
+float2 LilTapOffset;
+// 1 when the scene color is encoded for an SDR display (Reference Color after the tonemapper).
+uint bSceneColorSRGB;
+// Converts the scene color to exposed values: 1 for Reference Color, GlobalExposure / PreExposure for Scene Integrated.
+float BackgroundExposureScale;
+
+// RGB: the exposed background times how uncovered the pixel is. A: how uncovered it is. Pixels the lilToon composite
+// covers fully weigh nothing, so the background Scene Integrated's early depth left undrawn under them is never used.
+float4 Sample_lilToon_Background(float2 SceneUV, float2 LilUV)
+{
+	float3 Scene = SceneColorTexture.SampleLevel(SceneColorSampler, clamp(SceneUV, SceneUVClamp.xy, SceneUVClamp.zw), 0).rgb;
+	if (bSceneColorSRGB != 0u)
+	{
+		Scene = sRGBToLinear(saturate(Scene));
+	}
+	const float Uncovered = 1.0f - saturate(lilColorTexture.SampleLevel(lilColorSampler, clamp(LilUV, LilUVClamp.xy, LilUVClamp.zw), 0).a);
+	return float4(max(Scene, 0.0f) * BackgroundExposureScale * Uncovered, Uncovered);
+}
+
+void PrefilterPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 SceneUV = ApplyScreenTransform(SvPosition.xy, SvPositionToSceneUV);
+	const float2 LilUV = ApplyScreenTransform(SvPosition.xy, SvPositionToLilUV);
+	// Four bilinear taps cover the texels of this half-resolution texel in both textures.
+	OutColor = 0.25f * (
+		Sample_lilToon_Background(SceneUV + SceneTapOffset * float2(-1.0f, -1.0f), LilUV + LilTapOffset * float2(-1.0f, -1.0f)) +
+		Sample_lilToon_Background(SceneUV + SceneTapOffset * float2(1.0f, -1.0f), LilUV + LilTapOffset * float2(1.0f, -1.0f)) +
+		Sample_lilToon_Background(SceneUV + SceneTapOffset * float2(-1.0f, 1.0f), LilUV + LilTapOffset * float2(-1.0f, 1.0f)) +
+		Sample_lilToon_Background(SceneUV + SceneTapOffset * float2(1.0f, 1.0f), LilUV + LilTapOffset * float2(1.0f, 1.0f)));
+}

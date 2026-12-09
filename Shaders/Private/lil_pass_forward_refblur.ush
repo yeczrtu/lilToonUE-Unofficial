@@ -1,0 +1,9 @@
+// lilToon origin: Assets/lilToon/Shader/Includes/lil_pass_forward_refblur.hlsl
+// UE port note: Refraction blur shares the UE forward entry point. The C++ family permutation sets
+// LIL_REFRACTION and LIL_REFRACTION_BLUR2 (SetlilToonOriginalFamilyDefines).
+#ifndef LIL_PASS_FORWARD_REFBLUR_UE_INCLUDED
+#define LIL_PASS_FORWARD_REFBLUR_UE_INCLUDED
+
+#include "/Plugin/lilToonUE/Private/lil_pass_forward_normal.ush"
+
+#endif // LIL_PASS_FORWARD_REFBLUR_UE_INCLUDED

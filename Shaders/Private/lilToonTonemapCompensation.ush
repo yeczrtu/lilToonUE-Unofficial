@@ -1,0 +1,577 @@
+// lilToonTonemapCompensation.ush
+// Pre-tonemap composite color preparation methods for the lilToon dedicated pass.
+//
+// Requires the including shader to #include beforehand:
+//   /Engine/Private/Common.ush
+//   /Engine/Private/TonemapCommon.ush   (FilmToneMapInverse / Film* uniforms, LinToLog)
+//
+// Terminology:
+//   display-referred: intended final look, linear sRGB before the display OETF.
+//   u-space        : film tone curve input space = SceneColorBuffer * E_global / E_pre.
+//   buffer space   : what we write into SceneColor (u * E_pre / E_global).
+//
+// Scene Integrated splits each method in two:
+//   look    (LilTonemapComp_ApplyLook, mesh shaders): the display-referred target the method
+//           shows. The lilToon color target holds these display values, so its blends
+//           (alpha, multiply, add, screen) mix colors the way Unity's frame buffer does.
+//   cancel  (LilTonemapComp_ToSceneReferred, composite): the inverse of UE's tone curve,
+//           applied once to the blended color.
+
+#pragma once
+
+// Mode constants. Must match ElilToonPreTonemapCompositeMode (lilToonTypes.h).
+#define LIL_TONEMAP_COMP_KEEP_AS_IS        0u
+#define LIL_TONEMAP_COMP_FILM_INVERSE      1u
+#define LIL_TONEMAP_COMP_ADAPTIVE_OKLCH    2u
+#define LIL_TONEMAP_COMP_FILM_INVERSE_PURE 3u
+#define LIL_TONEMAP_COMP_TOON_LOOK         4u
+
+// The cancellations of UE's tone curve a shader compiles (LilTonemapComp_ToSceneReferred). The
+// composite compiles only the set of the view's method, as a permutation, so a view does not pay
+// for the registers of the others. 0 leaves the linear scale of Keep As Is.
+#ifndef LIL_TONEMAP_COMP_CANCEL_TABLES
+#define LIL_TONEMAP_COMP_CANCEL_TABLES 1 // Adaptive OkLCh, Toon Look
+#endif
+#ifndef LIL_TONEMAP_COMP_CANCEL_ENGINE
+#define LIL_TONEMAP_COMP_CANCEL_ENGINE 1 // Film ToneMap Inverse (Blend, Pure)
+#endif
+
+// Composite shaders bind loose parameters. Mesh shaders use the same equations
+// with aliases into their scalar-only per-view output uniform buffer.
+#ifndef LIL_TONEMAP_COMP_EXTERNAL_PARAMETERS
+uint TonemapCompMode;
+uint bTonemapCompPreTonemapOutput;
+float TonemapCompHighlightCompression;
+float TonemapCompMaxSceneIntensity;
+float2 TonemapCompShadowPreserveRange;
+float TonemapCompAdaptationLuminance;
+float TonemapCompChromaProtection;
+float TonemapCompWhitePull;
+float TonemapCompDarkChromaTaper;
+float TonemapCompPreExposure;    // E_pre  (FViewInfo::PreExposure)
+float TonemapCompGlobalExposure; // E_global (eye adaptation aware exposure scale)
+// View tonemapper stage amounts (FPostProcessSettings). Defaults: 0.6 / 1.0 / 1.0.
+float TonemapCompBlueCorrection;
+float TonemapCompExpandGamut;
+float TonemapCompToneCurveAmount;
+// H of the view's render pipeline: the exposure its shading already contains (HDRP camera
+// exposure, Built-in/URP 2^-reference offset). The linear methods remove it in the composite.
+float TonemapCompViewShadingExposure;
+#endif
+
+// Toon Look: the composed table's entry for authored white in the view's region (the
+// composite, glow and grab passes bind it). RGB: its display target, A: the film curve input
+// that shows it (largest channel). A of 0: no table.
+#if LIL_TONEMAP_COMP_LOOK_WHITE
+Texture3D<float4> TonemapCompLookLUT;
+int4 TonemapCompLookWhiteTexel; // xyz: texel, w: 1 when the table is bound
+float4 LilTonemapComp_GetLookWhite()
+{
+	return TonemapCompLookWhiteTexel.w != 0
+		? TonemapCompLookLUT.Load(int4(TonemapCompLookWhiteTexel.xyz, 0))
+		: float4(1.0f, 1.0f, 1.0f, 0.0f);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Oklab (linear sRGB <-> Oklab), Bjorn Ottosson (2020), published in the public domain
+// and alternatively under the MIT License.
+// ---------------------------------------------------------------------------
+
+float3 LinearSrgbToOklab(float3 c)
+{
+	const float3x3 M1 = float3x3(
+		0.4122214708, 0.5363325363, 0.0514459929,
+		0.2119034982, 0.6806995451, 0.1073969566,
+		0.0883024619, 0.2817188376, 0.6299787005
+	);
+
+	const float3x3 M2 = float3x3(
+		0.2104542553, 0.7936177850, -0.0040720468,
+		1.9779984951, -2.4285922050, 0.4505937099,
+		0.0259040371, 0.7827717662, -0.8086757660
+	);
+
+	float3 lms = mul(M1, c);
+	lms = pow(max(lms, 0.0f), 1.0f / 3.0f);
+
+	return mul(M2, lms);
+}
+
+float3 OklabToLinearSrgb(float3 c)
+{
+	const float3x3 M1_INV = float3x3(
+		4.0767416621, -3.3077115913, 0.2309699292,
+		-1.2684380046, 2.6097574011, -0.3413193965,
+		-0.0041960863, -0.7034186147, 1.7076147010
+	);
+
+	const float3x3 M2_INV = float3x3(
+		1.0, 0.3963377774, 0.2158037573,
+		1.0, -0.1055613458, -0.0638541728,
+		1.0, -0.0894841775, -1.2914855480
+	);
+
+	float3 lms = mul(M2_INV, c);
+	lms = lms * lms * lms;
+
+	return mul(M1_INV, lms);
+}
+
+float LilTonemapComp_DeltaEOK(float3 DisplayA, float3 DisplayB)
+{
+	return length(LinearSrgbToOklab(max(DisplayA, 0.0f)) - LinearSrgbToOklab(max(DisplayB, 0.0f)));
+}
+
+// ---------------------------------------------------------------------------
+// S1: Forward model of the view's tone mapping with neutral color grading.
+//
+// Returns the linear display color (before the display OETF) that the tonemapper
+// produces for a u-space value. The renderer runs the engine's own CombineLUTs shader
+// with the view's film curve, BlueCorrection, ExpandGamut and ToneCurveAmount and no
+// color grading (lilToonFilmLUT.cpp); this samples that volume the way the tonemapper
+// samples its LUT, on the log grid of GammaCorrectionCommon.ush. WhiteBalance and user
+// color grading are intentionally not modeled.
+//
+// Shaders with loose parameters bind the volume below. Mesh shaders, which have no
+// SRV slot left, define LIL_TONEMAP_COMP_SAMPLE_FILM_LUT(UVW) to read it elsewhere.
+// ---------------------------------------------------------------------------
+
+#ifndef LIL_TONEMAP_COMP_SAMPLE_FILM_LUT
+Texture3D TonemapCompFilmLUT;
+SamplerState TonemapCompFilmLUTSampler;
+#define LIL_TONEMAP_COMP_SAMPLE_FILM_LUT(UVW) TonemapCompFilmLUT.SampleLevel(TonemapCompFilmLUTSampler, UVW, 0).rgb
+#endif
+#ifndef LIL_TONEMAP_COMP_EXTERNAL_PARAMETERS
+float TonemapCompFilmLUTSize;
+#endif
+
+float3 LilEvalFilmToneMap(float3 UCurveInput)
+{
+	// The LUT holds the response at LogToLin(e) - LogToLin(0) for e in [0, 1] (the
+	// tonemapper's log shaper); texel centers sit at e * (Size - 1) / Size + 0.5 / Size.
+	const float3 Encoded = saturate(LinToLog(max(UCurveInput, 0.0f) + LogToLin(0.0f)));
+	const float Size = max(TonemapCompFilmLUTSize, 2.0f);
+	const float3 UVW = Encoded * ((Size - 1.0f) / Size) + 0.5f / Size;
+	return max(LIL_TONEMAP_COMP_SAMPLE_FILM_LUT(UVW), 0.0f);
+}
+
+// Predicted display color of a scene color buffer value (debug / verification).
+float3 LilTonemapComp_PredictDisplay(float3 BufferColor)
+{
+	return LilEvalFilmToneMap(BufferColor * TonemapCompGlobalExposure / max(TonemapCompPreExposure, 1.0e-8f));
+}
+
+// ---------------------------------------------------------------------------
+// S2: Highlight soft clip toward the film curve white point.
+// ---------------------------------------------------------------------------
+
+float LilFilmWhitePoint()
+{
+	// Per-channel asymptote of the film shoulder (TonemapCommon.ush).
+	return 1.0f + FilmWhiteClip;
+}
+
+float3 LilSoftClipDisplayTarget(float3 DisplayColor, float Kc)
+{
+	const float SafeMax = LilFilmWhitePoint() - 1.0e-2f;
+	const float Knee = lerp(SafeMax - 1.0e-3f, SafeMax * 0.75f, saturate(Kc));
+	const float Range = max(SafeMax - Knee, 1.0e-4f);
+	const float3 t = max(DisplayColor - Knee, 0.0f) / Range;
+	return min(DisplayColor, Knee + Range * (t / (1.0f + t)));
+}
+
+// ---------------------------------------------------------------------------
+// S7: OkLCh gamut mapping. Preserve Oklab L and hue, reduce chroma only.
+// Prevents hue rotation from per-channel negative clamps (notably dark blues).
+// ---------------------------------------------------------------------------
+
+bool LilTonemapComp_IsInRgbRange(float3 Color, float MaxComponent)
+{
+	return all(Color >= float3(-1.0e-5f, -1.0e-5f, -1.0e-5f)) &&
+		all(Color <= float3(MaxComponent + 1.0e-5f, MaxComponent + 1.0e-5f, MaxComponent + 1.0e-5f));
+}
+
+float3 LilGamutMapOklabToRange(float3 Lab, float MaxComponent)
+{
+	const float3 Direct = OklabToLinearSrgb(Lab);
+	if (LilTonemapComp_IsInRgbRange(Direct, MaxComponent))
+	{
+		return clamp(Direct, 0.0f, MaxComponent);
+	}
+
+	const float Chroma = length(Lab.yz);
+	if (Chroma <= 1.0e-5f)
+	{
+		return clamp(Direct, 0.0f, MaxComponent);
+	}
+
+	const float2 HueDir = Lab.yz / Chroma;
+	float Low = 0.0f;
+	float High = Chroma;
+	UNROLL
+	for (uint It = 0u; It < 6u; ++It)
+	{
+		const float Mid = 0.5f * (Low + High);
+		const float3 Candidate = OklabToLinearSrgb(float3(Lab.x, HueDir * Mid));
+		if (LilTonemapComp_IsInRgbRange(Candidate, MaxComponent))
+		{
+			Low = Mid;
+		}
+		else
+		{
+			High = Mid;
+		}
+	}
+
+	return clamp(OklabToLinearSrgb(float3(Lab.x, HueDir * Low)), 0.0f, MaxComponent);
+}
+
+float3 LilGamutMapOklab(float3 Lab)
+{
+	return LilGamutMapOklabToRange(Lab, LilFilmWhitePoint());
+}
+
+// ---------------------------------------------------------------------------
+// S4: Scene-referred intensity guard (bloom / half float safety).
+// ---------------------------------------------------------------------------
+
+float3 LilClampSceneIntensity(float3 UCurveInput)
+{
+	return clamp(UCurveInput, 0.0f, TonemapCompMaxSceneIntensity);
+}
+
+// ---------------------------------------------------------------------------
+// Inverse of the forward model: the film curve input u whose display color
+// LilEvalFilmToneMap(u) is TargetDisplay.
+//
+// Read from a table that the renderer solves against the film LUT whenever the view's
+// film curve changes (lilToonLookLUT.usf, InverseCS); its axes are sqrt(display color).
+// For a color the film curve cannot show, the table holds the closest color it can show.
+// The display range ends at 1, so the target is limited to it.
+//
+// A per-pixel correction of the engine's approximate inverse cannot replace the table:
+// the forward model clips channels at zero, and for dark saturated colors a channel
+// correction then pushes the clipped channel up by orders of magnitude, which turns dark
+// blues and purples green.
+//
+// Compiled in shaders that define LIL_TONEMAP_COMP_SAMPLE_FILM_INVERSE_LUT(UVW) and
+// TonemapCompFilmInverseLUTSize. Elsewhere, and where the table is absent (size below
+// 2), the engine's approximate inverse stands in.
+// ---------------------------------------------------------------------------
+
+float3 LilInvertFilmToneMap(float3 TargetDisplay)
+{
+	const float3 Target = saturate(TargetDisplay);
+#ifdef LIL_TONEMAP_COMP_SAMPLE_FILM_INVERSE_LUT
+	const float Size = TonemapCompFilmInverseLUTSize;
+	if (Size >= 2.0f)
+	{
+		const float3 UVW = sqrt(Target) * ((Size - 1.0f) / Size) + 0.5f / Size;
+		return max(LIL_TONEMAP_COMP_SAMPLE_FILM_INVERSE_LUT(UVW), 0.0f);
+	}
+#endif
+	return max(FilmToneMapInverse(Target), 0.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive OkLCh display target.
+// Returns the display-referred color the method aims to show after tonemapping.
+// ---------------------------------------------------------------------------
+
+// 色の忠実度は高いが、コントラストが低くくすんで見える。
+float3 LilTonemapComp_AdaptiveTargetDisplay(float3 DisplayColor)
+{
+	// M6 AdaptiveOkLCh:
+	// - L は Filmic 後の scene response に適応
+	// - hue は authored color を優先して保持
+	// - 暗くなったときは chroma も下げ、C/L の過剰上昇を防ぐ
+	// - 最後は Oklab gamut map で hue rotation を防ぐ
+
+	const float3 SceneResp = LilEvalFilmToneMap(DisplayColor * TonemapCompGlobalExposure);
+
+	const float3 A = LinearSrgbToOklab(max(DisplayColor, 0.0f));
+	const float3 B = LinearSrgbToOklab(max(SceneResp, 0.0f));
+
+	const float ShadowW = smoothstep(
+		TonemapCompShadowPreserveRange.x,
+		max(TonemapCompShadowPreserveRange.y, TonemapCompShadowPreserveRange.x + 1.0e-4f),
+		A.x);
+
+	const float LAdaptW =
+		saturate(TonemapCompAdaptationLuminance) *
+		ShadowW;
+
+	const float TargetL = lerp(A.x, B.x, LAdaptW);
+
+	// OkLCh chroma
+	const float ChromaA = length(A.yz);
+	const float ChromaB = length(B.yz);
+
+	// authored hue を優先。
+	// 元色が無彩色に近い場合だけ SceneResp 側の hue を使う。
+	float2 HueDir = float2(1.0f, 0.0f);
+	if (ChromaA > 1.0e-5f)
+	{
+		HueDir = A.yz / ChromaA;
+	}
+	else if (ChromaB > 1.0e-5f)
+	{
+		HueDir = B.yz / ChromaB;
+	}
+
+	// ChromaProtection:
+	// 0 = Filmic後のchroma量に寄せる
+	// 1 = 元のchroma量を守る
+	float TargetC = lerp(
+		ChromaB,
+		ChromaA,
+		saturate(TonemapCompChromaProtection));
+
+	// Lだけ下げると C/L が上がって彩度過多になるため、
+	// 暗くなったぶん chroma も下げる。
+	const float SourceL = max(A.x, 1.0e-4f);
+	const float LRatio = saturate(TargetL / SourceL);
+
+	// TargetL が元より暗くなったときだけ適用
+	const float DarkenedW = step(TargetL + 1.0e-4f, A.x);
+
+	// 最終Lが暗いほど適用。
+	// 0.25〜0.65 は暫定値。必要ならパラメータ化推奨。
+	const float LowLightW =
+		1.0f - smoothstep(0.25f, 0.65f, TargetL);
+
+	const float DarkChromaW =
+		saturate(TonemapCompDarkChromaTaper) *
+		DarkenedW *
+		LowLightW;
+
+	// DarkChromaTaper = 1 のとき、
+	// だいたい元の C/L を維持する方向に寄る。
+	TargetC *= lerp(1.0f, LRatio, DarkChromaW);
+
+	// ハイライトの白寄せ
+	const float WhiteKappa =
+		1.0f -
+		saturate(TonemapCompWhitePull) *
+		smoothstep(0.7f, 1.05f, TargetL);
+
+	TargetC *= WhiteKappa;
+
+	const float3 TargetLab = float3(TargetL, HueDir * TargetC);
+
+	const float3 Target = LilGamutMapOklab(TargetLab);
+	return LilSoftClipDisplayTarget(Target, TonemapCompHighlightCompression);
+}
+
+// ---------------------------------------------------------------------------
+// Method implementations.
+// ---------------------------------------------------------------------------
+
+float LilTonemapComp_UToBufferScale()
+{
+	return TonemapCompPreExposure / max(TonemapCompGlobalExposure, 1.0e-8f);
+}
+
+// M1: the engine inverse blended with the authored color in OkLab, by exposure.
+// PreTonemapSceneColorScale: the scene color buffer value of display white (E_pre / H).
+// 発色は良いが彩度がズレやすい
+float3 LilTonemapComp_FilmInverseBlend(float3 LinearColor, float PreTonemapSceneColorScale)
+{
+	half3 OrigColor = LinearColor;
+	half3 InvColor = FilmToneMapInverse(OrigColor);
+	float3 OklabOrig = LinearSrgbToOklab(OrigColor);
+	float3 OklabInv = LinearSrgbToOklab(InvColor);
+	// FilmToneMapInverseだけだと色が濃く見えるので調整
+	// ExposureのMetering Mode=Manual, Exposure Compensation=0.0, Apply Physical Camera Exposure=false, r.LocalExposure 0のときを基準に自然にExposureが効くように補正
+	float ExposureCorrection = smoothstep(0.5f, 0.0f, PreTonemapSceneColorScale / (1.0f + PreTonemapSceneColorScale));
+	float3 OklabResult = float3(
+		// FilmToneMapInverseだと黒が白っぽくなるのでくらいところはそのままで明るいところだけ混ぜる
+		lerp(OklabOrig.x, OklabInv.x, saturate(smoothstep(0.0f, 0.2f, saturate(OklabOrig.x)) - ExposureCorrection)),
+		// 彩度の強いでオリジナルをすこし混ぜる、暗いときはFilmToneMapInverseがシーンに馴染まないのでオリジナルの割合を増やす。
+		lerp(OklabOrig.y, OklabInv.y, lerp(0.8f, 0.25f, ExposureCorrection)),
+		lerp(OklabOrig.z, OklabInv.z, lerp(0.8f, 0.25f, ExposureCorrection)));
+	half3 BlendedColor = OklabToLinearSrgb(OklabResult);
+	return BlendedColor * PreTonemapSceneColorScale;
+}
+
+// ---------------------------------------------------------------------------
+// Toon Look: a look-first display target with an exact inverse, baked into tables
+// (lilToonLookLUT.usf describes the target, the exposure response and the solver).
+//
+// The composed table maps the authored display color, up to authored white, to the look's
+// display target; its axes are sqrt(color). It is composed every frame for the exposures the
+// view's materials use, one region per exposure, so the exposure costs nothing here. The mesh
+// shaders read it (they define LIL_TONEMAP_COMP_SAMPLE_LOOK_LUT(UVW, Region),
+// LIL_TONEMAP_COMP_LOOK_REGION and TonemapCompLookLUTSize, and read the table from the
+// environment atlas); the composite inverts the film curve (LilTonemapComp_ToonLookToU).
+// ---------------------------------------------------------------------------
+
+#ifdef LIL_TONEMAP_COMP_SAMPLE_LOOK_LUT
+float3 LilTonemapComp_ToonLookTarget(float3 DisplayColor)
+{
+	const float3 Color = max(DisplayColor, 0.0f);
+	const float Size = TonemapCompLookLUTSize;
+	if (Size < 2.0f)
+	{
+		// No table in this pass (no environment atlas on this platform): the composite
+		// inverts the authored color.
+		return Color;
+	}
+	// Colors above authored white (emission, highlights) scale the target of their hue. The
+	// composite continues that scale linearly in u-space, so the film curve itself rolls them
+	// off toward white and they feed bloom.
+	const float Over = max(max3(Color.r, Color.g, Color.b), 1.0f);
+	const float3 UVW = sqrt(saturate(Color / Over)) * ((Size - 1.0f) / Size) + 0.5f / Size;
+	return max(LIL_TONEMAP_COMP_SAMPLE_LOOK_LUT(UVW, LIL_TONEMAP_COMP_LOOK_REGION), 0.0f) * Over;
+}
+
+// Mesh shaders, Scene Integrated: the display-referred target of the selected method, before
+// alpha blending. The methods without a look of their own return the color as it is; the
+// composite applies them in full.
+float3 LilTonemapComp_ApplyLook(float3 DisplayColor)
+{
+	switch (TonemapCompMode)
+	{
+	case LIL_TONEMAP_COMP_TOON_LOOK:
+		return LilTonemapComp_ToonLookTarget(DisplayColor);
+	case LIL_TONEMAP_COMP_ADAPTIVE_OKLCH:
+		return LilTonemapComp_AdaptiveTargetDisplay(DisplayColor);
+	default:
+		return DisplayColor;
+	}
+}
+#endif
+
+// Toon Look in the composite: the film curve input that shows a target. The white level is the
+// target of authored white in the view's region. Above it the target carries the scale that
+// LilTonemapComp_ToonLookTarget applied, which continues linearly in u-space.
+float3 LilTonemapComp_ToonLookToU(float3 Target, float4 LookWhite)
+{
+	const float3 Color = max(Target, 0.0f);
+	const float WhiteLevel = LookWhite.a > 0.0f ? max(max3(LookWhite.r, LookWhite.g, LookWhite.b), 1.0e-3f) : 1.0f;
+	const float Over = max(max3(Color.r, Color.g, Color.b) / WhiteLevel, 1.0f);
+	float3 U = LilInvertFilmToneMap(Color / Over) * Over;
+	// Limit the intensity on the largest channel, which keeps the hue.
+	U *= min(1.0f, TonemapCompMaxSceneIntensity / max(max3(U.r, U.g, U.b), 1.0e-8f));
+	return U;
+}
+
+// ---------------------------------------------------------------------------
+// Composite (and the glow source), Scene Integrated: the blended display-referred lilToon
+// color -> scene color buffer value. Applied once per pixel, after every blend.
+// PreExposure, GlobalExposure: the view's E_pre and E_global. ViewShadingExposure: H of the
+// view's pipeline (TonemapCompViewShadingExposure). LookWhite: LilTonemapComp_GetLookWhite.
+// ---------------------------------------------------------------------------
+
+float3 LilTonemapComp_ToSceneReferred(float3 Display, float PreExposure, float GlobalExposure,
+	float ViewShadingExposure, float4 LookWhite)
+{
+	// The film inverse contains 0.9 / color; keep zero energy exactly.
+	if (all(Display == 0.0f)) return 0.0f;
+	const float UToBuffer = PreExposure / max(GlobalExposure, 1.0e-8f);
+	// The linear methods treat the display color as scene light of the view's shading exposure.
+	const float SceneScale = PreExposure / max(ViewShadingExposure, 1.0e-8f);
+	switch (TonemapCompMode)
+	{
+#if LIL_TONEMAP_COMP_CANCEL_TABLES
+	case LIL_TONEMAP_COMP_TOON_LOOK:
+		return LilTonemapComp_ToonLookToU(Display, LookWhite) * UToBuffer;
+	case LIL_TONEMAP_COMP_ADAPTIVE_OKLCH:
+		return LilClampSceneIntensity(LilInvertFilmToneMap(Display)) * UToBuffer;
+#endif
+#if LIL_TONEMAP_COMP_CANCEL_ENGINE
+	case LIL_TONEMAP_COMP_FILM_INVERSE_PURE:
+		return FilmToneMapInverse(Display) * UToBuffer;
+	case LIL_TONEMAP_COMP_FILM_INVERSE:
+		return LilTonemapComp_FilmInverseBlend(Display, SceneScale);
+#endif
+	default:
+		return Display * SceneScale;
+	}
+}
+
+// The other way: a scene color buffer value (the background that refraction and gems grab, the
+// fog) -> the lilToon color target, so that the composite returns it as it was. A LookWhite.a of
+// 0 skips the continuation above the Toon Look white level.
+float3 LilTonemapComp_ToDisplayReferred(float3 Buffer, float PreExposure, float GlobalExposure,
+	float ViewShadingExposure, float4 LookWhite)
+{
+	if (TonemapCompMode == LIL_TONEMAP_COMP_KEEP_AS_IS)
+		return Buffer * (ViewShadingExposure / max(PreExposure, 1.0e-8f));
+	// Film ToneMap Inverse (Blend) has no exact inverse. Its composite scales by PreExposure / H and,
+	// above the darks, follows the film curve's inverse; the film curve at that scale stands in for it.
+	const float UScale = (TonemapCompMode == LIL_TONEMAP_COMP_FILM_INVERSE ? ViewShadingExposure : GlobalExposure) /
+		max(PreExposure, 1.0e-8f);
+	const float3 U = max(Buffer, 0.0f) * UScale;
+	if (TonemapCompMode == LIL_TONEMAP_COMP_TOON_LOOK && LookWhite.a > 0.0f)
+	{
+		const float Over = max(max3(U.r, U.g, U.b) / LookWhite.a, 1.0f);
+		return LilEvalFilmToneMap(U / Over) * Over;
+	}
+	return LilEvalFilmToneMap(U);
+}
+
+#if LIL_TONEMAP_COMP_LOOK_WHITE
+// Composite and glow source: a straight lilToon color in the composite's domain, the scene color
+// buffer value for Scene Integrated and the display-referred color for Reference Color.
+float3 LilTonemapComp_ResolveCompositeColor(float3 StraightColor)
+{
+	// A branch, not a select: Reference Color does not evaluate the cancellation.
+	if (bTonemapCompPreTonemapOutput == 0u)
+		return StraightColor;
+#if LIL_TONEMAP_COMP_CANCEL_TABLES
+	const float4 LookWhite = LilTonemapComp_GetLookWhite();
+#else
+	const float4 LookWhite = float4(1.0f, 1.0f, 1.0f, 0.0f);
+#endif
+	return LilTonemapComp_ToSceneReferred(StraightColor, TonemapCompPreExposure, TonemapCompGlobalExposure,
+		TonemapCompViewShadingExposure, LookWhite);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Debug helpers for the Tonemap debug views (ElilToonDebugView 46 and 47).
+// ---------------------------------------------------------------------------
+
+// Heat map for dEOK: 0=black, 0.01=blue, 0.02(JND)=green, 0.05=yellow, >=0.1=red.
+float3 LilTonemapComp_DeltaEOKHeatMap(float DeltaEOK)
+{
+	const float3 Black = float3(0.0f, 0.0f, 0.0f);
+	const float3 Blue = float3(0.1f, 0.2f, 1.0f);
+	const float3 Green = float3(0.1f, 0.9f, 0.2f);
+	const float3 Yellow = float3(1.0f, 0.85f, 0.1f);
+	const float3 Red = float3(1.0f, 0.1f, 0.05f);
+
+	if (DeltaEOK < 0.01f)
+	{
+		return lerp(Black, Blue, DeltaEOK / 0.01f);
+	}
+	if (DeltaEOK < 0.02f)
+	{
+		return lerp(Blue, Green, (DeltaEOK - 0.01f) / 0.01f);
+	}
+	if (DeltaEOK < 0.05f)
+	{
+		return lerp(Green, Yellow, (DeltaEOK - 0.02f) / 0.03f);
+	}
+	return lerp(Yellow, Red, saturate((DeltaEOK - 0.05f) / 0.05f));
+}
+
+// Oklab hue rotation in degrees between two display colors.
+float LilTonemapComp_HueRotationDegrees(float3 DisplayA, float3 DisplayB)
+{
+	const float3 A = LinearSrgbToOklab(max(DisplayA, 0.0f));
+	const float3 B = LinearSrgbToOklab(max(DisplayB, 0.0f));
+	const float ChromaA = length(A.yz);
+	const float ChromaB = length(B.yz);
+	if (ChromaA < 1.0e-4f || ChromaB < 1.0e-4f)
+	{
+		return 0.0f;
+	}
+	const float HueA = atan2(A.z, A.y);
+	const float HueB = atan2(B.z, B.y);
+	float Delta = abs(HueA - HueB);
+	Delta = min(Delta, 2.0f * PI - Delta);
+	return Delta * (180.0f / PI);
+}

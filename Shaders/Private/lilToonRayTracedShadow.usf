@@ -1,0 +1,209 @@
+// High-quality, frame-stable directional-light visibility for lilToon.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/RayTracing/RayTracingCommon.ush"
+
+RaytracingAccelerationStructure TLAS;
+Texture2D<float> ReceiverDepth;
+Texture2D<float2> ReceiverNormal;
+Texture2D<uint> ReceiverCoverageAndLightingChannels;
+RWTexture2D<float2> OutputRawVisibilityAndHitDistance;
+
+int4 ReceiverViewRect;
+int4 ViewRect;
+int2 OutputExtent;
+float3 LightDirection;
+float DirectionalSourceRadius;
+float NormalBias;
+float SlopeBias;
+float TraceDistance;
+float MaxOutputHitDistance;
+uint SamplesPerPixel;
+uint LightLightingChannelMask;
+uint RayTracingInstanceMask;
+
+static const uint LILTOON_RECEIVER_COVERAGE_BIT = 0x80u;
+static const uint LILTOON_RECEIVER_LIGHTING_CHANNEL_BITS = 0x07u;
+static const float LILTOON_GOLDEN_RATIO_CONJUGATE = 0.6180339887498948f;
+static const float LILTOON_RAY_TMIN_CM = 0.01f;
+
+float Hash01_lilToon_ShadowPixel(uint2 Value)
+{
+	// UE's 3D PCG hash (RandomPCG.ush, included by Common.ush).
+	return (float)(Rand3DPCG32(int3(Value, 0)).x >> 8u) * (1.0f / 16777216.0f);
+}
+
+float3 Decode_lilToon_OctahedralNormal(float2 Encoded)
+{
+	float3 Normal = float3(Encoded, 1.0f - abs(Encoded.x) - abs(Encoded.y));
+	if (Normal.z < 0.0f)
+	{
+		Normal.xy = (1.0f - abs(Normal.yx)) * select(Normal.xy >= 0.0f, 1.0f, -1.0f);
+	}
+	return normalize(Normal);
+}
+
+float2 Get_lilToon_OutputViewportUV(uint2 OutputPixel)
+{
+	return (float2(OutputPixel) + 0.5f) / float2(OutputExtent);
+}
+
+uint2 Get_lilToon_ReceiverPixel(float2 ViewportUV)
+{
+	const float2 ReceiverViewMin = float2(ReceiverViewRect.xy);
+	const float2 ReceiverViewSize = float2(ReceiverViewRect.zw - ReceiverViewRect.xy);
+	const float2 ReceiverPosition = ReceiverViewMin + ViewportUV * ReceiverViewSize;
+	return (uint2)clamp(
+		floor(ReceiverPosition),
+		ReceiverViewMin,
+		float2(ReceiverViewRect.zw - 1));
+}
+
+float2 Get_lilToon_ViewSvPosition(uint2 ReceiverPixel)
+{
+	// Depth and normal are point-loaded from ReceiverPixel. Reconstruct from
+	// that exact texel center as well: at reduced shadow resolution, the
+	// continuous output-pixel UV can otherwise describe a different surface
+	// point than the guide texel selected by floor(). Mapping through both rects
+	// also keeps split-screen/editor view offsets correct.
+	const float2 ReceiverViewMin = float2(ReceiverViewRect.xy);
+	const float2 ReceiverViewSize = max(
+		float2(ReceiverViewRect.zw - ReceiverViewRect.xy),
+		1.0f.xx);
+	const float2 ReceiverViewportUV =
+		((float2(ReceiverPixel) + 0.5f) - ReceiverViewMin) / ReceiverViewSize;
+	return float2(ViewRect.xy) +
+		ReceiverViewportUV * float2(ViewRect.zw - ViewRect.xy);
+}
+
+float3 Reconstruct_lilToon_TranslatedWorldPosition(float2 ViewSvPosition, float DeviceZ)
+{
+	float4 Position = mul(float4(ViewSvPosition, DeviceZ, 1.0f), View.SVPositionToTranslatedWorld);
+	return Position.xyz * rcp(Position.w);
+}
+
+float3 Sample_lilToon_DirectionalLight(
+	uint2 StablePixel,
+	uint SampleIndex,
+	uint SampleCount,
+	float3 Direction)
+{
+	if (DirectionalSourceRadius <= 0.0f)
+	{
+		return Direction;
+	}
+
+	// A stratified radial coordinate and golden-angle azimuth form a stable,
+	// low-discrepancy disk. Per-pixel Cranley-Patterson rotation breaks bands
+	// without introducing frame-dependent noise.
+	const float RadialSample = (float(SampleIndex) + 0.5f) / float(SampleCount);
+	const float Rotation = Hash01_lilToon_ShadowPixel(StablePixel);
+	const float AzimuthSample = frac(
+		float(SampleIndex) * LILTOON_GOLDEN_RATIO_CONJUGATE + Rotation);
+	const float SinTheta = DirectionalSourceRadius * sqrt(RadialSample);
+	const float CosTheta = sqrt(saturate(1.0f - SinTheta * SinTheta));
+	const float Phi = 2.0f * PI * AzimuthSample;
+
+	const float3 ReferenceAxis = abs(Direction.z) < 0.999f
+		? float3(0.0f, 0.0f, 1.0f)
+		: float3(1.0f, 0.0f, 0.0f);
+	const float3 Tangent = normalize(cross(ReferenceAxis, Direction));
+	const float3 Bitangent = cross(Direction, Tangent);
+	return normalize(
+		Direction * CosTheta +
+		(Tangent * cos(Phi) + Bitangent * sin(Phi)) * SinTheta);
+}
+
+RAY_TRACING_ENTRY_RAYGEN(MainRGS)
+{
+	const uint2 OutputPixel = DispatchRaysIndex().xy;
+	if (any(OutputPixel >= (uint2)OutputExtent))
+	{
+		return;
+	}
+
+	const float2 ViewportUV = Get_lilToon_OutputViewportUV(OutputPixel);
+	const uint2 ReceiverPixel = Get_lilToon_ReceiverPixel(ViewportUV);
+	const uint PackedCoverageAndChannels =
+		ReceiverCoverageAndLightingChannels.Load(int3(ReceiverPixel, 0));
+	const bool bCovered =
+		(PackedCoverageAndChannels & LILTOON_RECEIVER_COVERAGE_BIT) != 0u;
+	const bool bLightingChannelMatches =
+		((PackedCoverageAndChannels & LILTOON_RECEIVER_LIGHTING_CHANNEL_BITS) &
+		 LightLightingChannelMask) != 0u;
+
+	if (!bCovered)
+	{
+		OutputRawVisibilityAndHitDistance[OutputPixel] = float2(1.0f, -2.0f);
+		return;
+	}
+	if (!bLightingChannelMatches)
+	{
+		OutputRawVisibilityAndHitDistance[OutputPixel] = float2(1.0f, -3.0f);
+		return;
+	}
+
+	const float DeviceZ = ReceiverDepth.Load(int3(ReceiverPixel, 0));
+	const bool bFiniteDepth = DeviceZ > 0.0f;
+	if (!bFiniteDepth)
+	{
+		OutputRawVisibilityAndHitDistance[OutputPixel] = float2(1.0f, -4.0f);
+		return;
+	}
+
+	const float3 WorldNormal = Decode_lilToon_OctahedralNormal(
+		ReceiverNormal.Load(int3(ReceiverPixel, 0)));
+	const float3 SafeLightDirection = normalize(LightDirection);
+	const float2 ViewSvPosition = Get_lilToon_ViewSvPosition(ReceiverPixel);
+	const float3 TranslatedWorldPosition =
+		Reconstruct_lilToon_TranslatedWorldPosition(ViewSvPosition, DeviceZ);
+	const float NoL = dot(WorldNormal, SafeLightDirection);
+	const float3 BiasNormal = NoL >= 0.0f ? WorldNormal : -WorldNormal;
+	const float SurfaceBias =
+		NormalBias + SlopeBias * (1.0f - saturate(abs(NoL)));
+	const uint2 StablePixel = (uint2)max(floor(ViewSvPosition), 0.0f.xx);
+
+	float VisibleSampleCount = 0.0f;
+	float ClosestHitDistance = MaxOutputHitDistance;
+	bool bAnyHit = false;
+
+	LOOP
+	for (uint SampleIndex = 0u; SampleIndex < SamplesPerPixel; ++SampleIndex)
+	{
+		FRayDesc Ray;
+		// TranslatedWorldPosition is UE's camera-relative world position in
+		// centimetres. Move the origin exactly once, towards the same side of the
+		// surface as the shadow ray. TMin remains an independent, fixed
+		// traversal epsilon and does not repeat or scale this surface bias.
+		Ray.Origin = TranslatedWorldPosition + BiasNormal * SurfaceBias;
+		Ray.Direction = Sample_lilToon_DirectionalLight(
+			StablePixel,
+			SampleIndex,
+			SamplesPerPixel,
+			SafeLightDirection);
+		Ray.TMin = LILTOON_RAY_TMIN_CM;
+		Ray.TMax = TraceDistance;
+
+		const uint RayFlags = 0u;
+		const FMinimalPayload Payload = TraceVisibilityRay(
+			TLAS,
+			RayFlags,
+			RayTracingInstanceMask,
+			Ray);
+
+		if (Payload.IsMiss())
+		{
+			VisibleSampleCount += 1.0f;
+		}
+		else
+		{
+			bAnyHit = true;
+			ClosestHitDistance = min(ClosestHitDistance, Payload.HitT);
+		}
+	}
+
+	const float Visibility = VisibleSampleCount / float(SamplesPerPixel);
+	OutputRawVisibilityAndHitDistance[OutputPixel] = float2(
+		saturate(Visibility),
+		bAnyHit ? clamp(ClosestHitDistance, 0.0f, MaxOutputHitDistance) : -1.0f);
+}

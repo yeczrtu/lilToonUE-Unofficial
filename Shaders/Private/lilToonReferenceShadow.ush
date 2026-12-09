@@ -1,0 +1,126 @@
+#ifndef LILTOON_REFERENCE_SHADOW_INCLUDED
+#define LILTOON_REFERENCE_SHADOW_INCLUDED
+// Desktop shares the GPU environment atlas resource to stay within the Full
+// material SRV budget. Mobile has no environment preparation compute pass.
+#if FEATURE_LEVEL <= FEATURE_LEVEL_ES3_1
+Texture2D<float> lilReferenceShadowAtlas;
+#endif
+// x: 1 when the directional reference shadow reaches this receiver, y: comparison bias,
+// z: filter (-1 Unity hard, -2 Unity soft, otherwise the Box radius), w: resolution.
+float4 lilReferenceShadowControls;
+float4x4 lilReferenceShadowMatrix;
+
+bool Is_lilToon_ReferenceShadowActive()
+{
+	#if FEATURE_LEVEL > FEATURE_LEVEL_ES3_1 && !LIL_ENVIRONMENT_USE_ATLAS
+	// Unlit exports and shadow receiver/caster passes do not bind environment.
+	return false;
+	#else
+	#if LIL_ENVIRONMENT_USE_ATLAS
+	if (any(lilToonEnvironment.ReferenceAtlasRect.zw <= 0)) return false;
+	#endif
+	return lilReferenceShadowControls.x > 0.5f;
+	#endif
+}
+
+// Reversed depth: lit when the receiver is at or in front of the caster, as Unity's comparison sampler.
+float Compare_lilToon_ReferenceShadow(int2 Texel, float Depth)
+{
+	#if FEATURE_LEVEL > FEATURE_LEVEL_ES3_1 && !LIL_ENVIRONMENT_USE_ATLAS
+	return 1.0f;
+	#else
+	Texel = clamp(Texel, 0, (int)lilReferenceShadowControls.w - 1);
+	#if FEATURE_LEVEL <= FEATURE_LEVEL_ES3_1
+	const float Stored = lilReferenceShadowAtlas.Load(int3(Texel, 0));
+	#else
+	const float Stored = lilToonEnvironment.Atlas.Load(int3(lilToonEnvironment.ReferenceAtlasRect.xy + Texel, 0)).x;
+	#endif
+	return Depth >= Stored ? 1.0f : 0.0f;
+	#endif
+}
+
+// One SampleCmpLevelZero with a bilinear comparison sampler at Texel (texel units, centres at +0.5):
+// the 2x2 comparisons blended with D3D's 8-bit sub-texel weights.
+float Fetch_lilToon_ReferenceShadow(float2 Texel, float Depth)
+{
+	const float2 T = Texel - 0.5f;
+	const float2 Base = floor(T);
+	const float2 F = round((T - Base) * 256.0f) / 256.0f;
+	const int2 P = (int2)Base;
+	return lerp(
+		lerp(Compare_lilToon_ReferenceShadow(P, Depth), Compare_lilToon_ReferenceShadow(P + int2(1, 0), Depth), F.x),
+		lerp(Compare_lilToon_ReferenceShadow(P + int2(0, 1), Depth), Compare_lilToon_ReferenceShadow(P + int2(1, 1), Depth), F.x),
+		F.y);
+}
+
+// Reproduces the 7x7 tent soft shadow of Unity's built-in pipeline (UnityShadowLibrary.cginc,
+// Unity built-in shaders, MIT; ThirdParty/UnityBuiltinShaders/LICENSE) with its own weight integrals.
+// Integral from -3.5 to X of the tent max(3.5 - |x|, 0); the whole tent is 12.25.
+float TentArea7_lilToon(float X)
+{
+	X = clamp(X, -3.5f, 3.5f);
+	return X < 0.0f ? 0.5f * (X + 3.5f) * (X + 3.5f) : 12.25f - 0.5f * (3.5f - X) * (3.5f - X);
+}
+
+// BRP soft directional shadows (the screen-space pass's 7x7 tent PCF): the eight texels under a tent centred
+// Offset texels from the nearest texel corner are paired into four bilinear fetches. Per fetch, Weight is
+// the pair's share of the tent and Position its texel-space offset from that corner.
+void TentFetches7_lilToon(float Offset, out float4 Weight, out float4 Position)
+{
+	[unroll] for (int I = 0; I < 4; ++I)
+	{
+		const float A = TentArea7_lilToon(2.0f * I - 4.0f - Offset);
+		const float B = TentArea7_lilToon(2.0f * I - 3.0f - Offset);
+		const float C = TentArea7_lilToon(2.0f * I - 2.0f - Offset);
+		Weight[I] = (C - A) / 12.25f;
+		Position[I] = 2.0f * I - 3.5f + (C - B) / max(C - A, 1.0e-6f);
+	}
+}
+
+// Unity BRP's directional shadow attenuation (fd.attenuation) for the explicit reference shadow.
+float Get_lilToon_ReferenceShadow(float3 Position)
+{
+	if (!Is_lilToon_ReferenceShadowActive()) return 1.0f;
+	const float4 Clip = mul(float4(Position, 1.0f), lilReferenceShadowMatrix);
+	if (Clip.w <= 0) return 1.0f;
+	const float3 NDC = Clip.xyz / Clip.w;
+	const float2 UV = NDC.xy * float2(0.5f, -0.5f) + 0.5f;
+	if (any(UV < 0) || any(UV > 1) || NDC.z < 0 || NDC.z > 1) return 1.0f;
+	const float Depth = NDC.z + lilReferenceShadowControls.y;
+	const float2 Texel = UV * lilReferenceShadowControls.w;
+	const float Filter = lilReferenceShadowControls.z;
+	if (Filter >= 0.0f)
+	{
+		const int Radius = (int)Filter;
+		const int2 Pixel = (int2)Texel;
+		float Visibility = 0;
+		for (int Y = -Radius; Y <= Radius; ++Y)
+		for (int X = -Radius; X <= Radius; ++X)
+		{
+			Visibility += Compare_lilToon_ReferenceShadow(Pixel + int2(X, Y), Depth);
+		}
+		return Visibility / ((2 * Radius + 1) * (2 * Radius + 1));
+	}
+	float Visibility;
+	if (Filter > -1.5f)
+	{
+		Visibility = Fetch_lilToon_ReferenceShadow(Texel, Depth);
+	}
+	else
+	{
+		const float2 Corner = floor(Texel + 0.5f);
+		float4 WeightU, PositionU, WeightV, PositionV;
+		TentFetches7_lilToon(Texel.x - Corner.x, WeightU, PositionU);
+		TentFetches7_lilToon(Texel.y - Corner.y, WeightV, PositionV);
+		Visibility = 0;
+		[unroll] for (int V = 0; V < 4; ++V)
+		[unroll] for (int U = 0; U < 4; ++U)
+		{
+			Visibility += WeightU[U] * WeightV[V] *
+				Fetch_lilToon_ReferenceShadow(Corner + float2(PositionU[U], PositionV[V]), Depth);
+		}
+	}
+	// BRP passes the directional shadow to forward shaders through its 8-bit screen-space mask.
+	return round(saturate(Visibility) * 255.0f) / 255.0f;
+}
+#endif

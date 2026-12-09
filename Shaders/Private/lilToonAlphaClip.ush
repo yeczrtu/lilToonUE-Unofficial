@@ -1,0 +1,239 @@
+#pragma once
+
+#include "/Plugin/lilToonUE/Private/lilToonSilhouetteCoverage.ush"
+
+// Shared silhouette contract for Base, Depth, Fur, and Outline. FakeShadow
+// does not use it: lil_pass_forward_fakeshadow.hlsl never discards.
+// Keep every operation that can discard a surface here so visible material and
+// receiver coverage cannot drift across passes.
+
+float2 Get_lilToon_UDIMDiscardUV(FVertexFactoryInterpolantsVSToPS Interps)
+{
+	const uint UVMode = min((uint)round(lilUDIMDiscardControls.z), 3u);
+	if (UVMode == 1u)
+	{
+		return Get_lilToon_UV(Interps, 1);
+	}
+	if (UVMode == 2u)
+	{
+		return Get_lilToon_UV(Interps, 2);
+	}
+	if (UVMode == 3u)
+	{
+		return Get_lilToon_UV(Interps, 3);
+	}
+	return Get_lilToon_UV(Interps, 0);
+}
+
+bool ShouldDiscard_lilToon_UDIM(float2 UV)
+{
+	return ShouldDiscard_lilToon_UDIMCoverage(
+		UV,
+		lilUDIMDiscardRow0,
+		lilUDIMDiscardRow1,
+		lilUDIMDiscardRow2,
+		lilUDIMDiscardRow3);
+}
+
+float2 Get_lilToon_UDIMDiscardVertexUV(FMaterialVertexParameters VertexParameters)
+{
+	const uint UVMode = min((uint)round(lilUDIMDiscardControls.z), 3u);
+	if (UVMode == 1u)
+	{
+		return VertexParameters.TexCoords[1].xy;
+	}
+	if (UVMode == 2u)
+	{
+		return VertexParameters.TexCoords[2].xy;
+	}
+	if (UVMode == 3u)
+	{
+		return VertexParameters.TexCoords[3].xy;
+	}
+	return VertexParameters.TexCoords[0].xy;
+}
+
+// lilToon gates only the vertex discard by _UDIMDiscardCompile; the pixel discard runs whenever the
+// feature is compiled.
+bool ShouldDiscard_lilToon_UDIMVertex(FMaterialVertexParameters VertexParameters)
+{
+	return lilUDIMDiscardControls.x > 0.5f && lilUDIMDiscardControls.y < 0.5f &&
+		ShouldDiscard_lilToon_UDIM(Get_lilToon_UDIMDiscardVertexUV(VertexParameters));
+}
+
+bool ShouldDiscard_lilToon_UDIMPixel(float2 UV)
+{
+	return lilUDIMDiscardControls.y > 0.5f && ShouldDiscard_lilToon_UDIM(UV);
+}
+
+void Apply_lilToon_UDIMVertexDiscard(inout float4 WorldPos, FMaterialVertexParameters VertexParameters)
+{
+	if (ShouldDiscard_lilToon_UDIMVertex(VertexParameters))
+	{
+		const float DiscardNaN = asfloat(0x7fc00000u);
+		WorldPos.xyz = float3(DiscardNaN, DiscardNaN, DiscardNaN);
+	}
+}
+
+// Unity's "gray" default texture: 127/255 stored as sRGB, read as 0.2122 in a Linear project and
+// 127/255 in a Gamma one. lilToon samples it wherever such a slot has no texture assigned.
+float Get_lilToon_UnityGrayTextureValue()
+{
+	return lilSourceColorSpaceControls.x > 0.5f ? 127.0f / 255.0f : 0.2122308f;
+}
+
+// lilToon declares the dissolve noise masks with the "gray" default texture.
+float Sample_lilToon_DissolveNoise(
+	bool bUseTexture,
+	Texture2D NoiseMask,
+	uint NoiseMaskSlot,
+	float2 UV,
+	float4 NoiseMaskST,
+	float4 NoiseMaskScrollRotate)
+{
+	if (!bUseTexture)
+	{
+		return Get_lilToon_UnityGrayTextureValue();
+	}
+	return Convert_lilToon_SourceTextureSample(NoiseMask.Sample(
+		lilMainTexSampler,
+		Transform_lilToon_UVAnimated(UV, NoiseMaskST, float4(NoiseMaskScrollRotate.xy, 0.0f, 0.0f))), NoiseMaskSlot).r;
+}
+
+// lilToon origin: lil_common_frag_alpha.hlsl dissolve block
+// (LIL_FEATURE_DISSOLVE).
+float Get_lilToon_DissolveClipAlpha(
+	float2 UV,
+	float3 UnityObjectPositionM,
+	out float OutDissolveEdge)
+{
+	OutDissolveEdge = 0.0f;
+	if ((uint)round(lilDissolveControls.x) == 0u)
+	{
+		return 1.0f;
+	}
+
+	const float DissolveMaskSample = lilTextureFeatureFlags8.x > 0.5f
+		? Convert_lilToon_SourceTextureSample(lilDissolveMask.Sample(lilMainTexSampler, Transform_lilToon_UV(UV, lilDissolveMaskST)), LIL_TEXTURE_SLOT_lilDissolveMask).r
+		: 1.0f;
+	const float DissolveNoiseSample = Sample_lilToon_DissolveNoise(
+		lilTextureFeatureFlags8.y > 0.5f,
+		lilDissolveNoiseMask,
+		LIL_TEXTURE_SLOT_lilDissolveNoiseMask,
+		UV,
+		lilDissolveNoiseMaskST,
+		lilDissolveNoiseMaskScrollRotate);
+	return Get_lilToon_DissolveCoverage(
+		UV,
+		UnityObjectPositionM,
+		DissolveMaskSample,
+		DissolveNoiseSample,
+		lilTextureFeatureFlags8.x,
+		lilTextureFeatureFlags8.z,
+		lilDissolveControls,
+		lilDissolvePosition,
+		OutDissolveEdge);
+}
+
+float Get_lilToon_ResolvedDissolveClipAlpha(
+	float2 UV,
+	float3 UnityObjectPositionM,
+	bool bIDMaskControlsDissolve,
+	bool bIDMaskDissolveActive,
+	bool bIDMaskDissolveInvert,
+	out float OutDissolveEdge)
+{
+	float RawDissolveEdge = 0.0f;
+	float RawDissolveCoverage = 1.0f;
+	// Full opaque has no global dissolve, including ID-driven transitions.
+	// ID Mask and UDIM discard are independent and remain active in their callers.
+	if (lilRenderStateControls.x < 0.5f)
+	{
+		OutDissolveEdge = 0.0f;
+		return 1.0f;
+	}
+	if (!bIDMaskControlsDissolve || bIDMaskDissolveActive)
+	{
+		RawDissolveCoverage = Get_lilToon_DissolveClipAlpha(
+			UV,
+			UnityObjectPositionM,
+			RawDissolveEdge);
+	}
+
+	float ResolvedCoverage = 1.0f;
+	Resolve_lilToon_IDMaskDissolveCoverage(
+		RawDissolveCoverage,
+		RawDissolveEdge,
+		bIDMaskControlsDissolve,
+		bIDMaskDissolveActive,
+		bIDMaskDissolveInvert,
+		ResolvedCoverage,
+		OutDissolveEdge);
+	return ResolvedCoverage;
+}
+
+float Get_lilToon_ResolvedDissolveClipAlpha(
+	float2 UV,
+	float3 UnityObjectPositionM,
+	bool bIDMaskControlsDissolve,
+	bool bIDMaskDissolveActive,
+	bool bIDMaskDissolveInvert)
+{
+	float IgnoredDissolveEdge = 0.0f;
+	return Get_lilToon_ResolvedDissolveClipAlpha(
+		UV,
+		UnityObjectPositionM,
+		bIDMaskControlsDissolve,
+		bIDMaskDissolveActive,
+		bIDMaskDissolveInvert,
+		IgnoredDissolveEdge);
+}
+
+float4 Sample_lilToon_AlphaMaskTexture(float2 UV)
+{
+	if (lilTextureFeatureFlags8.w > 0.5f)
+	{
+		return Convert_lilToon_SourceTextureSample(lilAlphaMask.Sample(lilMainTexSampler, Transform_lilToon_UV(UV, lilAlphaMaskST)), LIL_TEXTURE_SLOT_lilAlphaMask);
+	}
+	return 1.0f.xxxx;
+}
+
+float Sample_lilToon_AlphaMask(float2 MainUV)
+{
+	const float AlphaMask = Sample_lilToon_AlphaMaskTexture(MainUV).r;
+	return saturate(AlphaMask * lilAlphaMaskControls.y + lilAlphaMaskControls.z);
+}
+
+// lilToon origin: lil_common_frag_alpha.hlsl alpha mask block
+// (LIL_FEATURE_ALPHAMASK).
+float Apply_lilToon_AlphaMask(float Alpha, float2 MainUV)
+{
+	return Apply_lilToon_AlphaMaskCoverage(
+		Alpha,
+		Sample_lilToon_AlphaMask(MainUV),
+		lilAlphaMaskControls.x);
+}
+
+float Apply_lilToon_DitherAlpha(float Alpha, float4 SvPosition)
+{
+	if (lilDitherControls.x <= 0.5f)
+	{
+		return Alpha;
+	}
+
+	float DitherSample = 1.0f;
+	if (lilDitherControls.z > 0.5f)
+	{
+		uint Width = 1u;
+		uint Height = 1u;
+		lilDitherTex.GetDimensions(Width, Height);
+		const uint2 TextureSize = max(uint2(Width, Height), 1u.xx);
+		const uint2 DitherTexel = (uint2)floor(max(SvPosition.xy, 0.0f.xx)) % TextureSize;
+		DitherSample = Convert_lilToon_SourceTextureSample(lilDitherTex.Load(int3(DitherTexel, 0)), LIL_TEXTURE_SLOT_lilDitherTex).r;
+	}
+	return Apply_lilToon_DitherCoverage(
+		Alpha,
+		lilDitherControls.x,
+		DitherSample,
+		lilDitherControls.y);
+}

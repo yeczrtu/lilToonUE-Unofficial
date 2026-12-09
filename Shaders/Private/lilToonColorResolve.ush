@@ -1,0 +1,102 @@
+// lilToonColorResolve.ush
+// Shared lilToon color target sampling / post AA resolve helpers.
+// Requires the including shader to declare (or bind via parameter struct):
+//   Texture2D lilColorTexture;
+//   SamplerState lilColorSampler;
+//   float2 lilColorTexelSize;
+//   uint AAMode;   (ElilToonAAType)
+
+#pragma once
+#ifndef LILTOON_AA_COVERAGE
+#define LILTOON_AA_COVERAGE(UV, Color) ((Color).a)
+#endif
+
+float4 Sample_lilToon_Color(float2 SceneUV)
+{
+	return Texture2DSample(lilColorTexture, lilColorSampler, SceneUV);
+}
+
+// FXAA is NVIDIA FXAA 3.11 from the engine's shader library (Fxaa3_11.ush), PC quality
+// path. UE's copy computes luma from RGB and returns the RGBA sample at the filtered
+// position, so coverage alpha is anti-aliased with the color.
+#define FXAA_PC 1
+#define FXAA_HLSL_5 1
+#define FXAA_QUALITY__PRESET 15
+#define FXAA_GREEN_AS_LUMA 0
+#include "/Engine/Private/Fxaa3_11.ush"
+
+float4 Apply_lilToon_FXAA(float2 SceneUV)
+{
+	const float4 Center = Sample_lilToon_Color(SceneUV);
+	if (LILTOON_AA_COVERAGE(SceneUV, Center) <= 1.0e-4f)
+	{
+		return Center;
+	}
+
+	FxaaTex Source;
+	Source.tex = lilColorTexture;
+	Source.smpl = lilColorSampler;
+	Source.UVMinMax = float4(0.0f, 0.0f, 1.0f, 1.0f);
+	const float4 ConsoleOnly = 0.0f;
+	// FXAA 3.11's documented defaults, with the most sensitive minimum edge threshold.
+	const float Subpix = 0.75f;
+	const float EdgeThreshold = 0.166f;
+	const float EdgeThresholdMin = 0.0312f;
+	return FxaaPixelShader(
+		SceneUV,
+		ConsoleOnly,
+		Source,
+		Source,
+		Source,
+		lilColorTexelSize,
+		ConsoleOnly,
+		ConsoleOnly,
+		ConsoleOnly,
+		Subpix,
+		EdgeThreshold,
+		EdgeThresholdMin,
+		0.0f,
+		0.0f,
+		0.0f,
+		ConsoleOnly);
+}
+
+float4 Apply_lilToon_MultiSampleAA(float2 SceneUV, uint SamplePattern)
+{
+	const float4 Center = Sample_lilToon_Color(SceneUV);
+	if (LILTOON_AA_COVERAGE(SceneUV, Center) <= 1.0e-4f)
+	{
+		return Center;
+	}
+
+	const float2 Texel = lilColorTexelSize;
+	if (SamplePattern == 2u)
+	{
+		return 0.5f * (
+			Sample_lilToon_Color(SceneUV + Texel * float2(-0.25f, 0.25f)) +
+			Sample_lilToon_Color(SceneUV + Texel * float2(0.25f, -0.25f)));
+	}
+
+	const float4 Sample0 = Sample_lilToon_Color(SceneUV + Texel * float2(-0.25f, -0.25f));
+	const float4 Sample1 = Sample_lilToon_Color(SceneUV + Texel * float2(0.25f, -0.25f));
+	const float4 Sample2 = Sample_lilToon_Color(SceneUV + Texel * float2(-0.25f, 0.25f));
+	const float4 Sample3 = Sample_lilToon_Color(SceneUV + Texel * float2(0.25f, 0.25f));
+	return (Sample0 + Sample1 + Sample2 + Sample3) * 0.25f;
+}
+
+float4 Resolve_lilToon_Color(float2 SceneUV)
+{
+	if (AAMode == 1u)
+	{
+		return Apply_lilToon_FXAA(SceneUV);
+	}
+	if (AAMode == 2u)
+	{
+		return Apply_lilToon_MultiSampleAA(SceneUV, 2u);
+	}
+	if (AAMode == 3u)
+	{
+		return Apply_lilToon_MultiSampleAA(SceneUV, 4u);
+	}
+	return Texture2DSample(lilColorTexture, lilColorSampler, SceneUV);
+}

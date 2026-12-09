@@ -1,0 +1,59 @@
+// lilToonAmbientOcclusionCommon.ush
+// The prepared depth of the ambient occlusion of the lilToon Post Process Volume (lilToonAmbientOcclusion.usf, Prepare)
+// and what the methods read from it: the view-space position and normal of a receiver.
+// Positions are in view space (x right, y up, z depth) in centimeters. Texel positions are relative to the lilToon view.
+
+#pragma once
+
+// Prepared depth with its mips.
+Texture2D<float> AODepthTexture;
+// Size of the lilToon view in texels.
+int2 AOViewSize;
+// Texel position -> view-space x/depth and y/depth (perspective) or x and y (orthographic): xy scale, zw offset of the
+// lilToon passes.
+float4 AOTexelToViewRay;
+// The offset of the scene's own projection: its depth keeps UE's temporal jitter when the lilToon passes drop it.
+float2 AOSceneRayOffset;
+// 1 for a perspective view, 0 for an orthographic one.
+float AOPerspective;
+
+// View-space position of a prepared depth at a texel position. Negative depths are taken as scene depth.
+float3 Get_lilToon_AOViewPosition(float2 TexelPosition, float SignedDepth)
+{
+	const float Depth = abs(SignedDepth);
+	const float2 Ray = TexelPosition * AOTexelToViewRay.xy + (SignedDepth > 0.0f ? AOTexelToViewRay.zw : AOSceneRayOffset);
+	return float3(Ray * (AOPerspective != 0.0f ? Depth : 1.0f), Depth);
+}
+
+// Along one axis, the neighbor whose depth is closer to the center's lies on the center's surface more likely.
+// bFirst: the neighbor at -1 exists, bSecond: the one at +1 exists.
+bool Use_lilToon_AOSecondNeighbor(float CenterDepth, float FirstDepth, float SecondDepth, bool bFirst, bool bSecond)
+{
+	return !bFirst || (bSecond && abs(abs(SecondDepth) - CenterDepth) <= abs(CenterDepth - abs(FirstDepth)));
+}
+
+// Normal of the surface at a receiver, from the depth around it. It faces the camera.
+float3 Get_lilToon_AONormal(int2 Texel, float3 Position, float3 ViewVector)
+{
+	const int2 Last = AOViewSize - 1;
+	const float Left = AODepthTexture.Load(int3(max(Texel.x - 1, 0), Texel.y, 0));
+	const float Right = AODepthTexture.Load(int3(min(Texel.x + 1, Last.x), Texel.y, 0));
+	const float Up = AODepthTexture.Load(int3(Texel.x, max(Texel.y - 1, 0), 0));
+	const float Down = AODepthTexture.Load(int3(Texel.x, min(Texel.y + 1, Last.y), 0));
+	const float2 Center = float2(Texel) + 0.5f;
+	const float3 AlongX = Use_lilToon_AOSecondNeighbor(Position.z, Left, Right, Texel.x > 0, Texel.x < Last.x)
+		? Get_lilToon_AOViewPosition(Center + float2(1.0f, 0.0f), Right) - Position
+		: Position - Get_lilToon_AOViewPosition(Center - float2(1.0f, 0.0f), Left);
+	const float3 AlongY = Use_lilToon_AOSecondNeighbor(Position.z, Up, Down, Texel.y > 0, Texel.y < Last.y)
+		? Get_lilToon_AOViewPosition(Center + float2(0.0f, 1.0f), Down) - Position
+		: Position - Get_lilToon_AOViewPosition(Center - float2(0.0f, 1.0f), Up);
+	// Texel y points down the screen and view y up, so x cross y faces the camera.
+	const float3 Normal = cross(AlongX, AlongY);
+	const float LengthSquared = dot(Normal, Normal);
+	if (!(LengthSquared > 0.0f))
+	{
+		return ViewVector;
+	}
+	const float3 Unit = Normal * rsqrt(LengthSquared);
+	return dot(Unit, ViewVector) < 0.0f ? -Unit : Unit;
+}

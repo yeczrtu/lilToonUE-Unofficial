@@ -1,0 +1,169 @@
+#ifndef LIL_COMMON_FRAG_GEM_INCLUDED
+#define LIL_COMMON_FRAG_GEM_INCLUDED
+
+#if PIXELSHADER
+float4 lilUnityMainLightColor;
+float4 lilUnityMainLightSH;
+float4 lilUnityMainLightDirection;
+#include "/Plugin/lilToonUE/Private/lilToonGem.ush"
+
+#if LIL_ATTENUATION_EXPORT
+#include "/Plugin/lilToonUE/Private/lilToonShadowAttenuation.ush"
+#endif
+
+// OpenLit's ComputeLightDirection: normalize(sh9DirAbs + L * Luminance(_LightColor0) + custom).
+// The reference input supplies an evaluated SH color but no L1, so sh9DirAbs is zero,
+// as in Unity when the SH has no L1. The color is already in the source color space.
+float3 Get_lilToon_ReferenceGemLightDirection(FVertexFactoryInterpolantsVSToPS Interps)
+{
+	const float3 MainDirection = lilUnityMainLightDirection.xyz;
+	const float MainLuminance = Luminance_lilToon(lilUnityMainLightColor.rgb);
+	const float3 CustomDirection = Get_lilToon_CustomLightDirection(Interps);
+	// L + custom / luminance has the same direction and keeps the unit L bit for bit
+	// without a custom direction.
+	return MainLuminance > 1.0e-6f
+		? SafeNormalize_lilToon(MainDirection + CustomDirection / MainLuminance, MainDirection)
+		: SafeNormalize_lilToon(MainDirection * MainLuminance + CustomDirection, MainDirection);
+}
+
+void MainPS(
+	in INPUT_POSITION_QUALIFIERS float4 SvPosition : SV_Position,
+	FVertexFactoryInterpolantsVSToPS Input,
+	float4 UnityObjectPositionAndDistance : LILTOON_UNITY_OBJECT_POSITION_SEMANTIC,
+	float3 GemVertexLight : LILTOON_GEM_LIGHT,
+	float UnityFogFactor : LILTOON_UNITY_FOG,
+	float4 InlilIDMask : LILTOON_IDMASK_SEMANTIC,
+	in FStereoPSInput StereoInput
+	OPTIONAL_IsFrontFace
+	OPTIONAL_OutDepthConservative,
+	out float4 OutColor : SV_Target0
+#if !LIL_ATTENUATION_EXPORT
+	,
+#if LIL_UE_DEBUG_OUTPUTS
+	out float4 OutNormal : SV_Target1,
+	out float4 OutMask : SV_Target2,
+	out float4 OutLightingDebug : SV_Target3,
+	out float4 OutFeatureDebug0 : SV_Target4,
+	out float4 OutFeatureDebug1 : SV_Target5,
+	out float4 OutBaseColorDebug : SV_Target6,
+	out float4 OutFeatureDebug2 : SV_Target7
+#else
+	out float4 OutMask : SV_Target1
+#endif
+#endif // !LIL_ATTENUATION_EXPORT
+)
+{
+#if LIL_ATTENUATION_EXPORT
+	float4 OutMask;
+#endif
+	StereoSetupPS(StereoInput);
+#if OUTPUT_PIXEL_DEPTH_OFFSET
+	OutDepth = SvPosition.z;
+#endif
+	OutColor = 0.0f.xxxx;
+	OutMask = float4(1.0f, 0.0f, 0.0f, 0.0f);
+#if LIL_UE_DEBUG_OUTPUTS
+	OutNormal = 0.0f.xxxx;
+	OutLightingDebug = 0.0f.xxxx;
+	OutFeatureDebug0 = 0.0f.xxxx;
+	OutFeatureDebug1 = 0.0f.xxxx;
+	OutBaseColorDebug = 0.0f.xxxx;
+	OutFeatureDebug2 = 0.0f.xxxx;
+#endif
+	// PRE writes black, preserving destination alpha through its separate blend state.
+	// Its fd.col = 0 has alpha 0, so LIL_RENDER 2 fog adds nothing either.
+	if (lilPreControls.z > 0.5f)
+	{
+		#if LIL_ATTENUATION_EXPORT
+		OutColor = Evaluate_lilToon_ExportFragment(SvPosition).xxxx;
+		#endif
+		OutMask.g = 1.0f;
+		return;
+	}
+	if (ShouldDiscard_lilToon_UDIMPixel(Get_lilToon_UDIMDiscardUV(Input))) discard;
+	#if LIL_ATTENUATION_EXPORT
+	OutColor = Evaluate_lilToon_ExportFragment(SvPosition).xxxx;
+	return;
+	#endif
+	const float Facing = Get_lilToon_FacingSign(Input, bIsFrontFace);
+	const float2 UV0 = Get_lilToon_UV(Input, 0);
+	const float2 SurfaceUV = Calc_lilToon_DoubleSideUV(UV0, Facing);
+	const float2 MainUV = Calc_lilToon_MainUV(SurfaceUV);
+	const float3 Position = Get_lilToon_PixelTranslatedWorldPosition(SvPosition);
+	const float3 V = normalize(ResolvedView.TranslatedWorldCameraOrigin - Position);
+	const float4 Main = Sample_lilToon_ColorTexture(lilMainTex, LIL_TEXTURE_SLOT_lilMainTex, lilMainTexSampler, MainUV) * lilBaseColor;
+	const float EffectAlpha = lilGemPassControls.x > 0.5f ? 1.0f : Main.a;
+	float3 OriginalN;
+	const float3 N = Get_lilToon_GemNormal(Input, MainUV, V, Facing, OriginalN);
+	float RoughnessScale;
+	const float3 AnisotropyN = Get_lilToon_GemAnisotropyNormal(Input, MainUV, N, V, RoughnessScale);
+	const float3 MatCapN = lilAnisotropyControls.w > 0.5f ? AnisotropyN : N;
+	const float3 MatCap2N = lilAnisotropyControls2.x > 0.5f ? AnisotropyN : N;
+	const float Audio = Calc_lilToon_AudioLinkValue(UV0, MainUV, Input,
+		abs(dot(N, V)), UnityObjectPositionAndDistance.xyz);
+	const FlilToonEnvironmentLighting EnvironmentLighting = Get_lilToon_PixelEnvironmentLighting(
+		Position, Input, GetEyeIndex(StereoInput));
+	float3 L = lilUnityMainLightDirection.w > 0.5f
+		? Get_lilToon_ReferenceGemLightDirection(Input)
+		: EnvironmentLighting.LightDirection;
+	float3 SRPAdditionalColor = 0.0f.xxx;
+	Apply_lilToon_SRPAdditionalLights(Position, N, EnvironmentLighting.RawLightDirection, L, SRPAdditionalColor);
+	// lilToon's Gem FORWARD has no shadow coordinates (fd.attenuation stays 1): it never receives shadows.
+	const float3 MainLight = lilUnityMainLightColor.w > 0.5f
+		? Correct_lilToon_SourceLightColor(lilUnityMainLightColor.rgb + lilUnityMainLightSH.rgb)
+		: Clamp_lilToon_MainLightColor(Get_lilToon_PipelineMainColor(), EnvironmentLighting.DirectSHColor, SRPAdditionalColor);
+	const float3 Light = saturate(MainLight + GemVertexLight);
+	const float ShadowMix = saturate(saturate(dot(L, N)) + Luminance_lilToon(GemVertexLight));
+	float4 GemDebug;
+	float3 ReflectionSourceColor;
+	// Only the scene environment's SkyLight uses the scale; the debug view shows it for every material.
+	float SkyReflectionScale = 1.0f;
+	if (lilReflectionControls2.w > 0.5f || lilEnvironmentControls.w > 2.5f)
+	{
+		SkyReflectionScale = Get_lilToon_SkyReflectionScale(EnvironmentLighting, GetEyeIndex(StereoInput));
+	}
+	float3 Color = Evaluate_lilToon_Gem(Main.rgb, N, V, Position, SvPosition,
+		MainUV, Facing, RoughnessScale, Light, SkyReflectionScale, GemDebug, ReflectionSourceColor);
+	Color = Apply_lilToon_MatCap(Color, Main.rgb, Input, MatCapN, OriginalN,
+		Light, ShadowMix, Facing, Position, Get_lilToon_UV(Input, 1), MainUV, EffectAlpha, 1.0f, false);
+	Color = Apply_lilToon_MatCap2nd(Color, Main.rgb, Input, MatCap2N, OriginalN,
+		Light, ShadowMix, Facing, Position, Get_lilToon_UV(Input, 1), MainUV, EffectAlpha, 1.0f, false);
+	float RimAmount;
+	Color = Apply_lilToon_Rim(Color, Main.rgb, Position, N, OriginalN, Facing,
+		MainUV, Light, L, ShadowMix, EffectAlpha, 1.0f, false, RimAmount);
+	float GlitterAmount;
+	Color = Apply_lilToon_Glitter(Color, Main.rgb, Input, Position, N, OriginalN,
+		L, Light, ShadowMix, Facing, UV0, MainUV, EffectAlpha, false, GlitterAmount);
+	float3 EmissionDebug;
+	// LIL_GET_LIGHTING_DATA computes invLighting before Gem adds vertex lights.
+	const float3 InvLighting = saturate((1.0f - MainLight) * sqrt(MainLight));
+	Color = Apply_lilToon_Emission(Color, UV0, MainUV, Input, N, abs(dot(N, V)), Main.rgb,
+		InvLighting, Get_lilToon_EmissionParallaxOffset(Input, Position), Audio, 1.0f, EffectAlpha, EmissionDebug);
+	Color *= saturate(UnityFogFactor);
+	// Preserve finite signed results; only the final non-finite channels are cleared.
+	// Explicit Unity reference targets retain their source blending domain.
+	Color = Prepare_lilToon_FoggedSourceColor(Color, Main.a, false, Position, GetEyeIndex(StereoInput));
+	OutColor = float4(Finite_lilToon_Gem(Color), isfinite(Main.a) ? Main.a : 0.0f);
+	if (lilEnvironmentControls.w > 0.5f)
+		OutColor.rgb = lilEnvironmentControls.w > 2.5f ? SkyReflectionScale.xxx :
+			lilEnvironmentControls.w > 1.5f ? ReflectionSourceColor : Get_lilToon_EnvironmentSourceColor(EnvironmentLighting.Source);
+#if LIL_UE_DEBUG_OUTPUTS
+	OutNormal = float4(Encode_lilToon_Normal(N), 1.0f);
+	OutLightingDebug = float4(Is_lilToon_BuiltInPipeline() ? GemVertexLight :
+		Convert_lilToon_SourceDisplayColorToLinear(SRPAdditionalColor), 1.0f);
+	OutFeatureDebug0 = float4(Light, ShadowMix);
+	OutFeatureDebug1 = float4(Get_lilToon_MatCapUV(MatCapN), RimAmount, GlitterAmount);
+	OutBaseColorDebug = float4(Main.rgb, 1.0f);
+	OutFeatureDebug2 = GemDebug;
+	const uint DebugView = (uint)round(lilDebugControls.x);
+	if (DebugView == 23u || DebugView == 25u)
+	{
+		const float3 SHColor = DebugView == 23u ? EnvironmentLighting.IndirectSHColor : EnvironmentLighting.DirectSHColor;
+		const float3 DebugSHColor = max(Convert_lilToon_SourceSHColor(SHColor), 0.0f.xxx);
+		// Keep valid dark SH visible instead of treating it as missing coverage.
+		OutFeatureDebug2 = Make_lilToon_SourceDisplayDebugColor(DebugSHColor, 1.0f);
+	}
+#endif
+}
+#endif
+#endif

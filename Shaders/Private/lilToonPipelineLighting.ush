@@ -1,0 +1,87 @@
+#ifndef LILTOON_PIPELINE_LIGHTING_INCLUDED
+#define LILTOON_PIPELINE_LIGHTING_INCLUDED
+#include "/Plugin/lilToonUE/Private/lilToonPipelineMath.ush"
+// UE's GetRect and RectIrradianceLambert for additional RectLights.
+#include "/Engine/Private/RectLight.ush"
+
+// Resolved profile, inverse reference lux, actual exposure, physical UE source.
+float4 lilPipelineControls;
+float4 lilHDRPDirectionalLightColor;
+float4 lilHDRPDirectionalLightDirection;
+
+bool Is_lilToon_HDRPPipeline() { return lilPipelineControls.x > 1.5f; }
+bool Is_lilToon_BuiltInPipeline() { return lilPipelineControls.x < 0.5f; }
+bool Is_lilToon_SourceGamma() { return !Is_lilToon_HDRPPipeline() && lilSourceColorSpaceControls.x > 0.5f; }
+float3 Get_lilToon_PipelineMainColor()
+{
+	return Is_lilToon_HDRPPipeline() && lilHDRPDirectionalLightColor.w > 0.5f
+		? lilHDRPDirectionalLightColor.rgb : lilMainDirectLightColor.rgb;
+}
+float3 Get_lilToon_PipelineMainDirection()
+{
+	return Is_lilToon_HDRPPipeline() && lilHDRPDirectionalLightColor.w > 0.5f
+		? lilHDRPDirectionalLightDirection.xyz : lilMainLightDirectionAndCutoff.xyz;
+}
+float3 Normalize_lilToon_PipelineDirectLight(float3 Color)
+{
+	return max(Color, 0.0f.xxx) * Get_lilToon_PipelineDirectScale(lilPipelineControls);
+}
+float3 Normalize_lilToon_PipelineRadiance(float3 Color)
+{
+	return Color * Get_lilToon_PipelineRadianceScale(lilPipelineControls);
+}
+float3 Normalize_lilToon_PipelineMainDirectLight(float3 Color)
+{
+	return lilMainDirectLightColor.w > 0.5f ? Normalize_lilToon_PipelineDirectLight(Color) : max(Color, 0.0f.xxx);
+}
+float3 Expose_lilToon_PipelineReflection(float3 Color)
+{
+	return Normalize_lilToon_PipelineRadiance(Color) * (Is_lilToon_HDRPPipeline() ? max(lilPipelineControls.z, 0.0f) : 1.0f);
+}
+float3 Expose_lilToon_PipelineAdditionalLight(float3 Color)
+{
+	return Normalize_lilToon_PipelineDirectLight(Color) * (Is_lilToon_HDRPPipeline() ? 0.75f * max(lilPipelineControls.z, 0.0f) : 1.0f);
+}
+// Physical attenuation of an additional UE RectLight, the same for every
+// pipeline profile: the illuminance on a surface facing the returned mean
+// direction, per unit of the packed rect color (half UE's shader color). The
+// toon ramp handles the surface normal. The barn-door-visible rectangle and its
+// vector irradiance come from UE's GetRect and RectIrradianceLambert, so the
+// value equals what UE's deferred lighting computes for the same light; a small
+// RectLight lights twice as brightly as a point light of the same candela, as
+// in UE. Forward is the emitting axis, BarnDoor is (cos angle, length cm) and
+// RayDistance ends a shadow ray at the emitter plane.
+float Evaluate_lilToon_AdditionalRectLight(float3 ToLight, float3 Forward,
+	float4 RightAndHalfWidth, float4 UpAndHalfHeight, float2 BarnDoor, float InvRadiusCm,
+	out float3 Direction, out float RayDistance)
+{
+	const float DistanceSqr = max(dot(ToLight, ToLight), 1.0e-8f);
+	Direction = ToLight * rsqrt(DistanceSqr);
+	float Attenuation = 0.0f;
+	// Only the emitting side is lit; the attenuation radius applies UE's
+	// inverse-square window, (1 - (d/r)^4)^2 (Karis 2013, "Real Shading in Unreal Engine 4").
+	const float RadiusDistanceSquared = DistanceSqr * InvRadiusCm * InvRadiusCm;
+	const float Window = saturate(1.0f - RadiusDistanceSquared * RadiusDistanceSquared);
+	if (dot(Forward, ToLight) < 0.0f && Window > 0.0f)
+	{
+		// UE's rect frame: its light Direction points back at the emitter
+		// (-Forward), its tangent is the rect's up axis.
+		const FRect Rect = GetRect(ToLight, -Forward, UpAndHalfHeight.xyz,
+			RightAndHalfWidth.w, UpAndHalfHeight.w, BarnDoor.x, BarnDoor.y, true);
+		if (IsRectVisible(Rect))
+		{
+			float BaseIrradiance;
+			float UnusedNoL;
+			const float3 MeanDirection = RectIrradianceLambert(Direction, Rect, BaseIrradiance, UnusedNoL);
+			// BaseIrradiance is half the vector length, applied to UE's full shader color.
+			if (BaseIrradiance > 5.0e-7f)
+			{
+				Direction = MeanDirection;
+				Attenuation = 2.0f * BaseIrradiance * Window * Window;
+			}
+		}
+	}
+	RayDistance = Get_lilToon_RectLightRayDistance(ToLight, Forward, RightAndHalfWidth, UpAndHalfHeight, Direction);
+	return Attenuation;
+}
+#endif

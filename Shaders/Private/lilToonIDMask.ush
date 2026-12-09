@@ -1,0 +1,143 @@
+#pragma once
+
+// lilToon origin: lil_common_vert.hlsl IDMask block and lil_common_functions.hlsl IDMask().
+// UE port note: like upstream, the mask is evaluated per vertex (VS, or the tessellation GS for
+// generated vertices) and hides primitives through a NaN position. Pixel shaders only decode the
+// interpolated dissolve flags; they never discard on ID Mask.
+#include "/Plugin/lilToonUE/Private/lilToonVertexFactoryUV.ush"
+
+// Interpolated slot (LILTOON_IDMASK_SEMANTIC, a member of each pass's VS output struct). It sits
+// before the outputs pixel shaders do not read (tessellation and WPO-excluded positions) and fills a
+// whole register, so VS and PS pack it identically. zw are unused.
+// x: upstream positionOSdissolve.w (bit 0 = active, bit 1 = invert) plus draw-constant bits for the
+//    tessellation GS (bit 2 = input evaluated, bit 3 = this pass hides masked vertices). The extra
+//    bits are even, so round-half-to-even of interpolated values keeps upstream's bit 0/1 result.
+// y: raw source value (UV.x or the render vertex index); read only by the tessellation GS.
+#define LILTOON_IDMASK_FLAGS_DEFAULT 1.0f
+#define LILTOON_IDMASK_BIT_EVALUATED 4u
+#define LILTOON_IDMASK_BIT_HIDE_PASS 8u
+#define LILTOON_IDMASK_SLOT_DEFAULT float4(LILTOON_IDMASK_FLAGS_DEFAULT, 0.0f, 0.0f, 0.0f)
+
+float Get_lilToon_IDMaskRangeValue(uint MaskInput, float4 Flags0, float4 Flags1)
+{
+	const float Value = (float)MaskInput;
+	const float Index0 = lilIDMaskIndices0.x;
+	const float Index1 = lilIDMaskIndices0.y;
+	const float Index2 = lilIDMaskIndices0.z;
+	const float Index3 = lilIDMaskIndices0.w;
+	const float Index4 = lilIDMaskIndices1.x;
+	const float Index5 = lilIDMaskIndices1.y;
+	const float Index6 = lilIDMaskIndices1.z;
+	const float Index7 = lilIDMaskIndices1.w;
+
+	float4 Mask0 = float4(
+		(Value >= Index0 && Value < Index1) ? 1.0f : 0.0f,
+		(Value >= Index1 && Value < Index2) ? 1.0f : 0.0f,
+		(Value >= Index2 && Value < Index3) ? 1.0f : 0.0f,
+		(Value >= Index3 && Value < Index4) ? 1.0f : 0.0f);
+	float4 Mask1 = float4(
+		(Value >= Index4 && Value < Index5) ? 1.0f : 0.0f,
+		(Value >= Index5 && Value < Index6) ? 1.0f : 0.0f,
+		(Value >= Index6 && Value < Index7) ? 1.0f : 0.0f,
+		(Value >= Index7) ? 1.0f : 0.0f);
+	return dot(Mask0, round(saturate(Flags0))) + dot(Mask1, round(saturate(Flags1)));
+}
+
+// No early return: FXC cannot prove the result initialized inside the tessellation GS loop, and the
+// NaN position derived from it then fails to compile (X4580).
+bool Get_lilToon_IDMaskState(uint MaskInput, float4 Flags0, float4 Flags1)
+{
+	const uint EnableMask =
+		((uint)round(saturate(Flags0.x))) |
+		((uint)round(saturate(Flags0.y)) << 1u) |
+		((uint)round(saturate(Flags0.z)) << 2u) |
+		((uint)round(saturate(Flags0.w)) << 3u) |
+		((uint)round(saturate(Flags1.x)) << 4u) |
+		((uint)round(saturate(Flags1.y)) << 5u) |
+		((uint)round(saturate(Flags1.z)) << 6u) |
+		((uint)round(saturate(Flags1.w)) << 7u);
+	const bool bBitmapMasked = MaskInput != 0u && (EnableMask & MaskInput) == MaskInput;
+	const bool bRangeMasked = Get_lilToon_IDMaskRangeValue(MaskInput, Flags0, Flags1) > 0.5f;
+	return lilIDMaskControls.z > 0.5f ? bBitmapMasked : bRangeMasked;
+}
+
+// Lite clears lilIDMaskControls.x on the CPU (upstream compiles ID Mask out of LIL_LITE).
+bool Is_lilToon_IDMaskEnabled()
+{
+	return lilIDMaskControls.x > 0.5f && lilIDMaskControls.y < 8.5f;
+}
+
+// UE numbering: 0..3 = UV0..UV3, 4 = VertexID, 5..8 = UV4..UV7.
+uint Get_lilToon_IDMaskSource()
+{
+	return (uint)round(lilIDMaskControls.y);
+}
+
+// Upstream: uint idMaskArg = input.uvN.x (truncation; negative and NaN become 0 on D3D).
+// bUsePrior is false for Fur, whose vertex program ignores the prior flags and dissolve control.
+float Evaluate_lilToon_IDMaskFlags(float Raw, bool bUsePrior, out bool bOutMasked)
+{
+	const uint MaskInput = (uint)max(Raw, 0.0f);
+	bool bMasked = Get_lilToon_IDMaskState(MaskInput, lilIDMaskFlags0, lilIDMaskFlags1);
+	float Flags = LILTOON_IDMASK_FLAGS_DEFAULT;
+	if (bUsePrior && lilIDMaskControls.w > 0.5f)
+	{
+		const bool bPriorMasked = Get_lilToon_IDMaskState(MaskInput, lilIDMaskPriorFlags0, lilIDMaskPriorFlags1);
+		Flags = (bMasked != bPriorMasked ? 1.0f : 0.0f) + (bPriorMasked ? 2.0f : 0.0f);
+		bMasked = bMasked && bPriorMasked;
+	}
+	bOutMasked = bMasked;
+	return Flags;
+}
+
+// An input that cannot be obtained (no reference data for VertexID, a UV channel the mesh or
+// vertex factory does not carry) leaves the vertex unmasked with default dissolve flags.
+float4 Make_lilToon_IDMaskSlot(bool bAvailable, float Raw, bool bHidePass, out bool bOutHidden)
+{
+	bOutHidden = false;
+	if (!bAvailable || !Is_lilToon_IDMaskEnabled())
+	{
+		return LILTOON_IDMASK_SLOT_DEFAULT;
+	}
+
+	bool bMasked = false;
+	const float Flags = Evaluate_lilToon_IDMaskFlags(Raw, true, bMasked);
+	bOutHidden = bHidePass && bMasked;
+	return float4(
+		Flags + (float)LILTOON_IDMASK_BIT_EVALUATED + (bHidePass ? (float)LILTOON_IDMASK_BIT_HIDE_PASS : 0.0f),
+		Raw,
+		0.0f,
+		0.0f);
+}
+
+// lilToon origin: lil_tessellation.hlsl domain interpolates uv0..uv7 and copies input[0].vertexID
+// to every generated vertex before running vert(), so ID Mask is evaluated per generated vertex.
+float4 Evaluate_lilToon_IDMaskTessellation(
+	float4 Slot0,
+	float4 Slot1,
+	float4 Slot2,
+	float3 Bary,
+	out bool bOutHidden)
+{
+	bOutHidden = false;
+	const uint Bits = (uint)round(max(Slot0.x, 0.0f));
+	if ((Bits & LILTOON_IDMASK_BIT_EVALUATED) == 0u)
+	{
+		return Slot0;
+	}
+
+	const float Raw = Get_lilToon_IDMaskSource() == 4u
+		? Slot0.y
+		: Slot0.y * Bary.x + Slot1.y * Bary.y + Slot2.y * Bary.z;
+	return Make_lilToon_IDMaskSlot(true, Raw, (Bits & LILTOON_IDMASK_BIT_HIDE_PASS) != 0u, bOutHidden);
+}
+
+// lilToon origin: lil_common_frag.hlsl dissolveActive/dissolveInvert from positionOSdissolve.w.
+// The default slot (active, not inverted) is equivalent to a dissolve that ID Mask does not control.
+bool Decode_lilToon_IDMaskDissolve(float4 Slot, out bool bOutActive, out bool bOutInvert)
+{
+	const uint Bits = (uint)round(max(Slot.x, 0.0f));
+	bOutActive = (Bits & 1u) != 0u;
+	bOutInvert = (Bits & 2u) != 0u;
+	return Is_lilToon_IDMaskEnabled() && lilIDMaskControls.w > 0.5f;
+}

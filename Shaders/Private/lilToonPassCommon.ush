@@ -1,0 +1,207 @@
+#include "/Plugin/lilToonUE/Private/lilToonTime.ush"
+#pragma once
+
+// Behavior-identical primitives shared by every raster pass. Pass-specific
+// clipping/depth overloads remain in the pass that owns their render state.
+
+#include "/Plugin/lilToonUE/Private/lilToonUnityColor.ush"
+#include "/Plugin/lilToonUE/Private/lilToonPipelineLighting.ush"
+#include "/Plugin/lilToonUE/Private/lilToonPipelineMaterialColor.ush"
+float4 lilReferenceTargetControls;
+#include "/Plugin/lilToonUE/Private/lilToonPipelineOutput.ush"
+#include "/Plugin/lilToonUE/Private/lilToonPipelineFog.ush"
+
+float4 Project_lilToon_UnjitteredClip(float4 RasterizedWorldPosition)
+{
+	return mul(RasterizedWorldPosition, ResolvedView.TranslatedWorldToClip);
+}
+
+float4 Apply_lilToon_ClippingCanceller(float4 ClipPosition, bool bOutlinePass)
+{
+	const bool bZClipEnabled = bOutlinePass ? lilRenderStateControls2.z > 0.5f : lilRenderStateControls2.y > 0.5f;
+	const bool bShouldCancelNearClip = lilRenderStateControls2.x > 0.5f || !bZClipEnabled;
+	const float NearPlaneCm = max(ResolvedView.NearPlane, 0.0f);
+	if (bShouldCancelNearClip && ClipPosition.w > 0.0f && NearPlaneCm <= 10.0f && ClipPosition.w < NearPlaneCm * 1.01f)
+	{
+		ClipPosition.z = ClipPosition.z * 0.0001f + ClipPosition.w * 0.999f;
+	}
+	return ClipPosition;
+}
+
+float4 Apply_lilToon_DepthOffset(float4 ClipPosition, bool bOutlinePass)
+{
+	// OffsetFactor/Units are applied by the rasterizer after projection.
+	return ClipPosition;
+}
+
+// lilLightControls.x is the pass's ElilToonAdditionalLightBlendMode:
+// 0 Add (One One Add), 1 Lighten (BlendOp Max), 2 Disabled.
+bool Is_lilToon_AdditionalLightBlendDisabled(float Mode)
+{
+	return Mode > 1.5f;
+}
+
+// Unity draws one ForwardAdd pass per light, so Max keeps the brightest of the
+// base and each light, not the base against their sum. Fold each light
+// into a zero accumulator, then fold the accumulator into the base the same way.
+float3 Blend_lilToon_ForwardAdd(float3 Destination, float3 Contribution, float Mode)
+{
+	return Mode > 0.5f && Mode < 1.5f ? max(Destination, Contribution) : Destination + Contribution;
+}
+
+// Mesh UVs arrive V-flipped (v = 1 - v_unity, as the FBX and serialized-mesh
+// importers write them) and image textures keep their rows, so the texel Unity
+// reads at t is the texel UE reads at (t.x, 1 - t.y). lilToon's UV
+// operations are written for Unity UVs. The *_lilToon_UV transforms below take
+// and return mesh-convention UVs and apply each operation through that flip:
+// the V offset becomes 1 - ST.y - ST.w, and rotation angles and the V scroll
+// change sign. Identity ST and zero ScrollRotate leave the UV unchanged.
+float2 Flip_lilToon_UnityV(float2 UV)
+{
+	return float2(UV.x, 1.0f - UV.y);
+}
+
+float2 Transform_lilToon_UV(float2 UV, float4 ST)
+{
+	return UV * ST.xy + float2(ST.z, 1.0f - ST.y - ST.w);
+}
+
+// lilRotateUV in Unity UV space. On a mesh-convention UV, pass -Angle.
+float2 Rotate_lilToon_UV(float2 UV, float Angle)
+{
+	const float S = sin(Angle);
+	const float C = cos(Angle);
+	const float2 CenteredUV = UV - 0.5f.xx;
+	return float2(
+		CenteredUV.x * C - CenteredUV.y * S,
+		CenteredUV.x * S + CenteredUV.y * C) + 0.5f.xx;
+}
+
+float2 Transform_lilToon_UVAnimated(float2 UV, float4 ST, float4 ScrollRotate)
+{
+	float2 OutUV = Transform_lilToon_UV(UV, ST);
+	const float Time = Get_lilToon_Time();
+	OutUV = Rotate_lilToon_UV(OutUV, -(ScrollRotate.z + ScrollRotate.w * Time));
+	const float2 Scroll = frac(ScrollRotate.xy * Time);
+	return OutUV + float2(Scroll.x, -Scroll.y);
+}
+
+float2 Calc_lilToon_MainUV(float2 SurfaceUV)
+{
+	return Transform_lilToon_UVAnimated(SurfaceUV, lilMainTexST, lilMainTexScrollRotate);
+}
+
+float3 Get_lilToon_PixelTranslatedWorldPosition(float4 SvPosition)
+{
+	return SvPositionToResolvedTranslatedWorld(SvPosition);
+}
+
+bool Is_lilToon_TextureReadAsSRGB(uint Slot)
+{
+	const uint Mask = Slot < 32u ? lilTextureSRGBMask0 : lilTextureSRGBMask1;
+	return ((Mask >> (Slot & 31u)) & 1u) != 0u;
+}
+
+// Unity's Gamma colour space reads every texture as stored, while UE decodes a texture read through
+// an sRGB view. Re-encode those so the shader sees the stored values (filtering stays in linear).
+float4 Convert_lilToon_SourceTextureSample(float4 Sample, uint Slot)
+{
+	if (Is_lilToon_SourceGamma() && Is_lilToon_TextureReadAsSRGB(Slot))
+	{
+		Sample.rgb = LinearToGamma_lilToon_Unity(saturate(Sample.rgb));
+	}
+	return Sample;
+}
+
+float3 Convert_lilToon_SourceLinearLightColor(float3 Color)
+{
+	return Is_lilToon_SourceGamma() ? LinearToGamma_lilToon_Unity(max(Color, 0.0f.xxx)) : Color;
+}
+
+float3 Convert_lilToon_SourceSHColor(float3 Color)
+{
+	// Linear SH remains signed until it is added to the main light. Gamma SH
+	// uses OpenLit's UnityCG vector approximation in BRP, and lilLinearToSRGB
+	// (absolute value and an upper limit) in URP, rather than the light adapter.
+	if (!Is_lilToon_SourceGamma()) return Color;
+	// BRP: UnityCG LinearToGammaSpace (Unity built-in shaders, MIT).
+	if (Is_lilToon_BuiltInPipeline())
+		return max(1.055f * pow(max(Color, 0.0f.xxx), (1.0f / 2.4f).xxx) - 0.055f, 0.0f.xxx);
+	return saturate(1.055f * pow(abs(Color), (1.0f / 2.4f).xxx) - 0.055f);
+}
+
+float3 Convert_lilToon_SourceDisplayColorToLinear(float3 Color)
+{
+	return Is_lilToon_SourceGamma() ? GammaToLinear_lilToon_Unity(max(Color, 0.0f.xxx)) : Color;
+}
+
+float3 Convert_lilToon_SourceDisplayColorToTarget(float3 Color)
+{
+	if (lilReferenceTargetControls.x > 0.5f)
+	{
+		if ((lilReferenceTargetControls.y > 0.5f) == Is_lilToon_SourceGamma()) return Color;
+		return lilReferenceTargetControls.y > 0.5f ? LinearToGamma_lilToon_Unity(Color) : GammaToLinear_lilToon_Unity(Color);
+	}
+	#if PIXELSHADER
+	return Prepare_lilToon_PipelineOutputColor(Convert_lilToon_SourceDisplayColorToLinear(Color));
+	#else
+	return Convert_lilToon_SourceDisplayColorToLinear(Color);
+	#endif
+}
+
+#ifndef LIL_PRIMITIVE_DRAW_CONSTANTS
+#define LIL_PRIMITIVE_DRAW_CONSTANTS 0
+#endif
+#if LIL_PRIMITIVE_DRAW_CONSTANTS
+// What GPUScene's primitive data holds for this draw (see lilToonPassBase.usf): the rows of
+// the local-to-world 3x3 in xyz with the inverse axis scales in w, and the determinant sign.
+float4 lilPrimitiveLocalToWorld[3];
+float lilPrimitiveDeterminantSign;
+#endif
+
+// The primitive's determinant sign, from the draw constants where the pass has them
+// (the Base pixel shader does not bind GPUScene).
+float Get_lilToon_PrimitiveDeterminantSign(FVertexFactoryInterpolantsVSToPS Interps)
+{
+#if LIL_PRIMITIVE_DRAW_CONSTANTS
+	return lilPrimitiveDeterminantSign;
+#else
+	return GetPrimitive_DeterminantSign(VertexFactoryGetPrimitiveId(Interps));
+#endif
+}
+
+#if PIXELSHADER
+// UE reverses the rasterizer winding for mirrored primitives and views. Apply the same
+// correction as UE materials' TwoSidedSign so back-face logic follows the geometry,
+// like Unity's VFACE on a negatively scaled renderer.
+float Get_lilToon_FacingSign(FVertexFactoryInterpolantsVSToPS Interps, FIsFrontFace bIsFrontFace)
+{
+	return GetFloatFacingSign(bIsFrontFace) * ResolvedView.CullingSign * Get_lilToon_PrimitiveDeterminantSign(Interps);
+}
+
+float3 Prepare_lilToon_FinalSourceColor(float3 Color, float Coverage, bool Premultiplied)
+{
+	if (lilReferenceTargetControls.x > 0.5f) return Convert_lilToon_SourceDisplayColorToTarget(Color);
+	const float Alpha = Premultiplied ? saturate(Coverage) : 1.0f;
+	const float3 Straight = Alpha > 1.0e-6f ? Color / Alpha : 0.0f.xxx;
+	return Prepare_lilToon_PipelineOutputColor(Convert_lilToon_SourceDisplayColorToLinear(Straight)) * Alpha;
+}
+float3 Prepare_lilToon_FoggedSourceColor(float3 Color, float Coverage, bool Premultiplied, float3 Position, uint EyeIndex)
+{
+    return Apply_lilToon_PipelineFog(Prepare_lilToon_FinalSourceColor(Color, Coverage, Premultiplied), Position, EyeIndex, Coverage, Premultiplied);
+}
+// A color that the blend multiplies the target with (FakeShadow's DstColor Zero), not a color
+// shown on its own: decoded like a texture color, without the look of the tonemap compensation.
+// White stays 1, so a multiply leaves the target as it is, as in Unity.
+float3 Prepare_lilToon_FinalSourceFactor(float3 Color)
+{
+	if (lilReferenceTargetControls.x > 0.5f) return Convert_lilToon_SourceDisplayColorToTarget(Color);
+	return Convert_lilToon_SourceDisplayColorToLinear(Color);
+}
+#endif
+
+float4 Sample_lilToon_ColorTexture(Texture2D Texture, uint TextureSlot, SamplerState Sampler, float2 UV)
+{
+	float4 Sample = Convert_lilToon_SourceTextureSample(Texture.Sample(Sampler, UV), TextureSlot);
+	return Sample;
+}

@@ -1,0 +1,32 @@
+#ifndef LILTOON_AUDIOLINK_INPUT_INCLUDED
+#define LILTOON_AUDIOLINK_INPUT_INCLUDED
+
+// Per-draw World state, deliberately separate from the immutable material UB.
+float lilAudioLinkLiveInput;
+
+float Sample_lilToon_AudioLinkLiveHistory(float2 AudioUV)
+{
+	// 128 history samples at 60 Hz, newest at x=0. Authored delay UVs span
+	// the history; keep both endpoints on texel centers and bands in rows 0..3.
+	const float2 TextureUV = float2(
+		(saturate(AudioUV.x) * 127.0f + 0.5f) / 128.0f,
+		clamp(AudioUV.y * 4.0f, 0.5f, 3.5f) / 64.0f);
+	return lilAudioLinkTexture.SampleLevel(lilAudioLinkTextureSampler, TextureUV, 0.0f).r;
+}
+
+float Sample_lilToon_AudioLinkLiveSpectrum(float Frequency)
+{
+	// Log-spaced 20 Hz..20 kHz bins occupy B in rows 4..5. Interpolate
+	// explicitly across the row boundary; g=1 must select bin 255, never row 6.
+	const float Bin = saturate(Frequency) * 255.0f;
+	const uint LowerBin = (uint)floor(Bin);
+	const uint UpperBin = min(LowerBin + 1u, 255u);
+	const float2 LowerUV = (float2(LowerBin % 128u, 4u + LowerBin / 128u) + 0.5f) / float2(128.0f, 64.0f);
+	const float2 UpperUV = (float2(UpperBin % 128u, 4u + UpperBin / 128u) + 0.5f) / float2(128.0f, 64.0f);
+	return lerp(
+		lilAudioLinkTexture.SampleLevel(lilAudioLinkTextureSampler, LowerUV, 0.0f).b,
+		lilAudioLinkTexture.SampleLevel(lilAudioLinkTextureSampler, UpperUV, 0.0f).b,
+		frac(Bin));
+}
+
+#endif

@@ -1,0 +1,73 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/TonemapCommon.ush"
+#define LIL_TONEMAP_COMP_LOOK_WHITE 1
+#include "lilToonTonemapCompensation.ush"
+
+Texture2D<float4> Scene;
+SamplerState SceneSampler;
+float4 SceneUVFromPixel;
+float4 SceneUVBounds;
+float4 WorkingPixelBounds;
+uint SceneIntegrated;
+uint ReferenceTarget;
+#if LIL_GEM_SAMPLES == 1
+Texture2D<float4> WorkingColor;
+Texture2D<float2> WorkingMask;
+#else
+Texture2DMS<float4, LIL_GEM_SAMPLES> WorkingColorMS;
+Texture2DMS<float2, LIL_GEM_SAMPLES> WorkingMaskMS;
+#endif
+
+float4 MainPS(float4 Position : SV_Position) : SV_Target0
+{
+	const float2 SceneUV = clamp(Position.xy * SceneUVFromPixel.xy + SceneUVFromPixel.zw, SceneUVBounds.xy, SceneUVBounds.zw);
+	float4 Background = Scene.SampleLevel(SceneSampler, SceneUV, 0);
+	// Replicate this view's edge before mip generation. Shared stereo/split-screen
+	// texture padding must never contribute another view to a coarse mip.
+	const int2 WorkingPixel = int2(clamp(Position.xy, WorkingPixelBounds.xy, WorkingPixelBounds.zw));
+	float4 Colors[LIL_GEM_SAMPLES];
+	float Coverages[LIL_GEM_SAMPLES];
+	float MinCoverage = 1.0f;
+	UNROLL
+	for (uint I = 0; I < LIL_GEM_SAMPLES; ++I)
+	{
+#if LIL_GEM_SAMPLES == 1
+		Colors[I] = WorkingColor.Load(int3(WorkingPixel, 0));
+		const float Erased = WorkingMask.Load(int3(WorkingPixel, 0)).g;
+#else
+		Colors[I] = WorkingColorMS.Load(WorkingPixel, I);
+		const float Erased = WorkingMaskMS.Load(WorkingPixel, I).g;
+#endif
+		Coverages[I] = max(saturate(Colors[I].a), Erased);
+		MinCoverage = min(MinCoverage, Coverages[I]);
+	}
+	// The lilToon color target holds display-referred colors in both composite modes. Reference
+	// Color shows the background as the tonemapper does; Scene Integrated brings it in through
+	// the inverse of its composite, which then returns a background that refraction shows
+	// unchanged as it was. Where the lilToon colors cover every sample, the background is not
+	// shown and is not converted.
+	if (ReferenceTarget == 0u)
+	{
+		BRANCH
+		if (MinCoverage < 1.0f)
+		{
+			if (SceneIntegrated != 0u)
+				Background.rgb = LilTonemapComp_ToDisplayReferred(Background.rgb, TonemapCompPreExposure, TonemapCompGlobalExposure,
+					TonemapCompViewShadingExposure, LilTonemapComp_GetLookWhite());
+			else
+				Background.rgb = LilTonemapComp_PredictDisplay(Background.rgb);
+		}
+	}
+	float4 Result = 0.0f.xxxx;
+	UNROLL
+	for (uint J = 0; J < LIL_GEM_SAMPLES; ++J)
+	{
+		if (ReferenceTarget != 0u) Result += Colors[J];
+		else
+		{
+			Result += float4(Colors[J].rgb + Background.rgb * (1.0f - Coverages[J]),
+				Colors[J].a + Background.a * (1.0f - saturate(Colors[J].a)));
+		}
+	}
+	return Result / LIL_GEM_SAMPLES;
+}

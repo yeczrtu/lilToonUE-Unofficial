@@ -1,0 +1,3 @@
+# The pinned deterministic bridge library is a required plugin input, not a
+# generated Unreal build artifact. Override the repository-wide *.lib rule.
+!ufbx.lib

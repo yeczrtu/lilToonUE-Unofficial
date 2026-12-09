@@ -1,0 +1,25 @@
+#include "/Engine/Public/Platform.ush"
+
+// Adapted for lilToonUE. The included CMAA2 implementation is imported from
+// GameTechDev/CMAA2 commit 071c6b0857559f4e36f614362e6d2aab1b61938a
+// and is licensed under Apache License 2.0.
+
+#define CMAA2_STATIC_QUALITY_PRESET 3
+#define CMAA2_EXTRA_SHARPNESS 0
+#define CMAA2_EDGE_DETECTION_LUMA_PATH 0
+#define CMAA2_EDGE_THRESHOLD_SCALE_UNIFORM g_lilToonCMAA2EdgeThresholdScale
+#define CMAA2_UAV_STORE_TYPED 1
+#define CMAA2_UAV_STORE_CONVERT_TO_SRGB 0
+#define CMAA2_UAV_STORE_TYPED_UNORM_FLOAT 0
+#define CMAA2_SUPPORT_HDR_COLOR_RANGE 1
+#define CMAA2_USE_HALF_FLOAT_PRECISION 0
+#define CMAA2_EDGE_UNORM 0
+#define CMAA_MSAA_SAMPLE_COUNT 1
+
+float g_lilToonCMAA2EdgeThresholdScale;
+
+#ifdef VA_COMPILED_AS_SHADER_CODE
+#undef VA_COMPILED_AS_SHADER_CODE
+#endif
+
+#include "/Plugin/lilToonUEThirdParty/CMAA2/Source/CMAA2.ush"

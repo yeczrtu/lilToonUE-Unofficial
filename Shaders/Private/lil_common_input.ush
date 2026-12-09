@@ -1,0 +1,292 @@
+// lilToon origin: Assets/lilToon/Shader/Includes/lil_common_input.hlsl
+// UE port note: Uniform and texture declarations remain named for the existing renderer bindings.
+#ifndef LIL_COMMON_INPUT_INCLUDED
+#define LIL_COMMON_INPUT_INCLUDED
+
+#ifndef LIL_FUR
+#define LIL_FUR 0
+#endif
+#ifndef LIL_GEM
+#define LIL_GEM 0
+#endif
+#ifndef LIL_REFRACTION
+#define LIL_REFRACTION 0
+#endif
+#ifndef LIL_REFRACTION_BLUR2
+#define LIL_REFRACTION_BLUR2 0
+#endif
+#ifndef LIL_INLINE_RT_SHADOW
+#define LIL_INLINE_RT_SHADOW 0
+#endif
+
+// The inline ray query permutation serves the inline ray tracing backend and, under the shadow map
+// backend, views that trace the ray tracing scene for local lights without an engine shadow map.
+#if LIL_INLINE_RT_SHADOW
+#include "/Engine/Private/RayTracing/RayTracingCommon.ush"
+// Shadow rays see what the engine's own shadow rays see. UE 5.8 keeps thin geometry (hair) on a bit of its
+// own; UE 5.9 folds it into RAY_TRACING_MASK_SHADOW.
+#ifndef LIL_RAY_TRACING_MASK_SCENE_SHADOW
+#ifdef RAY_TRACING_MASK_THIN_SHADOW
+#define LIL_RAY_TRACING_MASK_SCENE_SHADOW (RAY_TRACING_MASK_SHADOW | RAY_TRACING_MASK_THIN_SHADOW)
+#else
+#define LIL_RAY_TRACING_MASK_SCENE_SHADOW RAY_TRACING_MASK_SHADOW
+#endif
+#endif
+RaytracingAccelerationStructure lilRayTracingScene;
+#endif
+
+Texture2D lilSceneColorTexture;
+Texture2D lilSceneShadowRawTexture;
+Texture2D lilSceneShadowFilteredTexture;
+// ShadowMap backend: the engine's spot shadow atlas and the one engine cube map local lights read.
+Texture2D lilSceneShadowEngineSpotTexture;
+TextureCube lilSceneShadowEngineCubeTexture;
+// A view runs one scene-shadow backend. The shadow map and the filtered ray traced backend
+// read the shadow textures and never run the screen-space trace, the only reader of scene
+// depth. Depth therefore takes the raw texture's slot under every other backend
+// (AddlilToonSceneShadowBindings) and keeps the SRV budget.
+#define lilSceneDepthTexture lilSceneShadowRawTexture
+SamplerState lilSceneColorSampler;
+// Both bindings use the same bilinear clamp state. Share one hardware slot so
+// the full material plus the shadow comparison sampler fits SM5's 16 samplers.
+#define lilSceneShadowSampler lilSceneColorSampler
+SamplerState lilSceneDepthSampler;
+float4 lilSceneColorUVFromSvPosition;
+float4 lilSceneDepthUVFromViewportUV;
+Texture2D lilMainTex;
+SamplerState lilMainTexSampler;
+// Share the material texture sampler in the base pass to stay under D3D12's 32-sampler shader limit.
+Texture2D lilMainGradationTex;
+SamplerState lilMainGradationTexSampler;
+Texture2D lilMainColorAdjustMask;
+// lilToonLite only (lil_common_frag_lite.ush), as in lilToon.
+Texture2D lilTriMask;
+Texture2D lilMain2ndTex;
+Texture2D lilMain3rdTex;
+SamplerState lilMain2ndTexSampler;
+SamplerState lilMain3rdTexSampler;
+Texture2D lilMain2ndBlendMask;
+Texture2D lilMain3rdBlendMask;
+Texture2D lilMain2ndDissolveMask;
+Texture2D lilMain2ndDissolveNoiseMask;
+Texture2D lilMain3rdDissolveMask;
+Texture2D lilMain3rdDissolveNoiseMask;
+Texture2D lilShadowStrengthMask;
+Texture2D lilShadowBlurMask;
+Texture2D lilShadowBorderMask;
+Texture2D lilShadowColorTex;
+Texture2D lilShadow2ndColorTex;
+Texture2D lilShadow3rdColorTex;
+Texture2D lilNormalMap;
+Texture2D lilNormalMap2nd;
+Texture2D lilNormalMap2ndScaleMask;
+Texture2D lilParallaxMap;
+Texture2D lilMatCapTex;
+SamplerState lilMatCapTexSampler;
+Texture2D lilMatCapBlendMask;
+Texture2D lilMatCapBumpMap;
+Texture2D lilMatCap2ndTex;
+// Both MatCaps use the same fixed trilinear-repeat state. Share a register so
+// RefractionBlur's fixed linear-repeat sampler fits the SM5 sampler budget.
+#define lilMatCap2ndTexSampler lilMatCapTexSampler
+Texture2D lilMatCap2ndBlendMask;
+Texture2D lilMatCap2ndBumpMap;
+Texture2D lilAnisotropyTangentMap;
+Texture2D lilAnisotropyScaleMask;
+Texture2D lilAnisotropyShiftNoiseMask;
+Texture2D lilRimColorTex;
+Texture2D lilRimShadeMask;
+Texture2D lilBacklightColorTex;
+Texture2D lilReflectionColorTex;
+TextureCube lilReflectionCubeTex;
+SamplerState lilReflectionCubeTexSampler;
+Texture2D lilSmoothnessTex;
+SamplerState lilRefractionBlurSmoothnessSampler;
+Texture2D lilMetallicGlossMap;
+Texture2D lilGlitterColorTex;
+Texture2D lilGlitterShapeTex;
+SamplerState lilGlitterShapeTexSampler;
+Texture2D lilFurNoiseMask;
+Texture2D lilFurMask;
+Texture2D lilFurLengthMask;
+Texture2D lilFurVectorTex;
+Texture2D lilDissolveMask;
+Texture2D lilDissolveNoiseMask;
+Texture2D lilAlphaMask;
+Texture2D lilDitherTex;
+SamplerState lilDitherTexSampler;
+Texture2D lilEmissionTex;
+SamplerState lilEmissionTexSampler;
+Texture2D lilEmissionBlendMask;
+Texture2D lilEmissionGradTex;
+Texture2D lilEmission2ndTex;
+SamplerState lilEmission2ndTexSampler;
+Texture2D lilEmission2ndBlendMask;
+Texture2D lilEmission2ndGradTex;
+Texture2D lilAudioLinkTexture;
+Texture2D lilAudioLinkMask;
+// A draw reads the local map or the AudioLink input, never both, so the local map
+// takes the input's slot (AddlilToonAudioLinkBindings) and keeps the SRV budget.
+#define lilAudioLinkLocalMap lilAudioLinkTexture
+SamplerState lilAudioLinkTextureSampler;
+SamplerState lilAudioLinkMaskSampler;
+SamplerState lilAudioLinkLocalMapSampler;
+
+// Masks intentionally share MainTex's sampler as in lilToon. Color layers,
+// emissions, matcaps, AudioLink, scene buffers, and the reflection cube keep
+// distinct samplers while remaining within D3D11's 16-register limit.
+#define lilMainColorAdjustMaskSampler lilMainTexSampler
+#define lilTriMaskSampler lilMainTexSampler
+#define lilMain2ndBlendMaskSampler lilMainTexSampler
+#define lilMain3rdBlendMaskSampler lilMainTexSampler
+#define lilMain2ndDissolveMaskSampler lilMainTexSampler
+#define lilMain2ndDissolveNoiseMaskSampler lilMainTexSampler
+#define lilMain3rdDissolveMaskSampler lilMainTexSampler
+#define lilMain3rdDissolveNoiseMaskSampler lilMainTexSampler
+#define lilShadowStrengthMaskSampler lilMainTexSampler
+#define lilShadowBlurMaskSampler lilMainTexSampler
+#define lilShadowBorderMaskSampler lilMainTexSampler
+#define lilShadowColorTexSampler lilMainTexSampler
+#define lilShadow2ndColorTexSampler lilMainTexSampler
+#define lilShadow3rdColorTexSampler lilMainTexSampler
+#define lilNormalMapSampler lilMainTexSampler
+#define lilNormalMap2ndSampler lilMainTexSampler
+#define lilNormalMap2ndScaleMaskSampler lilMainTexSampler
+#define lilParallaxMapSampler lilMainTexSampler
+#define lilMatCapBlendMaskSampler lilMainTexSampler
+#define lilMatCapBumpMapSampler lilMainTexSampler
+#define lilMatCap2ndBlendMaskSampler lilMainTexSampler
+#define lilMatCap2ndBumpMapSampler lilMainTexSampler
+#define lilAnisotropyTangentMapSampler lilMainTexSampler
+#define lilAnisotropyScaleMaskSampler lilMainTexSampler
+#define lilAnisotropyShiftNoiseMaskSampler lilMainTexSampler
+#define lilRimColorTexSampler lilMainTexSampler
+#define lilRimShadeMaskSampler lilMainTexSampler
+#define lilBacklightColorTexSampler lilMainTexSampler
+#define lilReflectionColorTexSampler lilMainTexSampler
+#define lilSmoothnessTexSampler lilMainTexSampler
+#define lilMetallicGlossMapSampler lilMainTexSampler
+#define lilGlitterColorTexSampler lilMainTexSampler
+#define lilFurNoiseMaskSampler lilMainTexSampler
+#define lilFurMaskSampler lilMainTexSampler
+#define lilFurLengthMaskSampler lilMainTexSampler
+#define lilFurVectorTexSampler lilMainTexSampler
+#define lilDissolveMaskSampler lilMainTexSampler
+#define lilDissolveNoiseMaskSampler lilMainTexSampler
+#define lilAlphaMaskSampler lilMainTexSampler
+#define lilEmissionBlendMaskSampler lilMainTexSampler
+#define lilEmissionGradTexSampler lilMainTexSampler
+#define lilEmission2ndBlendMaskSampler lilMainTexSampler
+#define lilEmission2ndGradTexSampler lilMainTexSampler
+// lilToon's inline lil_sampler_linear_repeat / lil_sampler_linear_clamp (bilinear, nearest mip).
+// Linear clamp reuses the scene-color sampler's fixed bilinear-clamp state. Linear repeat is UE's
+// global bilinear-wrap sampler (a static sampler on SM6); Refraction, which already fills the SM5
+// sampler budget, reuses its fixed linear-repeat blur sampler.
+#if LIL_REFRACTION || LIL_REFRACTION_BLUR2
+#define lilLinearRepeatSampler lilRefractionBlurSmoothnessSampler
+#else
+#define lilLinearRepeatSampler GlobalBilinearWrappedSampler
+#endif
+#define lilLinearClampSampler lilSceneColorSampler
+float4 lilMainLightColor;
+float4 lilMainDirectLightColor;
+float4 lilMainDirectSHLightColor;
+float4 lilMainIndirectLightColor;
+float4 lilMainLightDirectionAndCutoff;
+float4 lilGemSkyLightParameters;
+float4 lilGemSkyLightColor;
+float4 lilShadowMaskControls;
+float4 lilReflectionControls2;
+float4 lilFurControls3;
+float4 lilRenderStateControls2;
+float4 lilRenderStateControls3;
+float4 lilLightControls;
+float4 lilDebugControls;
+float4 lilSceneShadowControls;
+float4 lilSceneShadowBackendControls;
+float4 lilSceneShadowUVFromViewportUV;
+float4 lilPreControls;
+// lilToon origin: lil_common_input.hlsl optimized inputs; UE runtime equivalent for _Use* and LIL_FEATURE_*Tex gates.
+static const uint LIL_MATERIAL_FEATURE_SHADOW = 1u << 0;
+static const uint LIL_MATERIAL_FEATURE_SHADOW_STRENGTH_TEXTURE = 1u << 24;
+static const uint LIL_MATERIAL_FEATURE_SHADOW_BLUR_TEXTURE = 1u << 25;
+static const uint LIL_MATERIAL_FEATURE_SHADOW_BORDER_TEXTURE = 1u << 26;
+
+uint lilMaterialFeatureMask;
+float lilAlphaToCoverage;
+
+#include "/Plugin/lilToonUE/Private/lilToonMaterialUniform.ush"
+
+// Values below are graph/view/draw dependent and intentionally remain loose.
+#undef lilDebugControls
+#undef lilLightControls
+#undef lilMainLightDirectionAndCutoff
+#undef lilMainLightColor
+#undef lilMainDirectLightColor
+#undef lilMainDirectSHLightColor
+#undef lilMainIndirectLightColor
+#undef lilReflectionControls2
+#undef lilShadowMaskControls
+#undef lilPreControls
+#undef lilRenderStateControls2
+#undef lilRenderStateControls3
+#undef lilFurControls3
+#undef lilMaterialFeatureMask
+
+#define lilAdditionalLightCount lilToonAdditionalLights.Count
+#define lilAdditionalLightPositionAndType lilToonAdditionalLights.PositionAndType
+#define lilAdditionalLightColorAndInvRadius lilToonAdditionalLights.ColorAndInvRadius
+#define lilAdditionalLightDirectionAndCone lilToonAdditionalLights.DirectionAndCone
+#define lilAdditionalLightSpotAngles lilToonAdditionalLights.SpotAngles
+#define lilAdditionalLightChannelMask lilToonAdditionalLights.LightingChannelMask
+
+static const uint lilToonMaxAdditionalLights = 32u;
+
+bool Is_lilToon_CutoutBlendMode()
+{
+	return abs(lilRenderStateControls.x - 1.0f) < 0.5f ||
+		abs(lilRenderStateControls.x - 7.0f) < 0.5f;
+}
+
+bool Is_lilToon_TransparentBlendMode()
+{
+	return abs(lilRenderStateControls.x - 2.0f) < 0.5f ||
+		abs(lilRenderStateControls.x - 6.0f) < 0.5f;
+}
+
+bool Is_lilToon_RefractionBlendMode()
+{
+	return abs(lilRenderStateControls.x - 3.0f) < 0.5f ||
+		abs(lilRenderStateControls.x - 4.0f) < 0.5f;
+}
+
+bool Is_lilToon_RefractionBlurBlendMode()
+{
+	return abs(lilRenderStateControls.x - 4.0f) < 0.5f;
+}
+
+bool Is_lilToon_GemBlendMode()
+{
+	return abs(lilRenderStateControls.x - 5.0f) < 0.5f;
+}
+
+uint Get_lilToon_TransparentPassMode()
+{
+	return (uint)round(lilPreControls.w);
+}
+
+bool Is_lilToon_TransparentRenderBlendMode()
+{
+	return Is_lilToon_TransparentBlendMode() ||
+		Is_lilToon_RefractionBlendMode() ||
+		Is_lilToon_GemBlendMode();
+}
+
+// lilToon multiplies an effect by the surface alpha (its ApplyTransparency toggle)
+// only in Transparent shaders without refraction: LIL_RENDER == 2 && !LIL_REFRACTION.
+bool Is_lilToon_EffectAlphaApplied()
+{
+	return Is_lilToon_TransparentRenderBlendMode() && !Is_lilToon_RefractionBlendMode();
+}
+
+#endif // LIL_COMMON_INPUT_INCLUDED

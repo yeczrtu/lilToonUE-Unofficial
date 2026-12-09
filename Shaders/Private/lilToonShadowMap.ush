@@ -1,0 +1,1096 @@
+#ifndef LILTOON_SHADOW_MAP_INCLUDED
+#define LILTOON_SHADOW_MAP_INCLUDED
+// Backend 4 reuses the two existing shadow texture slots: CSM / local atlas.
+// Keeping the texture count fixed is required by the full material on D3D SM5/6.
+// Faces 0-3 are cascades and 12-19 characters, both in the directional atlas;
+// faces 4-11 are local lights. Keep in sync with lilToon::ShadowMap in lilToonShadowMap.h.
+#define LIL_SHADOW_CHARACTER_FACE 12u
+#define LIL_SHADOW_MAX_CHARACTERS 8u
+
+#ifndef LIL_INLINE_RT_SHADOW
+#define LIL_INLINE_RT_SHADOW 0
+#endif
+// The inline ray query permutation runs under the inline ray tracing backend and, under this one,
+// in views that trace the ray tracing scene for local lights without an engine shadow map.
+bool Is_lilToon_ShadowMapActive() { return abs(lilSceneShadowBackendControls.y - 4.0f) < 0.25f; }
+// MainControls.w: the main light's scene shadow is the engine's and the tiles sit in the local atlas.
+bool Is_lilToon_DirectionalShadowFace(uint Face) { return Face < 4u || (Face >= LIL_SHADOW_CHARACTER_FACE && lilShadowMap.MainControls.w < 0.5f); }
+
+// The engine's virtual shadow maps, looked up where the surface shades (lilToonEngineShadow.h).
+// The shaders that bind the engine's buffer set this where the platform has them.
+#ifndef LIL_ENGINE_VIRTUAL_SHADOW_MAP
+#define LIL_ENGINE_VIRTUAL_SHADOW_MAP 0
+#endif
+#if LIL_ENGINE_VIRTUAL_SHADOW_MAP
+#include "/Engine/Private/VirtualShadowMaps/VirtualShadowMapProjectionCommon.ush"
+// The engine's cube map shadow lookup. Its translucency helpers need a uniform buffer these passes
+// do not bind.
+#ifndef NO_TRANSLUCENCY_AVAILABLE
+#define NO_TRANSLUCENCY_AVAILABLE 1
+#endif
+#include "/Engine/Private/ShadowProjectionCommon.ush"
+
+// The lookup takes positions in the primary view's translated world.
+float3 Get_lilToon_EngineVirtualShadowPosition(float3 TranslatedWorldPosition)
+{
+    return TranslatedWorldPosition + DFFastLocalSubtractDemote(ResolvedView.PreViewTranslation, PrimaryView.PreViewTranslation);
+}
+
+// A missing page reads as lit, as the engine's own lookup does.
+float Get_lilToon_EngineVirtualShadowFactor(FVirtualShadowMapSampleResult Result)
+{
+    return Result.bValid ? Result.ShadowFactor : 1.0f;
+}
+#endif
+
+float3 Get_lilToon_ShadowMapPosition(float3 P)
+{
+    return P - DFFastToTranslatedWorld(MakeDFVector3(lilShadowMap.OriginHigh, lilShadowMap.OriginLow), ResolvedView.PreViewTranslation);
+}
+
+uint Get_lilToon_ShadowCascade(float Depth)
+{
+    uint Count = (uint)lilShadowMap.Controls.x;
+    uint I = 0;
+    [unroll] for (uint C = 0; C < 3; ++C) I += C + 1 < Count && Depth > lilShadowMap.Splits[C] ? 1u : 0u;
+    return I;
+}
+
+// Analytic integral of a width-three tent. Pair adjacent texels into a
+// bilinear comparison fetch, retaining subtexel motion with four fetches.
+float TentPrimitive_lilToon(float X)
+{
+    X = clamp(X, -1.5f, 1.5f);
+    return X < 0 ? 0.5f * (X + 1.5f) * (X + 1.5f) : 2.25f - 0.5f * (1.5f - X) * (1.5f - X);
+}
+float4 TentWeights_lilToon(float Offset)
+{
+    float4 W;
+    [unroll] for (uint I = 0; I < 4; ++I)
+    {
+        float A = (float)I - 2.0f - Offset;
+        W[I] = (TentPrimitive_lilToon(A + 1) - TentPrimitive_lilToon(A)) / 2.25f;
+    }
+    return W;
+}
+
+// Visibility of one face at tile-relative UV [0,1] and receiver depth (reversed Z).
+// Cleared texels hold 0, so they stay lit for every receiver depth.
+// The engine's cascades (MainControls.x) store the opposite: depth grows away from the
+// light and cleared texels hold 1, so the comparison is mirrored for them.
+float Compare_lilToon_ShadowAtlas(uint Face, float2 TileUV, float Depth)
+{
+    float4 Tile = lilShadowMap.Tiles[Face];
+    bool Directional = Is_lilToon_DirectionalShadowFace(Face);
+    bool Engine = Face < 4u && abs(lilShadowMap.MainControls.x - 1.0f) < 0.25f;
+    float2 InvSize = Directional ? lilShadowMap.AtlasInvSize.xy : lilShadowMap.AtlasInvSize.zw;
+    float2 UV = TileUV * Tile.xy + Tile.zw;
+    float2 MinUV = Tile.zw + InvSize * 0.5f;
+    float2 MaxUV = Tile.zw + Tile.xy - InvSize * 0.5f;
+    if (lilShadowMap.FaceControls[Face].y < 0.5f)
+    {
+        int2 Pixel = (int2)(clamp(UV,MinUV,MaxUV) / InvSize);
+        float Stored = Directional ? lilSceneShadowRawTexture.Load(int3(Pixel,0)).r : lilSceneShadowFilteredTexture.Load(int3(Pixel,0)).r;
+        return (Engine ? Depth <= Stored : Depth >= Stored) ? 1 : 0;
+    }
+    // Fetch combination of Unity's 3x3 tent PCF (UnityShadowLibrary.cginc, Unity built-in shaders, MIT).
+    float2 Center = floor(UV / InvSize + 0.5f);
+    float2 Offset = UV / InvSize - Center;
+    float4 U = TentWeights_lilToon(Offset.x), V = TentWeights_lilToon(Offset.y);
+    float2 UW = U.xz + U.yw, VW = V.xz + V.yw;
+    float2 UX = U.yw / max(UW,1.e-6f.xx) + float2(-1.5f,0.5f);
+    float2 VY = V.yw / max(VW,1.e-6f.xx) + float2(-1.5f,0.5f);
+    float Result = 0;
+    [unroll] for (uint Y = 0; Y < 2; ++Y) [unroll] for (uint X = 0; X < 2; ++X)
+    {
+        float2 Tap = clamp((Center + float2(UX[X],VY[Y])) * InvSize, MinUV, MaxUV);
+        float Sample = Directional ? lilSceneShadowRawTexture.SampleCmpLevelZero(lilShadowMap.ComparisonSampler, Tap, Depth) :
+            lilSceneShadowFilteredTexture.SampleCmpLevelZero(lilShadowMap.ComparisonSampler, Tap, Depth);
+        Result += (Engine ? Sample : 1.0f - Sample) * UW[X] * VW[Y];
+    }
+    return Result;
+}
+
+float Sample_lilToon_ShadowFace(uint Face, float3 P)
+{
+    float4 Clip = mul(float4(P,1), lilShadowMap.Matrices[Face]);
+    if (Clip.w <= 1.e-6f) return 1;
+    float3 NDC = Clip.xyz / Clip.w;
+    float2 UV = NDC.xy * float2(0.5f,-0.5f) + 0.5f;
+    if (any(UV < 0) || any(UV > 1) || NDC.z < 0 || NDC.z > 1) return 1;
+    return Compare_lilToon_ShadowAtlas(Face, UV, saturate(NDC.z + lilShadowMap.FaceControls[Face].x));
+}
+
+// Analytic integral of a width-five tent (support [-2.5, 2.5], area 6.25).
+float Tent5Primitive_lilToon(float X)
+{
+    X = clamp(X, -2.5f, 2.5f);
+    return X < 0.0f ? 0.5f * (X + 2.5f) * (X + 2.5f) : 6.25f - 0.5f * (2.5f - X) * (2.5f - X);
+}
+// Three bilinear comparison pairs covering six texels (9 fetches covering 36 texels in 2D).
+void Tent5Pairs_lilToon(float Offset, out float3 PairWeights, out float3 PairOffsets)
+{
+    float W[6];
+    [unroll] for (uint I = 0; I < 6; ++I)
+    {
+        float A = (float)I - 3.0f - Offset;
+        W[I] = (Tent5Primitive_lilToon(A + 1.0f) - Tent5Primitive_lilToon(A)) / 6.25f;
+    }
+    PairWeights = float3(W[0] + W[1], W[2] + W[3], W[4] + W[5]);
+    PairOffsets = float3(W[1], W[3], W[5]) / max(PairWeights, 1.e-6f.xxx) + float3(-2.5f, -0.5f, 1.5f);
+}
+
+// Camera-oriented geometric normal and light-safe outward bias direction shared across all shadow paths.
+// Never orients GeoN with ShadeN (transferred anime face normals can diverge >90 deg from the cheek),
+// and strips any component pointing away from the light so receivers never move deeper into shadow.
+float3 Compute_lilToon_ReceiverBiasDir(
+    float3 Normal,
+    float3 ViewDir,
+    float3 LightDir,
+    float3 dPdx,
+    float3 dPdy,
+    out float3 OutGeoN,
+    out bool bOutHaveGeoN,
+    out float OutSinSq)
+{
+    bool bHaveNormal = dot(Normal, Normal) > 1.e-6f;
+    float3 ShadeN = bHaveNormal ? normalize(Normal) : float3(0.0f, 0.0f, 0.0f);
+    OutGeoN = cross(dPdx, dPdy);
+    float GeoLenSq = dot(OutGeoN, OutGeoN);
+    bOutHaveGeoN = GeoLenSq > 1.e-10f;
+    if (bOutHaveGeoN)
+    {
+        OutGeoN *= rsqrt(GeoLenSq);
+        if (dot(OutGeoN, ViewDir) < 0.0f) OutGeoN = -OutGeoN;
+    }
+
+    float3 OutN = bHaveNormal ? ShadeN : (bOutHaveGeoN ? OutGeoN : LightDir);
+    OutSinSq = 0.0f;
+    if (bHaveNormal)
+    {
+        float NoL = dot(ShadeN, LightDir);
+        OutSinSq = saturate(1.0f - NoL * NoL);
+    }
+    if (bOutHaveGeoN)
+    {
+        float NoLGeo = dot(OutGeoN, LightDir);
+        OutSinSq = max(OutSinSq, saturate(1.0f - NoLGeo * NoLGeo));
+        if (bHaveNormal)
+        {
+            float3 SumN = ShadeN + OutGeoN;
+            if (dot(SumN, SumN) > 1.e-6f) OutN = normalize(SumN);
+        }
+    }
+    float OutNoL = dot(OutN, LightDir);
+    float3 SafeBiasDir = OutN - min(OutNoL, 0.0f) * LightDir;
+    float SafeLenSq = dot(SafeBiasDir, SafeBiasDir);
+    return SafeLenSq > 1.e-6f ? SafeBiasDir * rsqrt(SafeLenSq) : LightDir;
+}
+
+#if LIL_ENGINE_VIRTUAL_SHADOW_MAP
+// Blends camera-oriented geometric normal with smooth shading normal when consistent,
+// keeping the true geometric normal on transferred-normal anime faces.
+float3 Compute_lilToon_VSMSlopeNormal(float3 Normal, float3 GeoN, bool bHaveGeoN, float3 LightDir, out bool bOutHaveSlopeN)
+{
+    bool bHaveNormal = dot(Normal, Normal) > 1.e-6f;
+    bOutHaveSlopeN = bHaveGeoN || bHaveNormal;
+    if (!bOutHaveSlopeN) return LightDir;
+    float3 ShadeN = bHaveNormal ? normalize(Normal) : GeoN;
+    float3 SlopeN = bHaveGeoN ? GeoN : ShadeN;
+    if (bHaveGeoN && bHaveNormal)
+    {
+        float SmoothTrust = smoothstep(0.75f, 0.92f, dot(ShadeN, GeoN));
+        float3 BlendN = lerp(GeoN, ShadeN, SmoothTrust);
+        if (dot(BlendN, BlendN) > 1.e-6f) SlopeN = normalize(BlendN);
+    }
+    return SlopeN;
+}
+
+// World-space 4x4 tent filter in the plane perpendicular to LightDir, projected onto the
+// receiver's tangent plane (uphill toward the light only) and evaluated solely through UE's
+// top-level SampleVirtualShadowMapLocal / SampleVirtualShadowMapDirectional entry points.
+// Because every tap is offset in 3D world space rather than a single cube-face UV, point/rect
+// cube boundaries and page-mip transitions stay seamless without touching VSM internals.
+float Filter_lilToon_EngineVirtualShadow(
+    int VirtualShadowMapId,
+    bool bDirectional,
+    float3 VsmPos,
+    float RayStartDistance,
+    float3 LightDir,
+    float StepRadius,
+    float3 SafeBiasDir,
+    float SinSq,
+    float3 SlopeN,
+    bool bHaveSlopeN,
+    float RpdbWeight)
+{
+    bool bUseNormal = bHaveSlopeN && RpdbWeight > 0.0f;
+    float3 BiasedPos = (bDirectional && RayStartDistance > 0.0f)
+        ? VsmPos
+        : (VsmPos + SafeBiasDir * (StepRadius * 1.5f * SinSq));
+
+    float3 RefUp = abs(LightDir.z) < 0.99f ? float3(0.0f, 0.0f, 1.0f) : float3(0.0f, 1.0f, 0.0f);
+    float3 T = normalize(cross(LightDir, RefUp));
+    float3 B = cross(LightDir, T);
+
+    float NoL = bUseNormal ? dot(SlopeN, LightDir) : 0.0f;
+    bool bApplyPlaneProj = bUseNormal && !(bDirectional && RayStartDistance > 0.0f) && NoL > 0.05f;
+    float MaxPlaneZ = StepRadius * 6.0f;
+
+    static const float Offs[4] = { -1.5f, -0.5f, 0.5f, 1.5f };
+    static const float Wts[4]  = {  0.15f, 0.35f, 0.35f, 0.15f };
+
+    float Lit = 0.0f;
+    float WeightSum = 0.0f;
+    [loop] for (uint Tap = 0u; Tap < 16u; ++Tap)
+    {
+        uint X = Tap & 3u;
+        uint Y = Tap >> 2u;
+        float W = Wts[X] * Wts[Y];
+        float3 Offset2D = (T * Offs[X] + B * Offs[Y]) * StepRadius;
+        float PlaneZ = bApplyPlaneProj
+            ? clamp((-dot(Offset2D, SlopeN) / NoL) * RpdbWeight, 0.0f, MaxPlaneZ)
+            : 0.0f;
+        float3 TapPos = BiasedPos + Offset2D + LightDir * PlaneZ;
+        FVirtualShadowMapSampleResult R;
+        if (bDirectional)
+        {
+            R = SampleVirtualShadowMapDirectional(VirtualShadowMapId, TapPos, RayStartDistance, SlopeN, bUseNormal);
+        }
+        else
+        {
+            R = SampleVirtualShadowMapLocal(VirtualShadowMapId, TapPos, 0.0f, SlopeN, bUseNormal);
+        }
+        if (R.bValid)
+        {
+            Lit += R.ShadowFactor * W;
+            WeightSum += W;
+        }
+    }
+    if (WeightSum > 1.e-5f)
+    {
+        return Lit / WeightSum;
+    }
+    FVirtualShadowMapSampleResult Fallback;
+    if (bDirectional)
+    {
+        Fallback = SampleVirtualShadowMapDirectional(VirtualShadowMapId, VsmPos, RayStartDistance, SlopeN, bUseNormal);
+    }
+    else
+    {
+        Fallback = SampleVirtualShadowMapLocal(VirtualShadowMapId, VsmPos, 0.0f, SlopeN, bUseNormal);
+    }
+    return Get_lilToon_EngineVirtualShadowFactor(Fallback);
+}
+
+float Sample_lilToon_EngineVirtualShadowLocal(
+    int VirtualShadowMapId,
+    float3 TranslatedWorldPosition,
+    float3 LightDirectionWS,
+    float LightDistance,
+    float3 Normal,
+    float3 ViewDir,
+    float3 dPdx,
+    float3 dPdy)
+{
+    float3 VsmPos = Get_lilToon_EngineVirtualShadowPosition(TranslatedWorldPosition);
+    float3 LightDir = dot(LightDirectionWS, LightDirectionWS) > 1.e-6f
+        ? normalize(LightDirectionWS) : float3(0.0f, 0.0f, 1.0f);
+
+    float3 GeoN = 0.0f.xxx;
+    bool bHaveGeoN = false;
+    float SinSq = 0.0f;
+    float3 SafeBiasDir = Compute_lilToon_ReceiverBiasDir(Normal, ViewDir, LightDir, dPdx, dPdy, GeoN, bHaveGeoN, SinSq);
+    bool bHaveSlopeN = false;
+    float3 SlopeN = Compute_lilToon_VSMSlopeNormal(Normal, GeoN, bHaveGeoN, LightDir, bHaveSlopeN);
+    float RpdbWeight = bHaveGeoN ? smoothstep(-0.08f, 0.04f, dot(GeoN, LightDir)) : 1.0f;
+
+    if (lilShadowMap.EngineVirtual.z < 0.5f)
+    {
+        return Get_lilToon_EngineVirtualShadowFactor(SampleVirtualShadowMapLocal(
+            VirtualShadowMapId, VsmPos, 0.0f, SlopeN, bHaveSlopeN && RpdbWeight > 0.0f));
+    }
+
+    float StepRadius = max(max(LightDistance, 0.0f) * (2.0f / 2048.0f), length(ViewDir) * 0.0012f);
+    return Filter_lilToon_EngineVirtualShadow(
+        VirtualShadowMapId, false, VsmPos, 0.0f, LightDir, StepRadius,
+        SafeBiasDir, SinSq, SlopeN, bHaveSlopeN, RpdbWeight);
+}
+
+float Sample_lilToon_EngineVirtualShadowDirectional(
+    int VirtualShadowMapId,
+    float3 TranslatedWorldPosition,
+    float RayStartDistance,
+    float3 Normal,
+    float3 ViewDir,
+    float3 dPdx,
+    float3 dPdy)
+{
+    float3 VsmPos = Get_lilToon_EngineVirtualShadowPosition(TranslatedWorldPosition);
+    float3 LightDir = lilShadowMap.CharacterFar.xyz;
+    if (dot(LightDir, LightDir) > 1.e-6f) LightDir = normalize(LightDir);
+    else LightDir = float3(0.0f, 0.0f, 1.0f);
+
+    float3 GeoN = 0.0f.xxx;
+    bool bHaveGeoN = false;
+    float SinSq = 0.0f;
+    float3 SafeBiasDir = Compute_lilToon_ReceiverBiasDir(Normal, ViewDir, LightDir, dPdx, dPdy, GeoN, bHaveGeoN, SinSq);
+    bool bHaveSlopeN = false;
+    float3 SlopeN = Compute_lilToon_VSMSlopeNormal(Normal, GeoN, bHaveGeoN, LightDir, bHaveSlopeN);
+    float RpdbWeight = bHaveGeoN ? smoothstep(-0.08f, 0.04f, dot(GeoN, LightDir)) : 1.0f;
+
+    if (lilShadowMap.FaceControls[0].y < 0.5f && lilShadowMap.EngineVirtual.z < 0.5f)
+    {
+        return Get_lilToon_EngineVirtualShadowFactor(SampleVirtualShadowMapDirectional(
+            VirtualShadowMapId, VsmPos, max(RayStartDistance, 0.0f), SlopeN, bHaveSlopeN && RpdbWeight > 0.0f));
+    }
+
+    float StepRadius = max(length(ViewDir) * 0.0014f, 0.05f);
+    return Filter_lilToon_EngineVirtualShadow(
+        VirtualShadowMapId, true, VsmPos, max(RayStartDistance, 0.0f), LightDir, StepRadius,
+        SafeBiasDir, SinSq, SlopeN, bHaveSlopeN, RpdbWeight);
+}
+#endif
+
+// Analytic integral of a width-seven tent (support [-3.5, 3.5], area 12.25).
+// Pairs eight contributing texels into four bilinear comparison fetches per axis
+// (16 fetches covering 64 texels in 2D), suppressing shallow-angle sawtooth roping
+// even through sharp toon ShadowBorder ramps.
+float Tent7Primitive_lilToon(float X)
+{
+    X = clamp(X, -3.5f, 3.5f);
+    return X < 0.0f ? 0.5f * (X + 3.5f) * (X + 3.5f) : 12.25f - 0.5f * (3.5f - X) * (3.5f - X);
+}
+void Tent7Pairs_lilToon(float Offset, out float4 PairWeights, out float4 PairOffsets)
+{
+    float W[8];
+    [unroll] for (uint I = 0; I < 8; ++I)
+    {
+        float A = (float)I - 4.0f - Offset;
+        W[I] = (Tent7Primitive_lilToon(A + 1.0f) - Tent7Primitive_lilToon(A)) / 12.25f;
+    }
+    PairWeights = float4(W[0] + W[1], W[2] + W[3], W[4] + W[5], W[6] + W[7]);
+    PairOffsets = float4(W[1], W[3], W[5], W[7]) / max(PairWeights, 1.e-6f.xxxx) + float4(-3.5f, -1.5f, 0.5f, 2.5f);
+}
+
+// Receiver plane depth gradient d(Depth)/d(TexelUV) for an anisotropic orthographic character tile.
+// Uses uniform-control-flow geometric derivatives (so transferred/custom anime face normals
+// still match the actual triangle plane), falling back to Normal when derivatives degenerate.
+float2 Compute_lilToon_CharacterReceiverSlope(
+    float4x4 ShadowMatrix,
+    float2 TileTexels,
+    float3 Normal,
+    float3 ViewDir,
+    float3 dPdx,
+    float3 dPdy,
+    out float2 OutWorldTexelSize,
+    out float2 OutDepthPerTexel,
+    out float3 OutLightDir)
+{
+    float3 AxisX = float3(ShadowMatrix[0][0], ShadowMatrix[1][0], ShadowMatrix[2][0]);
+    float3 AxisY = float3(ShadowMatrix[0][1], ShadowMatrix[1][1], ShadowMatrix[2][1]);
+    float3 AxisZ = float3(ShadowMatrix[0][2], ShadowMatrix[1][2], ShadowMatrix[2][2]);
+    float InvWidthX = max(length(AxisX), 1.e-6f);
+    float InvWidthY = max(length(AxisY), 1.e-6f);
+    float InvDepthRange = max(length(AxisZ), 1.e-6f);
+    OutWorldTexelSize = 2.0f / max(float2(InvWidthX, InvWidthY) * TileTexels, 1.e-6f.xx);
+    OutDepthPerTexel = OutWorldTexelSize * InvDepthRange;
+    OutLightDir = AxisZ / InvDepthRange;
+
+    float2 ScaleXY = float2(0.5f, -0.5f) * TileTexels;
+    float3 dSdx = mul(float4(dPdx, 0.0f), ShadowMatrix).xyz;
+    float3 dSdy = mul(float4(dPdy, 0.0f), ShadowMatrix).xyz;
+    float3 dTdx = float3(dSdx.xy * ScaleXY, dSdx.z);
+    float3 dTdy = float3(dSdy.xy * ScaleXY, dSdy.z);
+    float Det = dTdx.x * dTdy.y - dTdx.y * dTdy.x;
+
+    // Orient geometric normal toward the camera (ViewDir), NEVER by ShadeN: transferred anime face
+    // normals can diverge >90 deg from the actual cheek polygon and would flip GeoN inside-out.
+    float RpdbWeight = 1.0f;
+    float3 GeoN = cross(dPdx, dPdy);
+    float GeoLenSq = dot(GeoN, GeoN);
+    bool bHaveNormal = dot(Normal, Normal) > 1.e-6f;
+    float3 ShadeN = bHaveNormal ? normalize(Normal) : float3(0.0f, 0.0f, 0.0f);
+    bool bHaveGeoN = GeoLenSq > 1.e-10f;
+    if (bHaveGeoN)
+    {
+        GeoN *= rsqrt(GeoLenSq);
+        if (dot(GeoN, ViewDir) < 0.0f) GeoN = -GeoN;
+        RpdbWeight = smoothstep(-0.08f, 0.04f, dot(GeoN, OutLightDir));
+    }
+    if (RpdbWeight <= 0.0f) return 0.0f.xx;
+
+    float2 GeoSlope = 0.0f.xx;
+    bool bHaveGeoSlope = false;
+    if (abs(Det) > 1.e-5f)
+    {
+        GeoSlope = float2(
+            dTdy.y * dTdx.z - dTdx.y * dTdy.z,
+            dTdx.x * dTdy.z - dTdy.x * dTdx.z) / Det;
+        bHaveGeoSlope = true;
+    }
+
+    float2 SmoothSlope = 0.0f.xx;
+    bool bHaveSmoothSlope = false;
+    if (bHaveNormal)
+    {
+        float NoX = dot(ShadeN, AxisX / InvWidthX);
+        float NoY = dot(ShadeN, AxisY / InvWidthY);
+        float NoL = dot(ShadeN, OutLightDir);
+        if (NoL > 0.03f)
+        {
+            SmoothSlope = float2(-NoX, NoY) * (OutDepthPerTexel / NoL);
+            bHaveSmoothSlope = true;
+        }
+    }
+
+    // Clamp each candidate before blending so grazing triangles do not skew the blend.
+    float2 MaxSlope = 8.0f * OutDepthPerTexel;
+    if (bHaveGeoSlope)
+    {
+        float GeoNorm = length(GeoSlope / max(MaxSlope, 1.e-6f.xx));
+        if (GeoNorm > 1.0f) GeoSlope /= GeoNorm;
+    }
+    if (bHaveSmoothSlope)
+    {
+        float SmoothNorm = length(SmoothSlope / max(MaxSlope, 1.e-6f.xx));
+        if (SmoothNorm > 1.0f) SmoothSlope /= SmoothNorm;
+    }
+
+    // On standard curved meshes (hair locks, collars, clothes, limbs) ShadeN matches GeoN, so using
+    // smooth interpolated ShadeN eliminates triangle-edge slope jumps. On transferred-normal anime
+    // faces where ShadeN diverges from GeoN, blend smoothly back to the actual geometric plane slope.
+    float2 Slope = 0.0f.xx;
+    if (bHaveGeoSlope && bHaveSmoothSlope)
+    {
+        float SmoothTrust = bHaveGeoN ? smoothstep(0.75f, 0.92f, dot(ShadeN, GeoN)) : 1.0f;
+        Slope = lerp(GeoSlope, SmoothSlope, SmoothTrust);
+    }
+    else if (bHaveGeoSlope) Slope = GeoSlope;
+    else if (bHaveSmoothSlope) Slope = SmoothSlope;
+    else return 0.0f.xx;
+
+    return Slope * RpdbWeight;
+}
+
+float Compare_lilToon_CharacterShadowAtlas(
+    uint Face,
+    float2 TileUV,
+    float Depth,
+    float2 TexelSlope,
+    float2 DepthPerTexel)
+{
+    float4 Tile = lilShadowMap.Tiles[Face];
+    bool Directional = Is_lilToon_DirectionalShadowFace(Face);
+    float2 InvSize = Directional ? lilShadowMap.AtlasInvSize.xy : lilShadowMap.AtlasInvSize.zw;
+    float2 UV = TileUV * Tile.xy + Tile.zw;
+    float2 MinUV = Tile.zw + InvSize * 0.5f;
+    float2 MaxUV = Tile.zw + Tile.xy - InvSize * 0.5f;
+    // Clamp per-tap RPDB offset to [0, MaxTapBias]: positive offsets follow the receiver plane
+    // toward the light to eliminate slope acne, while clamping >= 0 avoids concave crease acne
+    // and dark halos at silhouette quad boundaries.
+    float MaxTapBias = 18.0f * max(DepthPerTexel.x, DepthPerTexel.y);
+    if (lilShadowMap.FaceControls[Face].y < 0.5f)
+    {
+        float2 ClampedUV = clamp(UV, MinUV, MaxUV);
+        int2 Pixel = (int2)(ClampedUV / InvSize);
+        float2 DeltaTexel = (float2(Pixel) + 0.5f) - (UV / InvSize);
+        float TapDepth = saturate(Depth + clamp(dot(DeltaTexel, TexelSlope), 0.0f, MaxTapBias));
+        float Stored = Directional ? lilSceneShadowRawTexture.Load(int3(Pixel, 0)).r : lilSceneShadowFilteredTexture.Load(int3(Pixel, 0)).r;
+        return TapDepth >= Stored ? 1.0f : 0.0f;
+    }
+    float2 TexelPos = UV / InvSize;
+    float2 Center = floor(TexelPos + 0.5f);
+    float2 Offset = TexelPos - Center;
+    float4 UW, UX, VW, VY;
+    Tent7Pairs_lilToon(Offset.x, UW, UX);
+    Tent7Pairs_lilToon(Offset.y, VW, VY);
+    float Shadowed = 0.0f;
+    // Directional is uniform per view (MainControls.w); branching prevents fetching both atlases.
+    // Keep outer Y as [loop] so Base PS stays compact and compiles quickly under both FXC and DXC.
+    [branch] if (Directional)
+    {
+        [loop] for (uint Y = 0; Y < 4; ++Y)
+        {
+            [unroll] for (uint X = 0; X < 4; ++X)
+            {
+                float2 TapOffset = float2(UX[X], VY[Y]);
+                float2 Tap = clamp((Center + TapOffset) * InvSize, MinUV, MaxUV);
+                float2 DeltaTexel = TapOffset - Offset;
+                float TapDepth = saturate(Depth + clamp(dot(DeltaTexel, TexelSlope), 0.0f, MaxTapBias));
+                Shadowed += lilSceneShadowRawTexture.SampleCmpLevelZero(lilShadowMap.ComparisonSampler, Tap, TapDepth) * UW[X] * VW[Y];
+            }
+        }
+    }
+    else
+    {
+        [loop] for (uint Y = 0; Y < 4; ++Y)
+        {
+            [unroll] for (uint X = 0; X < 4; ++X)
+            {
+                float2 TapOffset = float2(UX[X], VY[Y]);
+                float2 Tap = clamp((Center + TapOffset) * InvSize, MinUV, MaxUV);
+                float2 DeltaTexel = TapOffset - Offset;
+                float TapDepth = saturate(Depth + clamp(dot(DeltaTexel, TexelSlope), 0.0f, MaxTapBias));
+                Shadowed += lilSceneShadowFilteredTexture.SampleCmpLevelZero(lilShadowMap.ComparisonSampler, Tap, TapDepth) * UW[X] * VW[Y];
+            }
+        }
+    }
+    return 1.0f - Shadowed;
+}
+
+// Character tiles are orthographic (w = 1). A receiver beyond a tile's far plane
+// clamps to depth 0, so a character shadows everything behind it along the light;
+// one nearer to the light than the near plane is in front of every caster.
+// Dynamic [loop] only: unrolling the tent PCF per tile explodes FXC compile time.
+float Evaluate_lilToon_CharacterShadowTile(uint Slot, float3 P, float3 Normal, float3 ViewDir, float3 dPdx, float3 dPdy, out bool Covered)
+{
+    uint Face = LIL_SHADOW_CHARACTER_FACE + Slot;
+    float4x4 ShadowMatrix = lilShadowMap.Matrices[Face];
+    float3 NDC = mul(float4(P, 1.0f), ShadowMatrix).xyz;
+    Covered = all(abs(NDC.xy) < 1.0f) && NDC.z <= 1.0f;
+    if (!Covered) return 1.0f;
+    float4 Tile = lilShadowMap.Tiles[Face];
+    float2 InvSize = Is_lilToon_DirectionalShadowFace(Face) ? lilShadowMap.AtlasInvSize.xy : lilShadowMap.AtlasInvSize.zw;
+    float2 TileTexels = Tile.xy / max(InvSize, 1.e-6f.xx);
+    float2 WorldTexelSize = 0.0f.xx;
+    float2 DepthPerTexel = 0.0f.xx;
+    float3 LightDir = float3(0.0f, 0.0f, 1.0f);
+    float2 TexelSlope = Compute_lilToon_CharacterReceiverSlope(
+        ShadowMatrix, TileTexels, Normal, ViewDir, dPdx, dPdy, WorldTexelSize, DepthPerTexel, LightDir);
+
+    // Receiver normal offset along the outward surface normal scaled by sin^2(theta):
+    // zero on light-facing surfaces (no detachment on close straps/bangs), while pushing
+    // curved hair locks and grazing transferred-normal cheeks cleanly outside their silhouette.
+    // Orient GeoN toward ViewDir (never ShadeN) and strip any component away from LightDir.
+    float3 SampleNDC = NDC;
+    if (dot(Normal, Normal) > 1.e-6f)
+    {
+        float3 ShadeN = normalize(Normal);
+        float3 OutN = ShadeN;
+        float NoL = dot(ShadeN, LightDir);
+        float SinSq = saturate(1.0f - NoL * NoL);
+        float3 GeoN = cross(dPdx, dPdy);
+        float GeoLenSq = dot(GeoN, GeoN);
+        if (GeoLenSq > 1.e-10f)
+        {
+            GeoN *= rsqrt(GeoLenSq);
+            if (dot(GeoN, ViewDir) < 0.0f) GeoN = -GeoN;
+            float NoLGeo = dot(GeoN, LightDir);
+            SinSq = max(SinSq, saturate(1.0f - NoLGeo * NoLGeo));
+            float3 SumN = ShadeN + GeoN;
+            if (dot(SumN, SumN) > 1.e-6f) OutN = normalize(SumN);
+        }
+        float OutNoL = dot(OutN, LightDir);
+        float3 SafeBiasDir = OutN - min(OutNoL, 0.0f) * LightDir;
+        float SafeLenSq = dot(SafeBiasDir, SafeBiasDir);
+        SafeBiasDir = SafeLenSq > 1.e-6f ? SafeBiasDir * rsqrt(SafeLenSq) : LightDir;
+
+        float MaxTexel = max(WorldTexelSize.x, WorldTexelSize.y);
+        float3 BiasedP = P + SafeBiasDir * (MaxTexel * 2.5f * SinSq);
+        SampleNDC = mul(float4(BiasedP, 1.0f), ShadowMatrix).xyz;
+    }
+
+    return Compare_lilToon_CharacterShadowAtlas(
+        Face,
+        SampleNDC.xy * float2(0.5f, -0.5f) + 0.5f,
+        saturate(SampleNDC.z + lilShadowMap.FaceControls[Face].x),
+        TexelSlope,
+        DepthPerTexel);
+}
+
+float Evaluate_lilToon_CharacterShadow(float3 P, float3 Normal, float3 ViewDir, float3 dPdx, float3 dPdy)
+{
+    float V = 1.0f;
+    uint Count = min((uint)lilShadowMap.CharacterControls.x, LIL_SHADOW_MAX_CHARACTERS);
+    [branch] if (Count > 0u)
+    {
+        [loop] for (uint I = 0; I < Count; ++I)
+        {
+            bool Covered;
+            float S = Evaluate_lilToon_CharacterShadowTile(I, P, Normal, ViewDir, dPdx, dPdy, Covered);
+            // z fades the tile out toward CharacterDistance, where the cascades take over again.
+            if (Covered)
+            {
+                V = min(V, lerp(1.0f, S, lilShadowMap.FaceControls[LIL_SHADOW_CHARACTER_FACE + I].z));
+                if (V <= 0.0f) break;
+            }
+        }
+    }
+    return V;
+}
+
+// The engine's shadow map is coarser than a character tile. For a point inside the bounding
+// sphere of a character that owns a tile, the engine's shadow is taken from where the light
+// leaves the sphere: the tile draws everything nearer, the engine everything beyond.
+float Get_lilToon_CharacterExit(float3 P)
+{
+    float Skip = lilShadowMap.CharacterFar.w;
+    if (Skip <= 0) return 0;
+    float T = 0;
+    uint Count = min((uint)lilShadowMap.CharacterControls.x, LIL_SHADOW_MAX_CHARACTERS);
+    [loop] for (uint I = 0; I < Count; ++I)
+    {
+        float4 Sphere = lilShadowMap.CharacterSpheres[I];
+        float3 D = P - Sphere.xyz;
+        float B = dot(D, lilShadowMap.CharacterFar.xyz);
+        float C = dot(D, D) - Sphere.w * Sphere.w;
+        if (C < 0) T = max(T, (sqrt(B * B - C) - B) * lilShadowMap.FaceControls[LIL_SHADOW_CHARACTER_FACE + I].z);
+    }
+    return T * Skip;
+}
+
+// Visibility from the cascade faces (lilToon's own or the engine's) at P, relative to Origin.
+float Evaluate_lilToon_ShadowCascades(float3 P, out bool Shadowed)
+{
+    float Depth = dot(P, lilShadowMap.CameraForward);
+    Shadowed = false;
+    float V = 1;
+    // MainControls: the cascades' own distance and blend band (the engine's differ from the local atlas's).
+    float Distance = lilShadowMap.MainControls.y;
+    float BlendBand = lilShadowMap.MainControls.z;
+    if (Depth >= 0 && Depth < Distance)
+    {
+        uint Cascade = Get_lilToon_ShadowCascade(Depth);
+        float3 Far = P;
+        if (lilShadowMap.MainControls.x > 0.5f) Far += lilShadowMap.CharacterFar.xyz * Get_lilToon_CharacterExit(P);
+        V = Sample_lilToon_ShadowFace(Cascade, Far);
+        if (Cascade + 1 < (uint)lilShadowMap.Controls.x)
+        {
+            float Start = Cascade > 0 ? lilShadowMap.Splits[Cascade-1] : 0;
+            float End = lilShadowMap.Splits[Cascade];
+            float Blend = saturate((Depth - lerp(End,Start,BlendBand)) / max((End-Start)*BlendBand,0.001f));
+            if (Blend > 0) V = lerp(V, Sample_lilToon_ShadowFace(Cascade+1,Far), Blend);
+        }
+        V = lerp(V,1,saturate((Depth/Distance - 0.9f)*10));
+        Shadowed = true;
+    }
+    return V;
+}
+
+// Normal: the receiver's normal for the engine's slope bias, or zero where there is none.
+float Evaluate_lilToon_ShadowMapMainUnmasked(float3 Position, float Strength, float3 Normal)
+{
+#if PIXELSHADER
+    // Evaluate position derivatives before any per-pixel early return so quad lanes stay uniform.
+    float3 dPdx = ddx(Position);
+    float3 dPdy = ddy(Position);
+#else
+    float3 dPdx = 0.0f.xxx;
+    float3 dPdy = 0.0f.xxx;
+#endif
+    bool EngineVirtual = lilShadowMap.MainControls.x > 1.5f;
+    if (Strength <= 0 || (lilShadowMap.Controls.x < 1 && !EngineVirtual)) return 1;
+    float3 P = Get_lilToon_ShadowMapPosition(Position);
+    float3 ViewDir = ResolvedView.TranslatedWorldCameraOrigin - Position;
+    // Evaluate character tiles first: when a tile already puts the pixel in full shadow (0),
+    // min(V, Character) is 0 regardless of the engine VSM / cascade lookup, skipping up to 36 VSM fetches.
+    float Character = Evaluate_lilToon_CharacterShadow(P, Normal, ViewDir, dPdx, dPdy);
+    if (Character <= 0.0f)
+    {
+        return lerp(1.0f, 0.0f, saturate(Strength * lilShadowMap.FaceControls[0].z));
+    }
+    bool Shadowed = false;
+    float V = 1;
+#if LIL_ENGINE_VIRTUAL_SHADOW_MAP
+    // The engine's clipmap holds every caster of the light. Inside a character's tile sphere
+    // the lookup starts where the light's ray leaves the sphere: the tile holds what is inside.
+    if (EngineVirtual)
+    {
+        V = Sample_lilToon_EngineVirtualShadowDirectional((int)lilShadowMap.EngineVirtual.x,
+            Position, Get_lilToon_CharacterExit(P), Normal, ViewDir, dPdx, dPdy);
+        Shadowed = true;
+    }
+    else
+#endif
+    V = Evaluate_lilToon_ShadowCascades(P, Shadowed);
+    // Cascades hold no caster of a character that owns a tile: combine with min, as UE
+    // does for per-object shadows. Every main-light face shares the light's strength.
+    if (Character < 1) { V = min(V, Character); Shadowed = true; }
+    if (!Shadowed) return 1;
+    return lerp(1,V,saturate(Strength*lilShadowMap.FaceControls[0].z));
+}
+
+float Evaluate_lilToon_ShadowMapMain(float3 Position, float Receive, float3 Normal)
+{
+    if (!Is_lilToon_ShadowMapActive()) return 1;
+    if (((uint)lilSceneShadowBackendControls.z & (uint)lilShadowMap.FaceControls[0].w) == 0) return 1;
+    return Evaluate_lilToon_ShadowMapMainUnmasked(Position, lilSceneShadowControls.x * Receive, Normal);
+}
+
+uint Get_lilToon_CubeFace(float3 D)
+{
+    float3 A=abs(D);
+    return A.x>=A.y && A.x>=A.z ? (D.x>=0?0u:1u) : A.y>=A.z ? (D.y>=0?2u:3u) : (D.z>=0?4u:5u);
+}
+// Perspective local face lookup (Spot and Point/Rect cube faces) with smooth receiver normal offset,
+// exact perspective RPDB (via quotient rule blended with smooth ShadeN), and 7x7 Tent PCF.
+// Each face over-renders by 4 guard texels past its cone/cube boundary so filtering stays seamless
+// inside one face without per-tap cube-face branching or FXC inlining blowup.
+float Evaluate_lilToon_LocalShadowFace(
+    uint Face,
+    float3 P,
+    float3 LightPos,
+    float TexelPerDist,
+    float3 Normal,
+    float3 ViewDir,
+    float3 dPdx,
+    float3 dPdy)
+{
+    float3 Delta = P - LightPos;
+    float Dist = max(length(Delta), 1.e-4f);
+    float3 LightDir = -Delta / Dist;
+
+    float3 GeoN = 0.0f.xxx;
+    bool bHaveGeoN = false;
+    float SinSq = 0.0f;
+    float3 SafeBiasDir = Compute_lilToon_ReceiverBiasDir(Normal, ViewDir, LightDir, dPdx, dPdy, GeoN, bHaveGeoN, SinSq);
+
+    float WorldTexel = Dist * TexelPerDist;
+    float3 BiasedP = P + SafeBiasDir * (WorldTexel * 2.0f * SinSq);
+
+    float4x4 ShadowMatrix = lilShadowMap.Matrices[Face];
+    float4 Clip = mul(float4(BiasedP, 1.0f), ShadowMatrix);
+    if (Clip.w <= 1.e-6f) return 1.0f;
+    float InvW = rcp(Clip.w);
+    float3 NDC = Clip.xyz * InvW;
+    float2 TileUV = NDC.xy * float2(0.5f, -0.5f) + 0.5f;
+    if (any(TileUV < 0.0f) || any(TileUV > 1.0f) || NDC.z < 0.0f || NDC.z > 1.0f) return 1.0f;
+
+    float4 Tile = lilShadowMap.Tiles[Face];
+    float2 InvSize = lilShadowMap.AtlasInvSize.zw;
+    float2 TileTexels = Tile.xy / max(InvSize, 1.e-6f.xx);
+    float2 UV = TileUV * Tile.xy + Tile.zw;
+    float2 MinUV = Tile.zw + InvSize * 0.5f;
+    float2 MaxUV = Tile.zw + Tile.xy - InvSize * 0.5f;
+    float Depth = saturate(NDC.z + lilShadowMap.FaceControls[Face].x);
+
+    // Compute exact perspective receiver plane depth gradient d(NDC.z)/d(Texel) using quotient rule.
+    float2 TexelSlope = 0.0f.xx;
+    float DepthPerTexel = abs(ShadowMatrix[3][2]) * InvW * InvW * WorldTexel;
+    // Fallback scale when ShadowMatrix[3][2] (Near*Far/(Far-Near) in reversed-Z perspective) is small.
+    DepthPerTexel = max(DepthPerTexel, 1.e-6f);
+    float RpdbWeight = bHaveGeoN ? smoothstep(-0.08f, 0.04f, dot(GeoN, LightDir)) : 1.0f;
+    if (RpdbWeight > 0.0f)
+    {
+        float4 dCdx = mul(float4(dPdx, 0.0f), ShadowMatrix);
+        float4 dCdy = mul(float4(dPdy, 0.0f), ShadowMatrix);
+        float3 dNdx = (dCdx.xyz - NDC * dCdx.w) * InvW;
+        float3 dNdy = (dCdy.xyz - NDC * dCdy.w) * InvW;
+        float2 ScaleXY = float2(0.5f, -0.5f) * TileTexels;
+        float3 dTdx = float3(dNdx.xy * ScaleXY, dNdx.z);
+        float3 dTdy = float3(dNdy.xy * ScaleXY, dNdy.z);
+        float Det = dTdx.x * dTdy.y - dTdx.y * dTdy.x;
+
+        float2 GeoSlope = 0.0f.xx;
+        bool bHaveGeoSlope = false;
+        if (abs(Det) > 1.e-5f)
+        {
+            GeoSlope = float2(
+                dTdy.y * dTdx.z - dTdx.y * dTdy.z,
+                dTdx.x * dTdy.z - dTdy.x * dTdx.z) / Det;
+            bHaveGeoSlope = true;
+        }
+
+        // Smooth normal plane gradient in perspective face space (eliminates triangle-edge steps on curved clothes/hair).
+        float2 SmoothSlope = 0.0f.xx;
+        bool bHaveSmoothSlope = false;
+        bool bHaveNormal = dot(Normal, Normal) > 1.e-6f;
+        if (bHaveNormal)
+        {
+            float3 ShadeN = normalize(Normal);
+            float3 AxisX = normalize(float3(ShadowMatrix[0][0], ShadowMatrix[1][0], ShadowMatrix[2][0]));
+            float3 AxisY = normalize(float3(ShadowMatrix[0][1], ShadowMatrix[1][1], ShadowMatrix[2][1]));
+            float3 AxisW = normalize(float3(ShadowMatrix[0][3], ShadowMatrix[1][3], ShadowMatrix[2][3]));
+            float NoW = dot(ShadeN, AxisW);
+            // AxisW points away from the light (view +Z); light-facing surfaces have NoW < 0.
+            if (NoW < -0.03f)
+            {
+                float NoX = dot(ShadeN, AxisX);
+                float NoY = dot(ShadeN, AxisY);
+                // d(NDC.z)/d(ViewZ) = -ShadowMatrix[3][2] / ViewZ^2 = -DepthPerTexel / WorldTexel.
+                SmoothSlope = float2(-NoX, NoY) * (DepthPerTexel / (-NoW));
+                bHaveSmoothSlope = true;
+            }
+        }
+
+        float MaxSlope = 8.0f * DepthPerTexel;
+        if (bHaveGeoSlope)
+        {
+            float GLen = length(GeoSlope);
+            if (GLen > MaxSlope) GeoSlope *= MaxSlope / GLen;
+        }
+        if (bHaveSmoothSlope)
+        {
+            float SLen = length(SmoothSlope);
+            if (SLen > MaxSlope) SmoothSlope *= MaxSlope / SLen;
+        }
+
+        if (bHaveGeoSlope && bHaveSmoothSlope)
+        {
+            float SmoothTrust = bHaveGeoN ? smoothstep(0.75f, 0.92f, dot(normalize(Normal), GeoN)) : 1.0f;
+            TexelSlope = lerp(GeoSlope, SmoothSlope, SmoothTrust) * RpdbWeight;
+        }
+        else if (bHaveGeoSlope) TexelSlope = GeoSlope * RpdbWeight;
+        else if (bHaveSmoothSlope) TexelSlope = SmoothSlope * RpdbWeight;
+    }
+
+    float MaxTapBias = 18.0f * DepthPerTexel;
+    if (lilShadowMap.FaceControls[Face].y < 0.5f)
+    {
+        float2 ClampedUV = clamp(UV, MinUV, MaxUV);
+        int2 Pixel = (int2)(ClampedUV / InvSize);
+        float2 DeltaTexel = (float2(Pixel) + 0.5f) - (UV / InvSize);
+        float TapDepth = saturate(Depth + clamp(dot(DeltaTexel, TexelSlope), 0.0f, MaxTapBias));
+        return TapDepth >= lilSceneShadowFilteredTexture.Load(int3(Pixel, 0)).r ? 1.0f : 0.0f;
+    }
+
+    float2 TexelPos = UV / InvSize;
+    float2 Center = floor(TexelPos + 0.5f);
+    float2 Offset = TexelPos - Center;
+    float4 UW, UX, VW, VY;
+    Tent7Pairs_lilToon(Offset.x, UW, UX);
+    Tent7Pairs_lilToon(Offset.y, VW, VY);
+    float Shadowed = 0.0f;
+    [loop] for (uint Y = 0; Y < 4; ++Y)
+    {
+        [unroll] for (uint X = 0; X < 4; ++X)
+        {
+            float2 TapOffset = float2(UX[X], VY[Y]);
+            float2 Tap = clamp((Center + TapOffset) * InvSize, MinUV, MaxUV);
+            float2 DeltaTexel = TapOffset - Offset;
+            float TapDepth = saturate(Depth + clamp(dot(DeltaTexel, TexelSlope), 0.0f, MaxTapBias));
+            Shadowed += lilSceneShadowFilteredTexture.SampleCmpLevelZero(lilShadowMap.ComparisonSampler, Tap, TapDepth) * UW[X] * VW[Y];
+        }
+    }
+    return 1.0f - Shadowed;
+}
+
+// A spot light's region of the engine's shadow depth atlas. The stored depth grows away from the
+// light over the caster range and is cleared to 1; the caster bias is in it. A receiver is lit
+// where it is nearer than what is stored. Upgraded to 5x5 Tent PCF + RPDB + smooth normal offset.
+float Sample_lilToon_EngineSpotShadow(uint Slot, float3 P, float3 Normal, float3 ViewDir, float3 dPdx, float3 dPdy)
+{
+    float4x4 SpotMatrix = lilShadowMap.EngineSpotMatrices[Slot];
+    float4 Tile = lilShadowMap.EngineSpotTiles[Slot];
+    float4 Controls = lilShadowMap.EngineSpotControls[Slot];
+    float2 InvSize = Controls.zw;
+
+    // Derive approximate light direction (toward spot light) from perspective W axis (-AxisW).
+    float3 AxisW = float3(SpotMatrix[0][3], SpotMatrix[1][3], SpotMatrix[2][3]);
+    float InvLenW = rsqrt(max(dot(AxisW, AxisW), 1.e-10f));
+    float3 LightDir = -AxisW * InvLenW;
+
+    float3 GeoN = 0.0f.xxx;
+    bool bHaveGeoN = false;
+    float SinSq = 0.0f;
+    float3 SafeBiasDir = Compute_lilToon_ReceiverBiasDir(Normal, ViewDir, LightDir, dPdx, dPdy, GeoN, bHaveGeoN, SinSq);
+
+    float4 RawClip = mul(float4(P, 1.0f), SpotMatrix);
+    if (RawClip.w <= 1.e-6f) return 1.0f;
+    float2 TileTexels = Tile.xy / max(InvSize, 1.e-6f.xx);
+    float3 AxisX = float3(SpotMatrix[0][0], SpotMatrix[1][0], SpotMatrix[2][0]);
+    float WorldTexel = (2.0f * RawClip.w) / max(length(AxisX) * TileTexels.x, 1.e-4f);
+    float3 BiasedP = P + SafeBiasDir * (WorldTexel * 2.0f * SinSq);
+
+    float4 Clip = mul(float4(BiasedP, 1.0f), SpotMatrix);
+    if (Clip.w <= 1.e-6f) return 1.0f;
+    float InvW = rcp(Clip.w);
+    float2 NDC = Clip.xy * InvW;
+    if (any(abs(NDC) > 1.0f)) return 1.0f;
+    float2 UV = (NDC * float2(0.5f, -0.5f) + 0.5f) * Tile.xy + Tile.zw;
+    float Depth = saturate(1.0f - Clip.z * Controls.x) - Controls.y;
+
+    if (InvSize.x <= 0.0f || InvSize.y <= 0.0f || lilShadowMap.EngineVirtual.z < 0.5f)
+    {
+        return lilSceneShadowEngineSpotTexture.SampleCmpLevelZero(lilShadowMap.ComparisonSampler, UV, Depth);
+    }
+
+    float2 MinUV = Tile.zw + InvSize * 0.5f;
+    float2 MaxUV = Tile.zw + Tile.xy - InvSize * 0.5f;
+
+    // Non-reversed depth grows away from the light: uphill taps have SMALLER depth (negative slope).
+    float2 DepthSlope = 0.0f.xx;
+    float DepthPerTexel = max(Controls.x * WorldTexel, 1.e-6f);
+    float RpdbWeight = bHaveGeoN ? smoothstep(-0.08f, 0.04f, dot(GeoN, LightDir)) : 1.0f;
+    if (RpdbWeight > 0.0f)
+    {
+        float4 dCdx = mul(float4(dPdx, 0.0f), SpotMatrix);
+        float4 dCdy = mul(float4(dPdy, 0.0f), SpotMatrix);
+        float2 dNdx = (dCdx.xy - NDC * dCdx.w) * InvW;
+        float2 dNdy = (dCdy.xy - NDC * dCdy.w) * InvW;
+        float2 ScaleXY = float2(0.5f, -0.5f) * TileTexels;
+        float3 dTdx = float3(dNdx * ScaleXY, -dCdx.z * Controls.x);
+        float3 dTdy = float3(dNdy * ScaleXY, -dCdy.z * Controls.x);
+        float Det = dTdx.x * dTdy.y - dTdx.y * dTdy.x;
+        if (abs(Det) > 1.e-5f)
+        {
+            DepthSlope = float2(
+                dTdy.y * dTdx.z - dTdx.y * dTdy.z,
+                dTdx.x * dTdy.z - dTdy.x * dTdx.z) / Det;
+            float MaxSlope = 8.0f * DepthPerTexel;
+            float SLen = length(DepthSlope);
+            if (SLen > MaxSlope) DepthSlope *= MaxSlope / SLen;
+            DepthSlope *= RpdbWeight;
+        }
+    }
+
+    float MaxTapBias = 16.0f * DepthPerTexel;
+    float2 TexelPos = UV / InvSize;
+    float2 Center = floor(TexelPos + 0.5f);
+    float2 Offset = TexelPos - Center;
+    float3 UW, UX, VW, VY;
+    Tent5Pairs_lilToon(Offset.x, UW, UX);
+    Tent5Pairs_lilToon(Offset.y, VW, VY);
+    float Lit = 0.0f;
+    [loop] for (uint Y = 0; Y < 3; ++Y)
+    {
+        [unroll] for (uint X = 0; X < 3; ++X)
+        {
+            float2 TapOffset = float2(UX[X], VY[Y]);
+            float2 Tap = clamp((Center + TapOffset) * InvSize, MinUV, MaxUV);
+            float2 DeltaTexel = TapOffset - Offset;
+            float TapDepth = saturate(Depth + clamp(dot(DeltaTexel, DepthSlope), -MaxTapBias, 0.0f));
+            Lit += lilSceneShadowEngineSpotTexture.SampleCmpLevelZero(lilShadowMap.ComparisonSampler, Tap, TapDepth) * UW[X] * VW[Y];
+        }
+    }
+    return Lit;
+}
+
+// A point or rect light's cube map from the engine, read with the engine's own lookup plus
+// smooth receiver normal offset to suppress grazing self-shadow acne on curved clothing/hair.
+float Sample_lilToon_EngineCubeShadow(float3 P, float3 Normal, float3 ViewDir, float3 dPdx, float3 dPdy)
+{
+    float3 Delta = P - lilShadowMap.EngineCube.xyz;
+    float Dist = max(length(Delta), 1.e-4f);
+    float3 LightDir = -Delta / Dist;
+    float3 GeoN = 0.0f.xxx;
+    bool bHaveGeoN = false;
+    float SinSq = 0.0f;
+    float3 SafeBiasDir = Compute_lilToon_ReceiverBiasDir(Normal, ViewDir, LightDir, dPdx, dPdy, GeoN, bHaveGeoN, SinSq);
+    float4 Controls = lilShadowMap.EngineCubeControls;
+    float WorldTexel = 2.0f * Dist * Controls.w;
+    float3 BiasedP = P + SafeBiasDir * (WorldTexel * 2.0f * SinSq);
+
+    float4x4 Faces[6] = lilShadowMap.EngineCubeMatrices;
+    return CubemapHardwarePCF(lilSceneShadowEngineCubeTexture, lilShadowMap.ComparisonSampler, Faces, Controls.w,
+        BiasedP, lilShadowMap.EngineCube.xyz, lilShadowMap.EngineCube.w, Controls.x, Controls.y, Controls.z);
+}
+
+// Source 4: a local light MegaLights ray traces. The engine renders no shadow map for it, so the
+// caller traces the ray tracing scene (inline ray query permutations only) and scales the result by
+// the returned strength. Zero: not such a light, or one that does not light this primitive's channels.
+float Get_lilToon_ShadowMapRayTracedStrength(uint AdditionalIndex)
+{
+    if (!Is_lilToon_ShadowMapActive() || AdditionalIndex>=32u) return 0;
+    float4 Engine=lilShadowMap.EngineLocalLights[AdditionalIndex];
+    if ((uint)(Engine.w+0.5f)!=4u || ((uint)lilSceneShadowBackendControls.z & (uint)Engine.z)==0) return 0;
+    return saturate(Engine.y);
+}
+
+float Evaluate_lilToon_ShadowMapLocal(
+    float3 Position,
+    uint AdditionalIndex,
+    float3 Normal,
+    float3 LightDirectionWS,
+    float LightDistance)
+{
+#if PIXELSHADER
+    // Evaluate position derivatives in uniform control flow before per-pixel branches.
+    float3 dPdx = ddx(Position);
+    float3 dPdy = ddy(Position);
+#else
+    float3 dPdx = 0.0f.xxx;
+    float3 dPdy = 0.0f.xxx;
+#endif
+    if (!Is_lilToon_ShadowMapActive() || lilSceneShadowControls.x <= 0) return 1;
+    if (AdditionalIndex>=32u) return 1;
+    float3 ViewDir = ResolvedView.TranslatedWorldCameraOrigin - Position;
+    // A light the engine rendered a shadow for has no faces of its own.
+    float4 Engine=lilShadowMap.EngineLocalLights[AdditionalIndex];
+    uint EngineKind=(uint)(Engine.w+0.5f);
+    if (EngineKind!=0u)
+    {
+        if (((uint)lilSceneShadowBackendControls.z & (uint)Engine.z)==0) return 1;
+        float V=1;
+#if LIL_ENGINE_VIRTUAL_SHADOW_MAP
+        if (EngineKind==1u) V=Sample_lilToon_EngineVirtualShadowLocal((int)Engine.x, Position, LightDirectionWS, LightDistance, Normal, ViewDir, dPdx, dPdy);
+#endif
+        if (EngineKind==2u) V=Sample_lilToon_EngineSpotShadow((uint)Engine.x, Get_lilToon_ShadowMapPosition(Position), Normal, ViewDir, dPdx, dPdy);
+        if (EngineKind==3u) V=Sample_lilToon_EngineCubeShadow(Get_lilToon_ShadowMapPosition(Position), Normal, ViewDir, dPdx, dPdy);
+        return lerp(1,V,saturate(lilSceneShadowControls.x*Engine.y));
+    }
+    float3 P = Get_lilToon_ShadowMapPosition(Position);
+    uint Slot=(uint)lilShadowMap.LocalIndices[AdditionalIndex/4u][AdditionalIndex%4u];
+    if (Slot==0u || Slot>(uint)lilShadowMap.Controls.y) return 1;
+    uint I=Slot-1u;
+    {
+        float4 Light=lilShadowMap.LocalLights[I];
+        uint Face=(uint)Light.y;
+        if (((uint)lilSceneShadowBackendControls.z & (uint)lilShadowMap.FaceControls[Face].w)==0) return 1;
+        float4 LightPosAndScale = lilShadowMap.LocalPositions[I];
+        float3 Delta = P - LightPosAndScale.xyz;
+        if (Light.z >= 2.0f && length(Delta) < Light.w) return 1;
+        uint ActiveFace = Light.z < 2.0f ? Face : (Face + Get_lilToon_CubeFace(Delta));
+        float V = Evaluate_lilToon_LocalShadowFace(ActiveFace, P, LightPosAndScale.xyz, LightPosAndScale.w, Normal, ViewDir, dPdx, dPdy);
+        float Fade=saturate((length(P)/lilShadowMap.Controls.z-0.9f)*10);
+        return lerp(1,lerp(V,1,Fade),saturate(lilSceneShadowControls.x*lilShadowMap.FaceControls[Face].z));
+    }
+    return 1;
+}
+float3 Get_lilToon_ShadowMapDebug(float3 Position, float2 ScreenUV)
+{
+    uint Mode=lilShadowMap.DebugMode;
+    if (Mode==1u)
+    {
+        float Depth=dot(Get_lilToon_ShadowMapPosition(Position),lilShadowMap.CameraForward);
+        if (lilShadowMap.Controls.x<1 || Depth<0 || Depth>lilShadowMap.MainControls.y) return 0;
+        uint C=Get_lilToon_ShadowCascade(Depth);
+        return C==0u?float3(1,0,0):C==1u?float3(0,1,0):C==2u?float3(0,0,1):float3(1,1,0);
+    }
+    if (Mode==2u) return lilShadowMap.Controls.x>0 ? lilSceneShadowRawTexture.Load(int3(saturate(ScreenUV)*(1/lilShadowMap.AtlasInvSize.xy-1),0)).rrr : 0;
+    if (Mode==3u) return lilShadowMap.Controls.y>0 ? lilSceneShadowFilteredTexture.Load(int3(saturate(ScreenUV)*(1/lilShadowMap.AtlasInvSize.zw-1),0)).rrr : 0;
+    if (Mode==5u)
+    {
+        static const float3 SlotColors[8] = {float3(1,0,0),float3(0,1,0),float3(0,0,1),float3(1,1,0),
+            float3(1,0,1),float3(0,1,1),float3(1,0.5f,0),float3(0.5f,0,1)};
+#if PIXELSHADER
+        float3 dPdx = ddx(Position);
+        float3 dPdy = ddy(Position);
+#else
+        float3 dPdx = 0.0f.xxx;
+        float3 dPdy = 0.0f.xxx;
+#endif
+        float3 P=Get_lilToon_ShadowMapPosition(Position);
+        float3 ViewDir=ResolvedView.TranslatedWorldCameraOrigin-Position;
+        uint Count=min((uint)lilShadowMap.CharacterControls.x,LIL_SHADOW_MAX_CHARACTERS);
+        [loop] for(uint I=0;I<Count;++I)
+        {
+            bool Covered;
+            float S=Evaluate_lilToon_CharacterShadowTile(I,P,0.0f.xxx,ViewDir,dPdx,dPdy,Covered);
+            if (Covered) return SlotColors[I]*(0.35f+0.65f*S);
+        }
+        return 0;
+    }
+    if (Mode==6u)
+    {
+        float4 Region=lilShadowMap.CharacterControls;
+        int3 Texel=int3(float2(0,Region.y)+saturate(ScreenUV)*(Region.zw-1),0);
+        if (Region.z<=0) return 0;
+        return lilShadowMap.MainControls.w<0.5f ? lilSceneShadowRawTexture.Load(Texel).rrr : lilSceneShadowFilteredTexture.Load(Texel).rrr;
+    }
+#if LIL_ENGINE_VIRTUAL_SHADOW_MAP
+    // The main light's virtual shadow map: R = visibility, G = 1 where a page was mapped.
+    if (Mode==7u)
+    {
+        if (lilShadowMap.MainControls.x < 1.5f) return 0;
+        FVirtualShadowMapSampleResult R=SampleVirtualShadowMapDirectional((int)lilShadowMap.EngineVirtual.x,
+            Get_lilToon_EngineVirtualShadowPosition(Position));
+        return float3(Get_lilToon_EngineVirtualShadowFactor(R),R.bValid?1:0,0);
+    }
+#endif
+    float Faces=0, Point=0;
+    [loop] for(uint I=0;I<(uint)lilShadowMap.Controls.y;++I) { Faces+=lilShadowMap.LocalLights[I].z; Point=max(Point,lilShadowMap.LocalLights[I].z>1?1.0f:0.0f); }
+    return float3(lilShadowMap.Controls.y/4,Faces/8,Point);
+}
+#endif

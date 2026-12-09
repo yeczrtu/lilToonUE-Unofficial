@@ -1,0 +1,373 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/Engine/Private/ScreenPass.ush"
+#include "/Engine/Private/TonemapCommon.ush"
+
+// Inverse of the film LUT: Scene Integrated cancels UE's tone curve through it (Adaptive OkLCh,
+// Toon Look), and debug views written before the tonemapper. Size 0: not bound.
+Texture3D TonemapCompFilmInverseLUT;
+SamplerState TonemapCompFilmInverseLUTSampler;
+float TonemapCompFilmInverseLUTSize;
+#define LIL_TONEMAP_COMP_SAMPLE_FILM_INVERSE_LUT(UVW) TonemapCompFilmInverseLUT.SampleLevel(TonemapCompFilmInverseLUTSampler, UVW, 0).rgb
+#define LIL_TONEMAP_COMP_LOOK_WHITE 1
+// The cancellation set of the view's method (FlilToonCompositePS::FCancelDim): 0 the linear scale only
+// (Reference Color, Keep As Is), 1 the table methods, 2 the engine's film inverse methods.
+#define LIL_TONEMAP_COMP_CANCEL_TABLES (LIL_TONEMAP_COMP_CANCEL == 1)
+#define LIL_TONEMAP_COMP_CANCEL_ENGINE (LIL_TONEMAP_COMP_CANCEL == 2)
+#include "lilToonTonemapCompensation.ush"
+
+SCREEN_PASS_TEXTURE_VIEWPORT(Input)
+
+FScreenTransform SvPositionToInputTextureUV;
+FScreenTransform SvPositionToLilTextureUV;
+
+Texture2D InputTexture;
+SamplerState InputSampler;
+Texture2D lilColorTexture;
+Texture2D lilDepthTexture;
+Texture2D lilNormalTexture;
+Texture2D lilLightingDebugTexture;
+Texture2D lilFeatureDebug0Texture;
+Texture2D lilFeatureDebug1Texture;
+Texture2D lilFeatureDebug2Texture;
+Texture2D lilBaseColorDebugTexture;
+Texture2D lilStencilMaskTexture;
+SamplerState lilColorSampler;
+
+uint DebugView;
+uint AAMode;
+uint ReferenceTarget;
+// 1: Reference Color output encoded for an SDR display (sRGB).
+// 0: pre-tonemap Scene Integrated output, or a family whose tonemapper writes
+// linear values (Movie Render Queue, HDR scene captures, Float RGBA back buffer).
+uint bPostTonemapSRGBOutput;
+float2 lilColorTexelSize;
+uint bHaslilViewResources;
+uint bHaslilDepth;
+uint bHaslilNormal;
+uint bHaslilLightingDebug;
+uint bHaslilFeatureDebug0;
+uint bHaslilFeatureDebug1;
+uint bHaslilFeatureDebug2;
+uint bHaslilBaseColorDebug;
+uint bHaslilStencilMask;
+
+// lilToon Post Process Volume: the color grading, para, color cast and light wrap of the lilToon pixels (LIL_COLOR_GRADING,
+// LIL_PARA, LIL_BACKGROUND), and the diffusion and glow laid over the composite (LIL_DIFFUSION, LIL_GLOW). Each 0 is
+// the composite without it.
+#include "lilToonPostProcessColor.ush"
+
+#ifndef LIL_GLOW
+#define LIL_GLOW 0
+#endif
+#if LIL_GLOW
+// Glow of the lilToon pixels (lilToonGlow.usf and AddGaussianBlurPass), in exposed units.
+Texture2D GlowTexture;
+SamplerState GlowSampler;
+FScreenTransform SvPositionToGlowUV;
+// 1 for Reference Color, PreExposure / GlobalExposure for Scene Integrated.
+float GlowOutputScale;
+#endif
+
+#ifndef LIL_DIFFUSION
+#define LIL_DIFFUSION 0
+#endif
+#if LIL_DIFFUSION
+// The lilToon color blurred to Diffusion Size, premultiplied by coverage, in exposed units.
+Texture2D DiffusionTexture;
+SamplerState DiffusionSampler;
+FScreenTransform SvPositionToDiffusionUV;
+float DiffusionIntensity;
+float DiffusionSpill;
+// 0: Screen, 1: Lighten.
+uint DiffusionBlendMode;
+// Converts composite values to exposed ones: 1 for Reference Color, GlobalExposure / PreExposure for Scene Integrated.
+float DiffusionExposureScale;
+
+// Lays the blurred lilToon copy over the composited color: fully on lilToon pixels, by DiffusionSpill on the rest.
+// Screen and Lighten are defined up to exposed white; above it Screen leaves the color as it is.
+float3 Apply_lilToon_Diffusion(float3 Color, float Coverage, float3 Blurred)
+{
+	const float3 X = Color * DiffusionExposureScale;
+	const float3 D = max(Blurred, 0.0f);
+	const float3 Y = DiffusionBlendMode == 0u
+		? X + DiffusionIntensity * D * max(1.0f - X, 0.0f)
+		: X + DiffusionIntensity * max(D - X, 0.0f);
+	return lerp(Color, Y / DiffusionExposureScale, lerp(DiffusionSpill, 1.0f, Coverage));
+}
+#endif
+
+float ReferenceAACoverage(float2 UV, float4 Color)
+{
+	float2 Mask = lilStencilMaskTexture.SampleLevel(lilColorSampler, UV, 0).rg;
+	return ReferenceTarget != 0u ? max(Mask.r, Mask.g) : Color.a;
+}
+#define LILTOON_AA_COVERAGE(UV, Color) ReferenceAACoverage(UV, Color)
+#include "lilToonColorResolve.ush"
+
+float lilToonDebugChecker(float2 SceneUV, float Scale)
+{
+	const float2 Grid = floor(SceneUV * Scale);
+	return fmod(Grid.x + Grid.y, 2.0f);
+}
+
+float3 lilToonEmptyResourceColor(float2 SceneUV, float3 ColorA, float3 ColorB)
+{
+	return lerp(ColorA, ColorB, lilToonDebugChecker(SceneUV, 24.0f));
+}
+
+float3 Resolve_lilToon_DebugDisplayColor(float3 LinearColor)
+{
+	return bPostTonemapSRGBOutput != 0u ? LinearToSrgb(saturate(LinearColor)) : LinearColor;
+}
+
+float3 Resolve_lilToon_OutputDisplayColor(float3 LinearColor)
+{
+	return bPostTonemapSRGBOutput != 0u ? LinearToSrgb(saturate(LinearColor)) : LinearColor;
+}
+
+float3 lilToonPreviewDepth(float DeviceDepth)
+{
+	const float SceneDepthCm = ConvertFromDeviceZ(DeviceDepth);
+	const float LogDepth = saturate(log2(max(SceneDepthCm, 1.0f)) / 16.0f);
+	return lerp(float3(0.95f, 0.95f, 0.9f), float3(0.05f, 0.12f, 0.38f), LogDepth);
+}
+
+float4 Make_lilToon_DebugColor(float2 SceneUV, float2 LilUV, float4 SceneColor, float4 lilColor)
+{
+	if (DebugView >= 53u && DebugView <= 55u)
+	{
+		// Every dedicated color family can show its source without debug MRTs.
+		const float3 EmptyColor = lilToonEmptyResourceColor(SceneUV, 0.08f.xxx, 0.28f.xxx);
+		return float4(lerp(EmptyColor, lilColor.rgb, saturate(lilColor.a * 8.0f)), 1.0f);
+	}
+	if (DebugView == 1u)
+	{
+		const float4 BaseColorDebug = Texture2DSample(lilBaseColorDebugTexture, lilColorSampler, LilUV);
+		const float Coverage = saturate(BaseColorDebug.a * 8.0f);
+		const float3 EmptyColor = lilToonEmptyResourceColor(SceneUV, float3(0.08f, 0.08f, 0.08f), float3(0.28f, 0.28f, 0.28f));
+		return float4(bHaslilBaseColorDebug != 0u ? lerp(EmptyColor, Resolve_lilToon_DebugDisplayColor(BaseColorDebug.rgb), Coverage) : float3(1.0f, 0.0f, 0.0f), 1.0f);
+	}
+
+	if (DebugView == 4u)
+	{
+		const float3 Normal = Texture2DSample(lilNormalTexture, lilColorSampler, LilUV).rgb;
+		const float bNormalWritten = max(abs(Normal.r - 0.5f), max(abs(Normal.g - 0.5f), abs(Normal.b - 1.0f))) > 0.001f ? 1.0f : 0.0f;
+		const float3 EmptyNormal = lilToonEmptyResourceColor(SceneUV, float3(0.18f, 0.18f, 0.35f), float3(0.5f, 0.5f, 1.0f));
+		return float4(bHaslilNormal != 0u ? lerp(EmptyNormal, Normal, bNormalWritten) : float3(1.0f, 0.0f, 0.0f), 1.0f);
+	}
+
+	if (DebugView == 11u)
+	{
+		const float DeviceDepth = Texture2DSample(lilDepthTexture, lilColorSampler, LilUV).r;
+		return float4(bHaslilDepth != 0u ? lilToonPreviewDepth(DeviceDepth) : float3(1.0f, 0.0f, 0.0f), 1.0f);
+	}
+
+	if (DebugView == 12u)
+	{
+		const float ColorAlpha = lilColor.a;
+		const float Mask = Texture2DSample(lilStencilMaskTexture, lilColorSampler, LilUV).r;
+		const float WrittenMask = max(ColorAlpha, Mask);
+		const float3 WrittenColor = float3(ColorAlpha, Mask, bHaslilDepth != 0u ? 0.35f : 0.0f);
+		const float3 EmptyColor = lilToonEmptyResourceColor(SceneUV, float3(0.16f, 0.12f, 0.05f), float3(0.92f, 0.58f, 0.08f));
+		return float4(bHaslilViewResources != 0u ? lerp(EmptyColor, WrittenColor, saturate(WrittenMask * 8.0f)) : float3(1.0f, 0.0f, 0.0f), 1.0f);
+	}
+
+	if (DebugView == 5u)
+	{
+		const float MainLight = Texture2DSample(lilFeatureDebug1Texture, lilColorSampler, LilUV).a;
+		return float4(bHaslilFeatureDebug1 != 0u ? lerp(float3(0.12f, 0.10f, 0.08f), float3(1.0f, 0.9f, 0.62f), MainLight) : float3(1.0f, 0.0f, 0.0f), 1.0f);
+	}
+
+	if (DebugView == 6u)
+	{
+		const float4 AdditionalLightDebug = Texture2DSample(lilLightingDebugTexture, lilColorSampler, LilUV);
+		const float Mask = Texture2DSample(lilStencilMaskTexture, lilColorSampler, LilUV).r;
+		const float3 EmptyColor = lilToonEmptyResourceColor(SceneUV, float3(0.05f, 0.08f, 0.12f), float3(0.08f, 0.16f, 0.28f));
+		const float Coverage = saturate(max(Mask, AdditionalLightDebug.a) * 4.0f);
+		const float3 AdditionalColor = Resolve_lilToon_DebugDisplayColor(AdditionalLightDebug.rgb);
+		return float4(bHaslilLightingDebug != 0u ? lerp(EmptyColor, AdditionalColor, Coverage) : float3(1.0f, 0.0f, 0.0f), 1.0f);
+	}
+
+	if (DebugView == 7u)
+	{
+		const float2 MatCapUV = Texture2DSample(lilFeatureDebug1Texture, lilColorSampler, LilUV).rg;
+		return float4(bHaslilFeatureDebug1 != 0u ? float3(MatCapUV, 0.5f) : float3(1.0f, 0.0f, 0.0f), 1.0f);
+	}
+
+	if (DebugView == 8u)
+	{
+		const float Rim = Texture2DSample(lilFeatureDebug0Texture, lilColorSampler, LilUV).b;
+		return float4(bHaslilFeatureDebug0 != 0u ? lerp(float3(0.02f, 0.02f, 0.08f), float3(0.35f, 0.75f, 1.0f), saturate(Rim)) : float3(1.0f, 0.0f, 0.0f), 1.0f);
+	}
+
+	if (DebugView == 9u)
+	{
+		const float Emission = Texture2DSample(lilFeatureDebug0Texture, lilColorSampler, LilUV).a;
+		return float4(bHaslilFeatureDebug0 != 0u ? lerp(float3(0.04f, 0.02f, 0.02f), float3(1.0f, 0.72f, 0.24f), saturate(Emission)) : float3(1.0f, 0.0f, 0.0f), 1.0f);
+	}
+
+	if ((DebugView >= 13u && DebugView <= 25u) ||
+		(DebugView >= 28u && DebugView <= 42u) ||
+		(DebugView >= 48u && DebugView <= 52u))
+	{
+		const float4 FeatureDebug = Texture2DSample(lilFeatureDebug2Texture, lilColorSampler, LilUV);
+		const float Coverage = saturate(max(max(FeatureDebug.r, FeatureDebug.g), max(FeatureDebug.b, FeatureDebug.a)) * 4.0f);
+		const float3 EmptyColor = lilToonEmptyResourceColor(SceneUV, float3(0.04f, 0.04f, 0.06f), float3(0.10f, 0.10f, 0.16f));
+		const float3 FeatureColor = ((DebugView >= 20u && DebugView <= 25u) || (DebugView >= 28u && DebugView <= 30u) || DebugView == 33u || DebugView == 35u || DebugView == 37u)
+			? Resolve_lilToon_DebugDisplayColor(FeatureDebug.rgb)
+			: saturate(FeatureDebug.rgb);
+		return float4(bHaslilFeatureDebug2 != 0u ? lerp(EmptyColor, FeatureColor, Coverage) : float3(1.0f, 0.0f, 0.0f), 1.0f);
+	}
+
+	// Tonemap compensation debug views (43-47).
+	if (DebugView >= 43u && DebugView <= 47u)
+	{
+		const float Coverage = saturate(lilColor.a);
+		const float3 EmptyColor = lilToonEmptyResourceColor(SceneUV, float3(0.05f, 0.04f, 0.08f), float3(0.14f, 0.10f, 0.20f));
+		if (bHaslilViewResources == 0u)
+		{
+			return float4(1.0f, 0.0f, 0.0f, 1.0f);
+		}
+
+		const float3 StraightColor = Coverage > 1.0e-5f ? lilColor.rgb / Coverage : 0.0f.xxx;
+		const bool Integrated = bTonemapCompPreTonemapOutput != 0u;
+		// The color target holds the display-referred target of the method (its look); the
+		// composite cancels UE's tone curve once. The views show that buffer value and how the
+		// tonemapper shows it against the target.
+		const float3 Prepared = LilTonemapComp_ResolveCompositeColor(StraightColor);
+		const float3 ExposedColor = Integrated
+			? Prepared * TonemapCompGlobalExposure / max(TonemapCompPreExposure, 1.0e-8f)
+			: StraightColor;
+		const float3 RoundTrip = Integrated ? LilTonemapComp_PredictDisplay(Prepared) : StraightColor;
+		const float3 TargetDisplay = StraightColor;
+
+		float3 DebugColor = 0.0f.xxx;
+		if (DebugView == 43u)
+		{
+			DebugColor = saturate(ExposedColor);
+		}
+		else if (DebugView == 44u)
+		{
+			// Reinhard-compressed visualization of the scene-referred output.
+			DebugColor = Prepared / (1.0f.xxx + Prepared);
+		}
+		else if (DebugView == 45u)
+		{
+			DebugColor = saturate(RoundTrip);
+		}
+		else if (DebugView == 46u)
+		{
+			DebugColor = LilTonemapComp_DeltaEOKHeatMap(LilTonemapComp_DeltaEOK(RoundTrip, TargetDisplay));
+		}
+		else // 47
+		{
+			// 3 degrees of hue rotation maps to the JND(green) boundary.
+			const float HueDeg = LilTonemapComp_HueRotationDegrees(RoundTrip, TargetDisplay);
+			DebugColor = LilTonemapComp_DeltaEOKHeatMap(HueDeg * (0.02f / 3.0f));
+		}
+		float3 OutputDebugColor = lerp(EmptyColor, DebugColor, saturate(Coverage * 8.0f));
+		if (bTonemapCompPreTonemapOutput != 0u)
+		{
+			// These debug views are authored as display-referred colors. When
+			// the composite hook runs before the engine tonemapper, write the
+			// inverse-mapped buffer value so the screenshot shows that authored
+			// debug color instead of tonemapping it a second time.
+			OutputDebugColor = LilInvertFilmToneMap(saturate(OutputDebugColor)) * LilTonemapComp_UToBufferScale();
+		}
+		return float4(OutputDebugColor, 1.0f);
+	}
+
+	if (DebugView == 26u || DebugView == 27u)
+	{
+		const float Coverage = saturate(lilColor.a);
+		const float3 StraightColor = Coverage > 1.0e-5f ? lilColor.rgb / Coverage : 0.0f.xxx;
+		const float3 DebugColor = DebugView == 26u
+			? StraightColor
+			: Resolve_lilToon_OutputDisplayColor(StraightColor);
+		const float3 EmptyColor = lilToonEmptyResourceColor(SceneUV, float3(0.04f, 0.04f, 0.06f), float3(0.10f, 0.10f, 0.16f));
+		return float4(bHaslilViewResources != 0u ? lerp(EmptyColor, saturate(DebugColor), saturate(Coverage * 8.0f)) : float3(1.0f, 0.0f, 0.0f), 1.0f);
+	}
+
+	if (DebugView != 0u)
+	{
+		const float3 DebugBands = frac(float3(SceneUV, SceneUV.x + SceneUV.y) * 16.0f);
+		return float4(lerp(SceneColor.rgb, DebugBands, 0.35f), SceneColor.a);
+	}
+
+	return SceneColor;
+}
+
+// LilUV: lilToon texture UV of the pixel. GlowColor: glow in the output's linear domain (LIL_GLOW only).
+// DiffusionColor: blurred lilToon copy in exposed units (LIL_DIFFUSION only).
+float4 Composite_lilToon_OutputColor(float4 SceneColor, float4 lilColor, float2 LilUV, float3 GlowColor, float3 DiffusionColor)
+{
+	if (ReferenceTarget != 0u) return lilColor;
+	const float Coverage = saturate(lilColor.a);
+	const bool bPreTonemapOutput = bTonemapCompPreTonemapOutput != 0u;
+	const bool bDisplaySRGBOutput = !bPreTonemapOutput && bPostTonemapSRGBOutput != 0u;
+	if (Coverage <= 1.0e-4f)
+	{
+#if LIL_GLOW || LIL_DIFFUSION
+		// No lilToon here, but the diffusion and glow of nearby lilToon pixels spread over the scene.
+		float3 LinearGlowSceneColor = bDisplaySRGBOutput ? sRGBToLinear(saturate(SceneColor.rgb)) : SceneColor.rgb;
+#if LIL_DIFFUSION
+		LinearGlowSceneColor = Apply_lilToon_Diffusion(LinearGlowSceneColor, 0.0f, DiffusionColor);
+#endif
+#if LIL_GLOW
+		LinearGlowSceneColor += GlowColor;
+#endif
+		return float4(bDisplaySRGBOutput ? LinearToSrgb(saturate(LinearGlowSceneColor)) : LinearGlowSceneColor, SceneColor.a);
+#else
+		// Early out: nothing to composite, keep the scene color untouched.
+		return float4(bDisplaySRGBOutput ? saturate(SceneColor.rgb) : SceneColor.rgb, SceneColor.a);
+#endif
+	}
+	const float3 StraightlilColor = Coverage > 1.0e-5f ? lilColor.rgb / Coverage : 0.0f.xxx;
+	// The meshes wrote display-referred colors (with the look of the tonemap compensation method), and
+	// every blend mixed them like Unity's frame buffer. Scene Integrated cancels UE's tone curve here,
+	// once per pixel. The lilToon-only color grading, color cast, para and light wrap are a post process
+	// of the blended lilToon color, like UE's own.
+	const float3 PreparedlilColor = Apply_lilToon_PostProcessColor(LilTonemapComp_ResolveCompositeColor(StraightlilColor), LilUV)
+#if LIL_BACKGROUND
+		+ Get_lilToon_LightWrap(LilUV)
+#endif
+		;
+	const float3 LinearSceneColor = bDisplaySRGBOutput ? sRGBToLinear(saturate(SceneColor.rgb)) : SceneColor.rgb;
+	float3 LinearCompositedlilColor = LinearSceneColor * (1.0f - Coverage) + PreparedlilColor * Coverage;
+#if LIL_DIFFUSION
+	LinearCompositedlilColor = Apply_lilToon_Diffusion(LinearCompositedlilColor, Coverage, DiffusionColor);
+#endif
+#if LIL_GLOW
+	LinearCompositedlilColor += GlowColor;
+#endif
+	const float3 OutputColor = bDisplaySRGBOutput
+		? LinearToSrgb(saturate(LinearCompositedlilColor))
+		: LinearCompositedlilColor;
+	return float4(bDisplaySRGBOutput ? saturate(OutputColor) : OutputColor, SceneColor.a);
+}
+
+void MainPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 SceneUV = ApplyScreenTransform(SvPosition.xy, SvPositionToInputTextureUV);
+	const float2 LilUV = ApplyScreenTransform(SvPosition.xy, SvPositionToLilTextureUV);
+	const float4 SceneColor = Texture2DSample(InputTexture, InputSampler, SceneUV);
+	const float4 lilColor = Resolve_lilToon_Color(LilUV);
+
+	if (DebugView != 0u)
+	{
+		OutColor = Make_lilToon_DebugColor(SceneUV, LilUV, SceneColor, lilColor);
+		return;
+	}
+
+	float3 GlowColor = 0.0f;
+#if LIL_GLOW
+	GlowColor = GlowTexture.SampleLevel(GlowSampler, ApplyScreenTransform(SvPosition.xy, SvPositionToGlowUV), 0).rgb * GlowOutputScale;
+#endif
+	float3 DiffusionColor = 0.0f;
+#if LIL_DIFFUSION
+	DiffusionColor = DiffusionTexture.SampleLevel(DiffusionSampler, ApplyScreenTransform(SvPosition.xy, SvPositionToDiffusionUV), 0).rgb;
+#endif
+	OutColor = Composite_lilToon_OutputColor(SceneColor, lilColor, LilUV, GlowColor, DiffusionColor);
+}

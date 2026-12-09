@@ -1,0 +1,91 @@
+#ifndef LILTOON_PIPELINE_MATERIAL_COLOR_INCLUDED
+#define LILTOON_PIPELINE_MATERIAL_COLOR_INCLUDED
+
+// Material UBs are immutable and cached across project-profile changes. A
+// Linear source is converted on the CPU; a Gamma-authored material converts
+// here when HDRP (always Linear) renders it, as a Linear Unity project would.
+float4 Resolve_lilToon_PipelineMaterialColor(float4 Color)
+{
+    if (Is_lilToon_HDRPPipeline() && lilSourceColorSpaceControls.x > 0.5f)
+    {
+        Color.rgb = GammaToLinear_lilToon_Unity(Color.rgb);
+    }
+    return Color;
+}
+
+float4 Resolve_lilToon_PipelineSpecularControls(float4 Controls)
+{
+    // [Gamma] _Metallic (z) and _Reflectance (w).
+    if (Is_lilToon_HDRPPipeline() && lilSourceColorSpaceControls.x > 0.5f)
+    {
+        Controls.z = GammaToLinear_lilToon_Unity(Controls.z);
+        Controls.w = GammaToLinear_lilToon_Unity(Controls.w);
+    }
+    return Controls;
+}
+
+#undef lilBaseColor
+#define lilBaseColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.BaseColor)
+#undef lilShadowColor1
+#define lilShadowColor1 Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.ShadowColor1)
+#undef lilShadowColor2
+#define lilShadowColor2 Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.ShadowColor2)
+#undef lilShadowColor3
+#define lilShadowColor3 Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.ShadowColor3)
+#undef lilShadowBorderColor
+#define lilShadowBorderColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.ShadowBorderColor)
+#undef lilBackfaceColor
+#define lilBackfaceColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.BackfaceColor)
+#undef lilMain2ndColor
+#define lilMain2ndColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.Main2ndColor)
+#undef lilMain2ndDissolveColor
+#define lilMain2ndDissolveColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.Main2ndDissolveColor)
+#undef lilMain3rdColor
+#define lilMain3rdColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.Main3rdColor)
+#undef lilMain3rdDissolveColor
+#define lilMain3rdDissolveColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.Main3rdDissolveColor)
+#undef lilRimShadeColor
+#define lilRimShadeColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.RimShadeColor)
+#undef lilMatCapColor
+#define lilMatCapColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.MatCapColor)
+#undef lilMatCap2ndColor
+#define lilMatCap2ndColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.MatCap2ndColor)
+#undef lilRimColor
+#define lilRimColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.RimColor)
+#undef lilRimIndirColor
+#define lilRimIndirColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.RimIndirColor)
+#undef lilBacklightColor
+#define lilBacklightColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.BacklightColor)
+#undef lilReflectionColor
+#define lilReflectionColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.ReflectionColor)
+#undef lilReflectionCubeColor
+#define lilReflectionCubeColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.ReflectionCubeColor)
+#undef lilRefractionColor
+#define lilRefractionColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.RefractionColor)
+#undef lilGemEnvColor
+#define lilGemEnvColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.GemEnvColor)
+#undef lilGemParticleColor
+#define lilGemParticleColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.GemParticleColor)
+#undef lilFurRimColor
+#define lilFurRimColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.FurRimColor)
+#undef lilGlitterColor
+#define lilGlitterColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.GlitterColor)
+#undef lilDistanceFadeColor
+#define lilDistanceFadeColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.DistanceFadeColor)
+#undef lilDistanceFadeRimColor
+#define lilDistanceFadeRimColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.DistanceFadeRimColor)
+#undef lilDissolveColor
+#define lilDissolveColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.DissolveColor)
+// _EmissionColor and _Emission2ndColor are [HDR] in every lilToon shader, so
+// Unity uploads them unconverted and they are not redefined here.
+#undef lilOutlineColor
+#define lilOutlineColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.OutlineColor)
+#undef lilOutlineLitColor
+#define lilOutlineLitColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.OutlineLitColor)
+#undef lilFakeShadowColor
+#define lilFakeShadowColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.FakeShadowColor)
+#undef lilPreColor
+#define lilPreColor Resolve_lilToon_PipelineMaterialColor(lilToonMaterial.PreColor)
+#undef lilSpecularControls2
+#define lilSpecularControls2 Resolve_lilToon_PipelineSpecularControls(lilToonMaterial.SpecularControls2)
+#endif

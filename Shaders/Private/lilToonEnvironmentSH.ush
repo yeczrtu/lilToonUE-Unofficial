@@ -1,0 +1,132 @@
+// Pure packed-SH operations. All coefficients are diffuse irradiance / PI,
+// expressed as polynomials in the UE world-space direction.
+#ifndef LILTOON_ENVIRONMENT_SH_INCLUDED
+#define LILTOON_ENVIRONMENT_SH_INCLUDED
+
+struct FlilToonEnvironmentSH
+{
+	float4 Ar;
+	float4 Ag;
+	float4 Ab;
+	float4 Br;
+	float4 Bg;
+	float4 Bb;
+	float3 C;
+};
+
+float3 Normalize_lilToon_EnvironmentDirection(float3 Value, float3 Fallback)
+{
+	const float LengthSquared = dot(Value, Value);
+	return LengthSquared > 1.0e-8f ? Value * rsqrt(LengthSquared) : Fallback;
+}
+
+float3 Get_lilToon_EnvironmentSignedL1(FlilToonEnvironmentSH SH)
+{
+	// The negative X/Y basis signs are already folded into packed values.
+	return (SH.Ar.xyz + SH.Ag.xyz + SH.Ab.xyz) * (1.0f / 3.0f);
+}
+
+FlilToonEnvironmentSH Scale_lilToon_EnvironmentSH(FlilToonEnvironmentSH SH, float Scale)
+{
+	SH.Ar *= Scale; SH.Ag *= Scale; SH.Ab *= Scale;
+	SH.Br *= Scale; SH.Bg *= Scale; SH.Bb *= Scale; SH.C *= Scale;
+	return SH;
+}
+
+FlilToonEnvironmentSH Prepare_lilToon_EnvironmentSH(
+	FlilToonEnvironmentSH SH, float PipelineRadianceScale, float InputBoost)
+{
+	// Gain belongs to the incoming illumination, before direction extraction and
+	// HDRP's indirect/main-light ratio. Scaling that ratio after evaluation would
+	// lift shadow colors toward white instead of simulating stronger incident GI.
+	SH = Scale_lilToon_EnvironmentSH(SH, PipelineRadianceScale);
+	return Scale_lilToon_EnvironmentSH(SH, max(InputBoost, 0.0f));
+}
+
+float3 Evaluate_lilToon_EnvironmentEvenSH(FlilToonEnvironmentSH SH, float3 Direction)
+{
+	const float4 B = Direction.xyzz * Direction.yzzx;
+	return float3(SH.Ar.w, SH.Ag.w, SH.Ab.w) +
+		float3(dot(SH.Br, B), dot(SH.Bg, B), dot(SH.Bb, B)) +
+		SH.C * (Direction.x * Direction.x - Direction.y * Direction.y);
+}
+
+float3 Evaluate_lilToon_EnvironmentL1(FlilToonEnvironmentSH SH, float3 Direction)
+{
+	return float3(dot(SH.Ar.xyz, Direction), dot(SH.Ag.xyz, Direction), dot(SH.Ab.xyz, Direction));
+}
+
+// Profile differences are mathematical, independent of the UE texture provider.
+// BRP uses OpenLit; URP/HDRP retain the upstream 2/3-length SH evaluation.
+void Evaluate_lilToon_ProfileSH(FlilToonEnvironmentSH SH, uint Profile,
+	float3 MainDirection, float MainLuminance, float3 MainColor, float3 CustomDirection,
+	float3 ViewDirection, bool HasVolume, out float3 UnmodifiedDirection,
+	out float3 LightDirection, out float3 DirectSH, out float3 IndirectSH)
+{
+	float3 SignedDirection = Get_lilToon_EnvironmentSignedL1(SH);
+	float3 ToonDirection = SignedDirection;
+	if (Profile != 2u) ToonDirection.z = abs(ToonDirection.z);
+	const float3 Main = MainDirection * MainLuminance;
+	UnmodifiedDirection = Normalize_lilToon_EnvironmentDirection(Main + ToonDirection, MainDirection);
+	LightDirection = Normalize_lilToon_EnvironmentDirection(Main + ToonDirection + CustomDirection, MainDirection);
+	if (Profile == 0u)
+	{
+		const float3 N = HasVolume ? ViewDirection : LightDirection;
+		const float3 Even = Evaluate_lilToon_EnvironmentEvenSH(SH, N);
+		DirectSH = Even + Evaluate_lilToon_EnvironmentL1(SH, N);
+		IndirectSH = Even + Evaluate_lilToon_EnvironmentL1(SH,
+			Normalize_lilToon_EnvironmentDirection(SignedDirection, 0.0f.xxx));
+	}
+	else
+	{
+		const float3 SHDirection = Main + SignedDirection;
+		const float SHDirectionLengthSquared = dot(SHDirection, SHDirection);
+		const float3 N = SHDirectionLengthSquared < 0.000001f ? 0.0f.xxx :
+			SHDirection * rsqrt(SHDirectionLengthSquared) * 0.666666f;
+		const float3 Even = Evaluate_lilToon_EnvironmentEvenSH(SH, N);
+		const float3 Odd = Evaluate_lilToon_EnvironmentL1(SH, N);
+		DirectSH = Even + Odd;
+		IndirectSH = Even - Odd;
+		if (Profile == 2u)
+		{
+			const float MainLightLuminance = dot(MainColor + DirectSH,
+				float3(0.2126729f, 0.7151522f, 0.0721750f));
+			// A positive dim environment has the same ratio as a bright one.
+			// Guard only the singular case, without flooring finite luminance.
+			IndirectSH = MainLightLuminance != 0.0f
+				? saturate(IndirectSH / MainLightLuminance) : saturate(sign(IndirectSH));
+		}
+	}
+}
+
+float4 Pack_lilToon_DiffuseSH2(float4 RawSH)
+{
+	// UE raw order is (L0, -Y, +Z, -X). This matches
+	// DotSH(RawSH, CalcDiffuseTransferSH(N, 1)) / PI, without clamping.
+	return float4(float3(-RawSH.w, -RawSH.y, RawSH.z) * (0.488603f * (2.0f / 3.0f)), RawSH.x * 0.282095f);
+}
+
+FlilToonEnvironmentSH Pack_lilToon_DiffuseSH2RGB(float4 Red, float4 Green, float4 Blue)
+{
+	FlilToonEnvironmentSH SH = (FlilToonEnvironmentSH)0;
+	SH.Ar = Pack_lilToon_DiffuseSH2(Red);
+	SH.Ag = Pack_lilToon_DiffuseSH2(Green);
+	SH.Ab = Pack_lilToon_DiffuseSH2(Blue);
+	return SH;
+}
+
+// Lumen's translucency GI volume keeps two-band SH in two textures: the L0
+// coefficient per color channel, and one monochrome (luminance) set of L1
+// coefficients in UE's raw order. A channel's L1 is restored by assuming it has
+// the L0 color's chromaticity, i.e. the luminance L1 times that channel's share
+// of the L0 luminance (with a small epsilon for a black cell).
+FlilToonEnvironmentSH Decode_lilToon_GIVolumeSH(float3 L0Color, float3 L1Luminance, float L0Luminance)
+{
+	const float3 ChannelShare = L0Color / (L0Luminance + 0.00001f);
+	return Pack_lilToon_DiffuseSH2RGB(
+		float4(L0Color.r, L1Luminance * ChannelShare.r),
+		float4(L0Color.g, L1Luminance * ChannelShare.g),
+		float4(L0Color.b, L1Luminance * ChannelShare.b));
+}
+
+#endif

@@ -1,0 +1,58 @@
+#pragma once
+
+FVertexFactoryInterpolantsVSToPS Interpolate_lilToon_VertexFactoryInterps(
+	FVertexFactoryInterpolantsVSToPS Input0,
+	FVertexFactoryInterpolantsVSToPS Input1,
+	FVertexFactoryInterpolantsVSToPS Input2,
+	float3 Bary)
+{
+	// Preserve flat vertex-factory fields from the first control point.
+	FVertexFactoryInterpolantsVSToPS Result = Input0;
+	Result.TangentToWorld0 =
+		Input0.TangentToWorld0 * Bary.x +
+		Input1.TangentToWorld0 * Bary.y +
+		Input2.TangentToWorld0 * Bary.z;
+	Result.TangentToWorld2 =
+		Input0.TangentToWorld2 * Bary.x +
+		Input1.TangentToWorld2 * Bary.y +
+		Input2.TangentToWorld2 * Bary.z;
+	Result.TangentToWorld0.xyz = normalize(Result.TangentToWorld0.xyz);
+	Result.TangentToWorld2.xyz = normalize(Result.TangentToWorld2.xyz);
+
+#if USE_WORLDVERTEXNORMAL_CENTER_INTERPOLATION
+	Result.TangentToWorld2_Center =
+		Input0.TangentToWorld2_Center * Bary.x +
+		Input1.TangentToWorld2_Center * Bary.y +
+		Input2.TangentToWorld2_Center * Bary.z;
+	Result.TangentToWorld2_Center.xyz = normalize(Result.TangentToWorld2_Center.xyz);
+#endif
+
+#if INTERPOLATE_VERTEX_COLOR
+	Result.Color = Input0.Color * Bary.x + Input1.Color * Bary.y + Input2.Color * Bary.z;
+#endif
+
+#if NUM_TEX_COORD_INTERPOLATORS
+	UNROLL
+	for (uint TexCoordPair = 0; TexCoordPair < (NUM_TEX_COORD_INTERPOLATORS + 1) / 2; ++TexCoordPair)
+	{
+		Result.TexCoords[TexCoordPair] =
+			Input0.TexCoords[TexCoordPair] * Bary.x +
+			Input1.TexCoords[TexCoordPair] * Bary.y +
+			Input2.TexCoords[TexCoordPair] * Bary.z;
+	}
+#elif USE_PARTICLE_SUBUVS
+	Result.TexCoords[0] =
+		Input0.TexCoords[0] * Bary.x +
+		Input1.TexCoords[0] * Bary.y +
+		Input2.TexCoords[0] * Bary.z;
+#endif
+
+#if !defined(GPUSKIN_LIMIT_2BONE_INFLUENCES) && !defined(GPUSKIN_UNLIMITED_BONE_INFLUENCE) && NEEDS_LIGHTMAP_COORDINATE
+	Result.LightMapCoordinate =
+		Input0.LightMapCoordinate * Bary.x +
+		Input1.LightMapCoordinate * Bary.y +
+		Input2.LightMapCoordinate * Bary.z;
+#endif
+
+	return Result;
+}

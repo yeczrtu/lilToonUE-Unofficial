@@ -1,0 +1,322 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+
+#ifndef LIL_SCENE_SHADOW_CASTER
+#define LIL_SCENE_SHADOW_CASTER 0
+#endif
+
+Texture2D lilMainTex;
+SamplerState lilMainTexSampler;
+Texture2D lilDissolveMask;
+Texture2D lilDissolveNoiseMask;
+Texture2D lilAlphaMask;
+Texture2D lilDitherTex;
+SamplerState lilDitherTexSampler;
+Texture2D lilAudioLinkTexture;
+Texture2D lilAudioLinkMask;
+Texture2D lilAudioLinkLocalMap;
+SamplerState lilAudioLinkTextureSampler;
+SamplerState lilAudioLinkMaskSampler;
+SamplerState lilAudioLinkLocalMapSampler;
+
+#define lilDissolveMaskSampler lilMainTexSampler
+#define lilDissolveNoiseMaskSampler lilMainTexSampler
+#define lilAlphaMaskSampler lilMainTexSampler
+
+float4 lilMainLightDirectionAndCutoff;
+float4 lilRenderStateControls2;
+float4 lilRenderStateControls3;
+
+#include "/Plugin/lilToonUE/Private/lilToonMaterialUniform.ush"
+#undef lilMainLightDirectionAndCutoff
+#undef lilRenderStateControls2
+#undef lilRenderStateControls3
+
+#include "/Plugin/lilToonUE/Private/lilToonIDMask.ush"
+#include "/Plugin/lilToonUE/Private/lilToonVertexFactoryTangent.ush"
+#include "/Plugin/lilToonUE/Private/lilToonInterpolatorSemantics.ush"
+#include "/Plugin/lilToonUE/Private/lilToonIDMaskVertex.ush"
+
+struct FlilToonDepthVSToPS
+{
+	INVARIANT_OUTPUT float4 Position : SV_POSITION;
+	FVertexFactoryInterpolantsVSToPS Interps;
+	float4 UnityObjectPositionAndDistance : LILTOON_UNITY_OBJECT_POSITION_SEMANTIC;
+	// ID Mask slot: declared before the members pixel shaders do not read, so both stages pack it
+	// into the same register (lilToonIDMask.ush).
+	float4 lilIDMask : LILTOON_IDMASK_SEMANTIC;
+
+#if LIL_UE_TESSELLATION
+	float3 TessTranslatedWorldPosition : TEXCOORD8;
+#endif
+
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	float3 PixelPositionExcludingWPO : TEXCOORD7;
+#endif
+};
+
+#define FlilToonDepthVSOutput FlilToonDepthVSToPS
+#define VertexFactoryGetInterpolants VertexFactoryGetInterpolantsVSToPS
+
+#include "/Plugin/lilToonUE/Private/lilToonPassCommon.ush"
+
+#include "/Plugin/lilToonUE/Private/lilToonCoordinateSpaces.ush"
+#include "/Plugin/lilToonUE/Private/lilToonAudioLinkVertex.ush"
+
+#include "/Plugin/lilToonUE/Private/lilToonAlphaClip.ush"
+
+float4 lilShadowMapCasterControls;
+float4 lilShadowMapLightPosition;
+
+#if VERTEXSHADER
+void MainVS(
+	FVertexFactoryInput Input LILTOON_RENDER_VERTEX_INPUT,
+	out FlilToonDepthVSOutput Output
+#if USE_GLOBAL_CLIP_PLANE
+	, out float OutGlobalClipPlaneDistance : SV_ClipDistance
+#endif
+	, out FStereoVSOutput StereoOutput)
+{
+	StereoSetupVF(Input, StereoOutput);
+
+	FVertexFactoryIntermediates VFIntermediates = GetVertexFactoryIntermediates(Input);
+	float4 WorldPos = VertexFactoryGetWorldPosition(Input, VFIntermediates);
+	float4 WorldPositionExcludingWPO = WorldPos;
+
+	half3x3 TangentToLocal = VertexFactoryGetTangentToLocal(Input, VFIntermediates);
+	FMaterialVertexParameters VertexParameters = GetMaterialVertexParameters(Input, VFIntermediates, WorldPos.xyz, TangentToLocal);
+	Output.UnityObjectPositionAndDistance =
+		Get_lilToon_UnityObjectPositionAndDistance(VertexParameters, WorldPos.xyz);
+
+	const float3 MaterialWorldPositionOffset = GetMaterialWorldPositionOffset(VertexParameters);
+	WorldPos.xyz += MaterialWorldPositionOffset;
+	Output.UnityObjectPositionAndDistance.xyz +=
+		Convert_lilToon_TranslatedWorldOffsetToUnityObjectM(VertexParameters, MaterialWorldPositionOffset);
+	// The Depth processor marks the Lite profile, whose vertex stage has no AudioLink,
+	// UDIM Discard or ID Mask (!defined(LIL_LITE) in lil_common_vert.hlsl).
+	const bool bLite = lilShadowMapLightPosition.w > 0.5f;
+	float3 AudioLinkUnityObjectOffsetM = 0.0f.xxx;
+	if (!bLite)
+	{
+		WorldPos.xyz += Get_lilToon_AudioLinkVertexOffsetWS(
+			VertexParameters,
+			TangentToLocal[2],
+			VertexParameters.TexCoords[0].xy,
+			Output.UnityObjectPositionAndDistance.xyz,
+			AudioLinkUnityObjectOffsetM);
+	}
+	Output.UnityObjectPositionAndDistance.xyz += AudioLinkUnityObjectOffsetM;
+	ApplyMaterialFirstPersonTransform(VertexParameters, WorldPos.xyz);
+#if LIL_SCENE_SHADOW_CASTER
+	// lilToon adapted this from Unity's UnityClipSpaceShadowCasterPos (UnityCG.cginc, Unity built-in shaders, MIT).
+	// lilClipSpaceShadowCasterPos() offsets the caster opposite the active
+	// light direction. lilToon authors this value in Unity metres; UE world
+	// positions are centimetres.
+	const bool MapCaster = lilShadowMapCasterControls.x > 0.5f;
+	const float LightType = lilShadowMapCasterControls.y;
+	const float3 ShadowLightDirection = MapCaster && LightType > 0.5f ? lilShadowMapLightPosition.xyz - WorldPos.xyz : lilMainLightDirectionAndCutoff.xyz;
+	const float ShadowLightDirectionLengthSquared = dot(ShadowLightDirection, ShadowLightDirection);
+	if (ShadowLightDirectionLengthSquared > 1.0e-8f)
+	{
+		const float3 ShadowLightDirNorm = ShadowLightDirection * rsqrt(ShadowLightDirectionLengthSquared);
+		WorldPos.xyz -= ShadowLightDirNorm *
+			lilFeatureControls1.w * 100.0f * (MapCaster && abs(LightType - 1.0f) < 0.25f ? 0.0f : 1.0f);
+		if (MapCaster)
+		{
+			// lilClipSpaceShadowCasterPos biases along UnityObjectToWorldNormal.
+			// Applied to directional, spot, and point/rect cube faces (LightType > 0.5 scales
+			// the perspective texel size by view-space depth).
+			float3 N = Has_lilToon_NonUniformScale(VFIntermediates)
+				? Transform_lilToon_UnityNormalToWorld(VFIntermediates, TangentToLocal[2])
+				: normalize(VertexFactoryGetWorldNormal(Input, VFIntermediates));
+			float NoL = dot(N, ShadowLightDirNorm);
+			// Two-sided (Cull Off) casters and terminator vertices can have N facing away
+			// from the light; flip N so the inset always moves away from the light instead
+			// of protruding toward it and causing self-shadow acne.
+			if (NoL < 0.0f)
+			{
+				N = -N;
+				NoL = -NoL;
+			}
+			float Texel = lilShadowMapCasterControls.z;
+			if (LightType > 0.5f) Texel *= abs(mul(float4(WorldPos.xyz,1),ResolvedView.TranslatedWorldToView).z);
+			WorldPos.xyz -= N * Texel * lilShadowMapCasterControls.w * sqrt(saturate(1.0f - NoL * NoL));
+		}
+	}
+#endif
+	if (!bLite)
+	{
+		Apply_lilToon_UDIMVertexDiscard(WorldPos, VertexParameters);
+	}
+
+#if LIL_UE_TESSELLATION
+	Output.TessTranslatedWorldPosition = WorldPos.xyz;
+#endif
+
+	float4 RasterizedWorldPosition = VertexFactoryGetRasterizedWorldPosition(Input, VFIntermediates, WorldPos);
+	Output.Position = INVARIANT(Apply_lilToon_DepthOffset(
+		Apply_lilToon_ClippingCanceller(Project_lilToon_UnjitteredClip(RasterizedWorldPosition), false),
+		false));
+#if LIL_SCENE_SHADOW_CASTER
+	if (lilShadowMapCasterControls.x > 0.5f) Output.Position = mul(RasterizedWorldPosition, ResolvedView.TranslatedWorldToClip);
+#endif
+
+#if USE_GLOBAL_CLIP_PLANE
+	OutGlobalClipPlaneDistance = dot(ResolvedView.GlobalClippingPlane, float4(WorldPos.xyz, 1.0f));
+#endif
+
+	Output.Interps = VertexFactoryGetInterpolants(Input, VFIntermediates, VertexParameters);
+	Forward_lilToon_MeshUVs(Output.Interps, VertexParameters);
+	Apply_lilToon_UnityTangentToWorld(Output.Interps, VFIntermediates, TangentToLocal);
+	// lilToon origin: lil_common_vert.hlsl IDMask. Upstream ShadowCaster never defines
+	// LIL_V2F_POSITION_CS, so casters keep masked vertices and only carry the dissolve flags.
+	bool bIDMaskHidden = false;
+	Output.lilIDMask = LILTOON_IDMASK_SLOT_DEFAULT;
+	if (!bLite)
+	{
+		Output.lilIDMask = Evaluate_lilToon_IDMaskVertex(
+			Input, VertexParameters, LILTOON_RENDER_VERTEX_ID, !LIL_SCENE_SHADOW_CASTER, bIDMaskHidden);
+	}
+	if (bIDMaskHidden)
+		Output.Position = asfloat(0x7fc00000u).xxxx;
+
+
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	Output.PixelPositionExcludingWPO = WorldPositionExcludingWPO.xyz;
+#endif
+}
+#endif
+
+#if GEOMETRYSHADER && LIL_UE_TESSELLATION
+
+#include "/Plugin/lilToonUE/Private/lilToonTessellation.ush"
+
+struct FlilToonDepthGeometryVertex
+{
+	FlilToonDepthVSToPS Surface;
+#if USE_GLOBAL_CLIP_PLANE
+	float GlobalClipPlaneDistance : SV_ClipDistance;
+#endif
+	FStereoVSOutput Stereo;
+};
+
+FlilToonDepthGeometryVertex Make_lilToon_DepthTessellationVertex(
+	FlilToonDepthGeometryVertex Inputs[3],
+	float3 Positions[3],
+	float3 Normals[3],
+	float3 Bary)
+{
+	FlilToonDepthGeometryVertex Output = Inputs[0];
+	bool bIDMaskHidden = false;
+	Output.Surface.lilIDMask = Evaluate_lilToon_IDMaskTessellation(
+		Inputs[0].Surface.lilIDMask, Inputs[1].Surface.lilIDMask, Inputs[2].Surface.lilIDMask, Bary, bIDMaskHidden);
+	Output.Surface.Interps = Interpolate_lilToon_TessellationInterps(
+		Inputs[0].Surface.Interps,
+		Inputs[1].Surface.Interps,
+		Inputs[2].Surface.Interps,
+		Bary);
+	Output.Surface.UnityObjectPositionAndDistance =
+		Inputs[0].Surface.UnityObjectPositionAndDistance * Bary.x +
+		Inputs[1].Surface.UnityObjectPositionAndDistance * Bary.y +
+		Inputs[2].Surface.UnityObjectPositionAndDistance * Bary.z;
+	const float3 LinearPosition =
+		Positions[0] * Bary.x + Positions[1] * Bary.y + Positions[2] * Bary.z;
+	Output.Surface.TessTranslatedWorldPosition =
+		Evaluate_lilToon_TessellationPosition(Positions, Normals, Bary);
+	const float3 TessellationOffset = Output.Surface.TessTranslatedWorldPosition - LinearPosition;
+	Output.Surface.UnityObjectPositionAndDistance.xyz +=
+		Convert_lilToon_TessellationWorldOffsetToUnityObjectM(
+			Output.Surface.Interps,
+			TessellationOffset);
+	Output.Surface.Position = INVARIANT(Apply_lilToon_DepthOffset(
+		Apply_lilToon_ClippingCanceller(
+			Project_lilToon_UnjitteredClip(float4(Output.Surface.TessTranslatedWorldPosition, 1.0f)),
+			false),
+		false));
+	if (lilShadowMapCasterControls.x > 0.5f)
+		Output.Surface.Position = mul(float4(Output.Surface.TessTranslatedWorldPosition, 1), ResolvedView.TranslatedWorldToClip);
+	// Gem keeps its whole-patch removal in MainGS; other families follow upstream's per-generated-vertex mask.
+	if (bIDMaskHidden && lilGemControls.x <= 0.5f)
+		Output.Surface.Position = asfloat(0x7fc00000u).xxxx;
+#if USE_GLOBAL_CLIP_PLANE
+	Output.GlobalClipPlaneDistance = dot(
+		ResolvedView.GlobalClippingPlane,
+		float4(Output.Surface.TessTranslatedWorldPosition, 1.0f));
+#endif
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	Output.Surface.PixelPositionExcludingWPO =
+		Inputs[0].Surface.PixelPositionExcludingWPO * Bary.x +
+		Inputs[1].Surface.PixelPositionExcludingWPO * Bary.y +
+		Inputs[2].Surface.PixelPositionExcludingWPO * Bary.z +
+		TessellationOffset;
+#endif
+	return Output;
+}
+
+[instance(8)]
+[maxvertexcount(9)]
+void MainGS(
+	triangle FlilToonDepthGeometryVertex Inputs[3],
+	uint GeometryInstanceID : SV_GSInstanceID,
+	inout TriangleStream<FlilToonDepthGeometryVertex> OutStream)
+{
+#if INSTANCED_STEREO
+	ResolvedView = ResolveView(Inputs[0].Stereo.StereoInterpolants.EyeIndex);
+#else
+	ResolvedView = ResolveView();
+#endif
+	if (lilGemControls.x > 0.5f)
+	{
+	if (!all(isfinite(Inputs[0].Surface.Position)) || !all(isfinite(Inputs[1].Surface.Position)) ||
+		!all(isfinite(Inputs[2].Surface.Position))) return;
+	}
+
+	float3 Positions[3];
+	float3 Normals[3];
+	UNROLL
+	for (uint ControlPoint = 0; ControlPoint < 3; ++ControlPoint)
+	{
+		Positions[ControlPoint] = Inputs[ControlPoint].Surface.TessTranslatedWorldPosition;
+		Normals[ControlPoint] = normalize(Inputs[ControlPoint].Surface.Interps.TangentToWorld2.xyz);
+	}
+	const uint3 EdgeFactors = Get_lilToon_TessellationEdgeFactors(Positions, Normals);
+	if (EdgeFactors.x == 1u && EdgeFactors.y == 1u && EdgeFactors.z == 1u)
+	{
+		if (GeometryInstanceID == 0u)
+		{
+			OutStream.Append(Make_lilToon_DepthTessellationVertex(
+				Inputs, Positions, Normals, float3(1.0f, 0.0f, 0.0f)));
+			OutStream.Append(Make_lilToon_DepthTessellationVertex(
+				Inputs, Positions, Normals, float3(0.0f, 1.0f, 0.0f)));
+			OutStream.Append(Make_lilToon_DepthTessellationVertex(
+				Inputs, Positions, Normals, float3(0.0f, 0.0f, 1.0f)));
+			OutStream.RestartStrip();
+		}
+		return;
+	}
+	const float3 CenterBary = float3(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f);
+	uint TriangleOrdinal = 0u;
+	[loop]
+	for (uint EdgeIndex = 0u; EdgeIndex < 3u; ++EdgeIndex)
+	{
+		const uint EdgeFactor = EdgeFactors[EdgeIndex];
+		[loop]
+		for (uint Segment = 0u; Segment < EdgeFactor; ++Segment)
+		{
+			const float3 Bary0 = Get_lilToon_TessellationBoundaryBary(EdgeIndex, Segment, EdgeFactor);
+			const float3 Bary1 = Get_lilToon_TessellationBoundaryBary(EdgeIndex, Segment + 1u, EdgeFactor);
+			if ((TriangleOrdinal & 7u) == GeometryInstanceID)
+			{
+				OutStream.Append(Make_lilToon_DepthTessellationVertex(Inputs, Positions, Normals, CenterBary));
+				OutStream.Append(Make_lilToon_DepthTessellationVertex(Inputs, Positions, Normals, Bary0));
+				OutStream.Append(Make_lilToon_DepthTessellationVertex(Inputs, Positions, Normals, Bary1));
+				OutStream.RestartStrip();
+			}
+			++TriangleOrdinal;
+		}
+	}
+}
+
+#endif // GEOMETRYSHADER && LIL_UE_TESSELLATION

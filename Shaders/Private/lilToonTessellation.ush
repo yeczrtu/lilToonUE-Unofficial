@@ -1,0 +1,118 @@
+#pragma once
+
+// UE 5.8 no longer exposes hull/domain shader frequencies.  The dedicated
+// renderer therefore expands lilToon's integer tessellation in a geometry
+// shader.  Keep the interpolation and PN-triangle displacement shared by the
+// base, depth/shadow, and outline passes so every raster pass owns identical
+// generated geometry.
+
+#ifndef LIL_UE_TESSELLATION
+	#define LIL_UE_TESSELLATION 0
+#endif
+
+#if LIL_UE_TESSELLATION
+
+#include "/Plugin/lilToonUE/Private/lilToonVertexFactoryInterpolation.ush"
+
+#define Interpolate_lilToon_TessellationInterps Interpolate_lilToon_VertexFactoryInterps
+
+// lilToon adapted this from Unity's UnityCalcEdgeTessFactor (Tessellation.cginc, Unity built-in shaders, MIT; ThirdParty/UnityBuiltinShaders/LICENSE).
+float Calc_lilToon_TessellationEdgeFactor(
+	float3 Position0,
+	float3 Position1,
+	float TessEdge)
+{
+	const float3 EdgeMidpoint = 0.5f * (Position0 + Position1);
+	const float CameraDistance = max(
+		distance(EdgeMidpoint, ResolvedView.TranslatedWorldCameraOrigin),
+		1.0e-3f);
+	return max(
+		distance(Position0, Position1) * ResolvedView.ViewSizeAndInvSize.y /
+			(max(TessEdge, 1.0f) * CameraDistance),
+		1.0f);
+}
+
+uint3 Get_lilToon_TessellationEdgeFactors(
+	float3 Positions[3],
+	float3 Normals[3])
+{
+	float3 EdgeFactors = float3(
+		Calc_lilToon_TessellationEdgeFactor(Positions[1], Positions[2], lilTessellationControls.x),
+		Calc_lilToon_TessellationEdgeFactor(Positions[2], Positions[0], lilTessellationControls.x),
+		Calc_lilToon_TessellationEdgeFactor(Positions[0], Positions[1], lilTessellationControls.x));
+	EdgeFactors = min(EdgeFactors, max(round(lilTessellationControls.w), 1.0f));
+
+	const float3 ViewFactors = float3(
+		abs(dot(Normals[0], normalize(ResolvedView.TranslatedWorldCameraOrigin - Positions[0]))),
+		abs(dot(Normals[1], normalize(ResolvedView.TranslatedWorldCameraOrigin - Positions[1]))),
+		abs(dot(Normals[2], normalize(ResolvedView.TranslatedWorldCameraOrigin - Positions[2]))));
+	const float3 RimFactors = saturate(1.0f - float3(
+		ViewFactors.y + ViewFactors.z,
+		ViewFactors.z + ViewFactors.x,
+		ViewFactors.x + ViewFactors.y) * 0.5f);
+	EdgeFactors = max(EdgeFactors * RimFactors * RimFactors, 1.0f);
+
+	return (uint3)clamp(ceil(EdgeFactors), 1.0f, 8.0f);
+}
+
+float3 Get_lilToon_TessellationBoundaryBary(
+	uint EdgeIndex,
+	uint Segment,
+	uint EdgeFactor)
+{
+	const float T = (float)Segment / (float)EdgeFactor;
+	if (EdgeIndex == 0u)
+	{
+		// B -> C, opposite A.
+		return float3(0.0f, 1.0f - T, T);
+	}
+	if (EdgeIndex == 1u)
+	{
+		// C -> A, opposite B.
+		return float3(T, 0.0f, 1.0f - T);
+	}
+	// A -> B, opposite C.
+	return float3(1.0f - T, T, 0.0f);
+}
+
+float3 Convert_lilToon_TessellationWorldOffsetToUnityObjectM(
+	FVertexFactoryInterpolantsVSToPS Interps,
+	float3 TranslatedWorldOffsetCm)
+{
+	FDFInverseMatrix WorldToLocal;
+#if VF_USE_PRIMITIVE_SCENE_DATA && !SHADER_USES_PRIMITIVE_UBO
+	WorldToLocal = GetInstanceSceneData(Interps.InstanceId).WorldToLocal;
+#else
+	WorldToLocal = GetPrimitiveData(VertexFactoryGetPrimitiveId(Interps)).WorldToLocal;
+#endif
+	const float3 UnrealLocalOffsetCm = DFMultiplyVector(TranslatedWorldOffsetCm, WorldToLocal);
+	return Convert_lilToon_UnrealLocalCmToUnityObjectM(UnrealLocalOffsetCm);
+}
+
+float3 Evaluate_lilToon_TessellationPosition(
+	float3 Positions[3],
+	float3 Normals[3],
+	float3 Bary)
+{
+	float3 Position =
+		Positions[0] * Bary.x +
+		Positions[1] * Bary.y +
+		Positions[2] * Bary.z;
+	const float ShrinkCm = saturate(lilTessellationControls.z);
+	float3 PointOffsets[3];
+	UNROLL
+	for (uint ControlPoint = 0; ControlPoint < 3; ++ControlPoint)
+	{
+		PointOffsets[ControlPoint] = Normals[ControlPoint] *
+			(dot(Positions[ControlPoint], Normals[ControlPoint]) -
+			 dot(Position, Normals[ControlPoint]) -
+			 ShrinkCm);
+	}
+	Position += (
+		PointOffsets[0] * Bary.x +
+		PointOffsets[1] * Bary.y +
+		PointOffsets[2] * Bary.z) * saturate(lilTessellationControls.y);
+	return Position;
+}
+
+#endif // LIL_UE_TESSELLATION

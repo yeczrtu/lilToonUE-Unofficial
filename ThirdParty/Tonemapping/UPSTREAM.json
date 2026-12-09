@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "retrieved": "2026-10-14",
+  "hash_policy": "SHA-256 over stored bytes, no newline normalization",
+  "files": [
+    {
+      "license": "Apache-2.0",
+      "sha256": "087a1542c8d12d2d0fb89f570057e4e8365cc04eee5bff76c6e365cfa69f3734",
+      "url": "https://raw.githubusercontent.com/KhronosGroup/ToneMapping/180b1a7bddec33f73fe41712a2963cc3ad8e5547/PBR_Neutral/pbrNeutral.glsl",
+      "path": "PBRNeutral/pbrNeutral.glsl",
+      "revision": "180b1a7bddec33f73fe41712a2963cc3ad8e5547"
+    },
+    {
+      "license": "Apache-2.0",
+      "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+      "url": "https://raw.githubusercontent.com/KhronosGroup/ToneMapping/180b1a7bddec33f73fe41712a2963cc3ad8e5547/LICENSES/Apache-2.0.txt",
+      "path": "PBRNeutral/LICENSE",
+      "revision": "180b1a7bddec33f73fe41712a2963cc3ad8e5547"
+    },
+    {
+      "sha256": "7ae3881d3bcbafe39283cc92689ed1d77ffa71685fc524843021d1c20c155bcc",
+      "url": "https://raw.githubusercontent.com/KhronosGroup/ToneMapping/180b1a7bddec33f73fe41712a2963cc3ad8e5547/.reuse/dep5",
+      "path": "PBRNeutral/dep5",
+      "role": "Upstream license assignment metadata",
+      "revision": "180b1a7bddec33f73fe41712a2963cc3ad8e5547"
+    },
+    {
+      "license": "Apache-2.0",
+      "sha256": "1e3212b67f2954721a4336c68fef1904204873835896e25c9ba77f9030aa42cd",
+      "url": "https://raw.githubusercontent.com/google/filament/cfb8e32833013d8531e64f2bfccfe8ce815797ff/filament/src/ToneMapper.cpp",
+      "path": "Filament/ToneMapper.cpp",
+      "revision": "cfb8e32833013d8531e64f2bfccfe8ce815797ff"
+    },
+    {
+      "license": "Apache-2.0",
+      "sha256": "0e1b0434f4ebf2358703cab569175e5905b2912553d61925f6fcad817ddc4ad0",
+      "url": "https://raw.githubusercontent.com/google/filament/cfb8e32833013d8531e64f2bfccfe8ce815797ff/filament/src/ColorSpaceUtils.h",
+      "path": "Filament/ColorSpaceUtils.h",
+      "revision": "cfb8e32833013d8531e64f2bfccfe8ce815797ff"
+    },
+    {
+      "license": "Apache-2.0",
+      "sha256": "02d70b593dd8e9355dd8e1ca8d13c303bee5bcaf3065b66ff6e4f534e1e6a2c1",
+      "url": "https://raw.githubusercontent.com/google/filament/cfb8e32833013d8531e64f2bfccfe8ce815797ff/LICENSE",
+      "path": "Filament/LICENSE",
+      "revision": "cfb8e32833013d8531e64f2bfccfe8ce815797ff"
+    },
+    {
+      "license": "MIT",
+      "sha256": "94df7e7e310b9423ebb5aaaa29416f376ebbae66e0948fb259f8688314b29822",
+      "url": "https://blog.selfshadow.com/publications/s2025-shading-course/pdi/supplemental/gt7_tone_mapping.cpp",
+      "path": "GT7/gt7_tone_mapping.cpp",
+      "version": "1.0 (2025-08-10)"
+    },
+    {
+      "license": "MIT",
+      "extraction": "Embedded license, comment prefixes removed",
+      "url": "https://blog.selfshadow.com/publications/s2025-shading-course/pdi/supplemental/gt7_tone_mapping.cpp",
+      "path": "GT7/LICENSE",
+      "sha256": "47375907515b4627b7c67aee267ce9573894fe38180ae4b5994cdcabe64d7dc2"
+    },
+    {
+      "license": "MIT",
+      "extraction": "First HTML pre code block, tags removed, HTML entities decoded, UTF-8 without BOM",
+      "url": "https://allenwp.com/blog/2025/05/29/allenwp-tonemapping-curve/",
+      "path": "AllenWP/allenwp_curve.glsl",
+      "sha256": "4e97725910ff979d8235a4fff4d03cbf0da4aac0c5a2155b0b5cbadc34d9ccca"
+    },
+    {
+      "license": "MIT",
+      "extraction": "Second HTML pre code block, tags removed, HTML entities decoded, UTF-8 without BOM",
+      "url": "https://allenwp.com/blog/2025/05/29/allenwp-tonemapping-curve/",
+      "path": "AllenWP/allenwp_parameters.cpp",
+      "sha256": "949adf8226abb7152791c92880333ff096befacdfcdbcbaa159ae3ed1e53b6b0"
+    },
+    {
+      "license": "MIT",
+      "extraction": "Embedded first code-block license, comment delimiters removed",
+      "url": "https://allenwp.com/blog/2025/05/29/allenwp-tonemapping-curve/",
+      "path": "AllenWP/LICENSE",
+      "sha256": "370909edadc6907955f1d5a6b07570b53816786861b300a9a249ab7e04f11872"
+    }
+  ]
+}

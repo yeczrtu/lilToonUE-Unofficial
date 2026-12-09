@@ -1,0 +1,113 @@
+#pragma once
+
+#include "/Plugin/lilToonUE/Private/lilToonIDMask.ush"
+
+#if VERTEXSHADER
+// The render vertex index of the drawn LOD, in UE's vertex order after the mesh build. GPUSkin
+// declares SV_VertexID only for morph/cloth, so the other GPUSkin permutations take it here.
+#if defined(GPUSkinVF) && !(GPUSKIN_MORPH_BLEND || GPUSKIN_APEX_CLOTH)
+#define LILTOON_RENDER_VERTEX_INPUT , uint lilRenderVertexID : SV_VertexID
+#define LILTOON_RENDER_VERTEX_ID lilRenderVertexID
+#else
+#define LILTOON_RENDER_VERTEX_INPUT
+#if defined(GPUSkinVF)
+#define LILTOON_RENDER_VERTEX_ID Input.VertexID
+#elif defined(VF_VertexOffset)
+// Local VF (and the skin cache passthrough) index their buffers like this; the offset is non-zero
+// only where SV_VertexID excludes the draw's base vertex.
+#define LILTOON_RENDER_VERTEX_ID ((uint)LocalVF.VertexFetch_Parameters[VF_VertexOffset] + Input.VertexId)
+#else
+#define LILTOON_RENDER_VERTEX_ID Input.VertexId
+#endif
+#endif
+
+// Reads UVn.x of this vertex from the vertex factory. A channel the mesh does not carry is
+// unavailable: Local VF would repeat the previous channel instead, which Unity does not do.
+// GPUSkin exposes UV0..UV3 only and cannot report the mesh's channel count here.
+bool TryGet_lilToon_VertexFactoryIDMaskSource(
+	FVertexFactoryInput Input,
+	FMaterialVertexParameters VertexParameters,
+	uint Channel,
+	out float OutRaw)
+{
+	OutRaw = 0.0f;
+#if defined(VF_NumTexcoords_Index)
+	const uint NumTexCoords = (uint)LocalVF.VertexFetch_Parameters[VF_NumTexcoords_Index];
+	if (Channel >= NumTexCoords)
+	{
+		return false;
+	}
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 0
+	if (Channel == 0u) { OutRaw = VertexParameters.TexCoords[0].x; return true; }
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 1
+	if (Channel == 1u) { OutRaw = VertexParameters.TexCoords[1].x; return true; }
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 2
+	if (Channel == 2u) { OutRaw = VertexParameters.TexCoords[2].x; return true; }
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 3
+	if (Channel == 3u) { OutRaw = VertexParameters.TexCoords[3].x; return true; }
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 4
+	if (Channel == 4u) { OutRaw = VertexParameters.TexCoords[4].x; return true; }
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 5
+	if (Channel == 5u) { OutRaw = VertexParameters.TexCoords[5].x; return true; }
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 6
+	if (Channel == 6u) { OutRaw = VertexParameters.TexCoords[6].x; return true; }
+#endif
+#if NUM_MATERIAL_TEXCOORDS_VERTEX > 7
+	if (Channel == 7u) { OutRaw = VertexParameters.TexCoords[7].x; return true; }
+#endif
+#if defined(VF_NumTexcoords_Index) && MANUAL_VERTEX_FETCH
+	// The dedicated passes compile 4 material texcoords; manual vertex fetch still reaches UV4..UV7.
+	if (Channel < 8u)
+	{
+		OutRaw = LocalVF.VertexFetch_TexCoordBuffer[
+			NumTexCoords * ((uint)LocalVF.VertexFetch_Parameters[VF_VertexOffset] + Input.VertexId) + Channel].x;
+		return true;
+	}
+#endif
+	return false;
+}
+
+// Resolves the ID Mask input of one vertex. VertexID is UE's render vertex index; the importer drops
+// ID Mask settings that refer to Unity's vertex order.
+bool TryGet_lilToon_IDMaskSource(
+	FVertexFactoryInput Input,
+	FMaterialVertexParameters VertexParameters,
+	uint RenderID,
+	out float OutRaw)
+{
+	OutRaw = 0.0f;
+	const uint Source = Get_lilToon_IDMaskSource();
+	if (Source == 4u)
+	{
+		OutRaw = (float)RenderID;
+		return true;
+	}
+	return TryGet_lilToon_VertexFactoryIDMaskSource(Input, VertexParameters, Source < 4u ? Source : Source - 1u, OutRaw);
+}
+
+// Returns the interpolated slot. bHidePass is false where upstream keeps masked vertices
+// (ShadowCaster): those passes still carry the dissolve flags.
+float4 Evaluate_lilToon_IDMaskVertex(
+	FVertexFactoryInput Input,
+	FMaterialVertexParameters VertexParameters,
+	uint RenderID,
+	bool bHidePass,
+	out bool bOutHidden)
+{
+	bOutHidden = false;
+	if (!Is_lilToon_IDMaskEnabled())
+	{
+		return LILTOON_IDMASK_SLOT_DEFAULT;
+	}
+	float Raw = 0.0f;
+	const bool bAvailable = TryGet_lilToon_IDMaskSource(Input, VertexParameters, RenderID, Raw);
+	return Make_lilToon_IDMaskSlot(bAvailable, Raw, bHidePass, bOutHidden);
+}
+#endif

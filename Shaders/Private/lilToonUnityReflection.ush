@@ -1,0 +1,68 @@
+#ifndef LILTOON_UNITY_REFLECTION_INCLUDED
+#define LILTOON_UNITY_REFLECTION_INCLUDED
+TextureCube lilUnityProbeCube0;
+TextureCube lilUnityProbeCube1;
+float4 lilUnityProbeControls;
+float4 lilUnityProbePosition[2];
+float4 lilUnityProbeMin[3];
+float4 lilUnityProbeMax[2];
+float4 lilUnityProbeHDR[3];
+
+// Unity built-in shaders (MIT; ThirdParty/UnityBuiltinShaders/LICENSE): DecodeHDR (UnityCG.cginc),
+// BoxProjectedCubemapDirection (UnityStandardUtils.cginc) and the roughness-to-mip
+// mapping (UnityImageBasedLighting.cginc).
+float3 Decode_lilToon_UnityCube(float4 Sample, uint Index)
+{
+	float4 Decode = lilUnityProbeHDR[Index];
+	float Alpha = Decode.w * (Sample.a - 1.0f) + 1.0f;
+	bool Gamma = lilUnityProbeMin[Index].w > 0.5f;
+	float3 Color = Decode.x * (Gamma ? Alpha : pow(Alpha, Decode.y)) * Sample.rgb;
+	// Raw texels are filtered in the exported source space before any conversion.
+	if (Gamma != (Is_lilToon_SourceGamma()))
+		Color = Gamma ? GammaToLinear_lilToon_Unity(Color) : LinearToGamma_lilToon_Unity(Color);
+	return Color;
+}
+
+// lilToon's IsEmpty(unity_SpecCube0): Unity binds a 1x1 cube when no reflection data exists.
+bool Is_lilToon_UnityProbeEmpty()
+{
+	uint Width, Height, Levels;
+	lilUnityProbeCube0.GetDimensions(0, Width, Height, Levels);
+	return Width < 15u;
+}
+
+float3 Sample_lilToon_UnityProbe(uint Index, float3 Direction, float3 Position, float P)
+{
+	if (lilUnityProbePosition[Index].w > 0.0f)
+	{
+		float3 R = normalize(Direction);
+		float3 MaxDistance = (lilUnityProbeMax[Index].xyz - Position) / R;
+		float3 MinDistance = (lilUnityProbeMin[Index].xyz - Position) / R;
+		// Scalar conditions compile under both HLSL 2018 (SM5) and HLSL 2021 (SM6).
+		float3 Distance = float3(
+			R.x > 0.0f ? MaxDistance.x : MinDistance.x,
+			R.y > 0.0f ? MaxDistance.y : MinDistance.y,
+			R.z > 0.0f ? MaxDistance.z : MinDistance.z);
+		Direction = Position - lilUnityProbePosition[Index].xyz + R * min(min(Distance.x, Distance.y), Distance.z);
+	}
+	Direction = Convert_lilToon_UnrealWorldDirectionToUnityWorld(Direction);
+	float Mip = P * (10.2f - 4.2f * P);
+	float4 Sample;
+	// UnityGI_IndirectSpecular reads probe 1 with probe 0's sampler (UNITY_PASS_TEXCUBE_SAMPLER).
+	if (lilUnityProbeMax[0].w > 0.5f)
+		Sample = Index == 0u ? lilUnityProbeCube0.SampleLevel(GlobalTrilinearWrappedSampler, Direction, Mip)
+			: lilUnityProbeCube1.SampleLevel(GlobalTrilinearWrappedSampler, Direction, Mip);
+	else
+		Sample = Index == 0u ? lilUnityProbeCube0.SampleLevel(GlobalBilinearWrappedSampler, Direction, Mip)
+			: lilUnityProbeCube1.SampleLevel(GlobalBilinearWrappedSampler, Direction, Mip);
+	return Decode_lilToon_UnityCube(Sample, Index);
+}
+
+float3 Sample_lilToon_UnityProbes(float3 Direction, float3 Position, float P)
+{
+	float3 Env0 = Sample_lilToon_UnityProbe(0u, Direction, Position, P);
+	if (lilUnityProbeControls.y > 1.5f && lilUnityProbeControls.z < 0.99999f)
+		return lerp(Sample_lilToon_UnityProbe(1u, Direction, Position, P), Env0, lilUnityProbeControls.z);
+	return Env0;
+}
+#endif

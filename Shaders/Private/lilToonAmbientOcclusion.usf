@@ -1,0 +1,603 @@
+// lilToonAmbientOcclusion.usf
+// Ambient occlusion of the lilToon Post Process Volume (lilToonAmbientOcclusion.cpp). The lilToon color is darkened
+// once the surfaces of Unity render queue 2500 and below are drawn:
+//   Prepare     view depth of every texel of the lilToon view: positive where lilToon receives the occlusion,
+//               negative for everything else, which only occludes.
+//   DepthMip    every other texel of the mip above, so the far taps of a pixel read few distinct texels.
+//   Visibility  visibility bitmask (Therrien, Levesque, Gilet 2023, "Screen Space Indirect Lighting with Visibility
+//               Bitmask"): slices through the view vector of each pixel; the depth taps of a slice mark the sectors
+//               of the hemisphere around the normal that they block, each tap as a slab of constant thickness.
+//               The Ray Traced method writes the same visibility instead (lilToonRayTracedAmbientOcclusion.usf).
+//   Denoise     5x5 filter over the receivers of the same surface.
+//   Factor      only with a multi-bounce fill-in, a remap or cavity: the factor of each color channel, from the
+//               visibility and the lilToon color. The cavity darkens concave bends of the surface and brightens
+//               convex folds, from the normals of the receiver prepass.
+//   Apply       multiplies the lilToon color by the factor: lerp(1, color, intensity x occlusion), taken towards 1
+//               by the receive strength of the material that owns the depth of each sample (receive mask).
+// Positions are in view space (x right, y up, z depth) in centimeters. Texel positions are relative to the lilToon view.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+// Texels without an occluder are this far away.
+#define AO_FAR_DEPTH 1.0e8f
+// Sectors of a slice's hemisphere: the bits of one uint.
+#define AO_SECTOR_COUNT 32
+// A tap reads the depth mip whose texel is at most 1/16 of its distance from the pixel. Occluders narrower than that
+// can fall between the texels the mip keeps.
+#define AO_MIP_DISTANCE_LOG2 4.0f
+
+#if AO_PREPARE
+#if AO_SAMPLES > 1
+Texture2DMS<float4> lilColorTextureMS;
+Texture2DMS<float> lilDepthTextureMS;
+#else
+Texture2D lilColorTexture;
+Texture2D<float> lilDepthTexture;
+#endif
+#if AO_SCENE_DEPTH_MS
+Texture2DMS<float> SceneDepthTextureMS;
+#else
+Texture2D<float> SceneDepthTexture;
+#endif
+// First texel of the lilToon view in the lilToon targets.
+int2 AOLilViewMin;
+// lilToon texel position -> scene depth texture UV, the mapping of the scene depth copy into lilDepth.
+FScreenTransform LilTexelToSceneDepthUV;
+float2 SceneDepthTextureExtent;
+// 1 when lilDepth starts as a copy of the scene depth, 0 when it starts cleared.
+uint bAOSceneDepth;
+// 1 when a receiver must have written its own depth, 0 when the scene depth already holds lilToon depth and coverage
+// alone identifies a receiver.
+uint bAOReceiversWriteDepth;
+// 1 when texels of the scene depth copy occlude, 0 when they count as far away.
+uint bAOSceneOccluders;
+
+// Coverage of the lilToon drawn so far and its depth: the nearest sample, like the scene depth writeback.
+void Load_lilToon_AOSurface(int2 Pixel, out float OutCoverage, out float OutDeviceZ)
+{
+#if AO_SAMPLES > 1
+	OutCoverage = lilColorTextureMS.Load(Pixel, 0).a;
+	OutDeviceZ = lilDepthTextureMS.Load(Pixel, 0);
+	[unroll]
+	for (uint SampleIndex = 1u; SampleIndex < AO_SAMPLES; ++SampleIndex)
+	{
+		OutCoverage += lilColorTextureMS.Load(Pixel, SampleIndex).a;
+		OutDeviceZ = NearestDeviceDepth(OutDeviceZ, lilDepthTextureMS.Load(Pixel, SampleIndex));
+	}
+#else
+	OutCoverage = lilColorTexture.Load(int3(Pixel, 0)).a;
+	OutDeviceZ = lilDepthTexture.Load(int3(Pixel, 0));
+#endif
+}
+
+// The scene depth that the copy wrote into this lilToon texel.
+float Load_lilToon_AOSceneDepth(int2 Pixel)
+{
+	const float2 SceneUV = ApplyScreenTransform(float2(Pixel) + 0.5f, LilTexelToSceneDepthUV);
+	const int2 ScenePixel = (int2)clamp(floor(SceneUV * SceneDepthTextureExtent), 0.0f.xx, max(SceneDepthTextureExtent - 1.0f, 0.0f.xx));
+#if AO_SCENE_DEPTH_MS
+	return SceneDepthTextureMS.Load(ScenePixel, 0);
+#else
+	return SceneDepthTexture.Load(int3(ScenePixel, 0));
+#endif
+}
+
+void PreparePS(float4 SvPosition : SV_POSITION, out float OutDepth : SV_Target0)
+{
+	const int2 Pixel = AOLilViewMin + int2(SvPosition.xy);
+	float Coverage;
+	float DeviceZ;
+	Load_lilToon_AOSurface(Pixel, Coverage, DeviceZ);
+	const float SeedDeviceZ = bAOSceneDepth != 0u ? Load_lilToon_AOSceneDepth(Pixel) : FarDepthValue;
+	// lilToon that writes no depth (translucent) leaves the seed in lilDepth. Over the scene it has no depth of its own
+	// to be occluded at; over lilToon that wrote its depth it receives that surface's occlusion.
+	const bool bOwnDepth = DeviceZ != SeedDeviceZ;
+	const bool bReceiver = Coverage > 0.0f && (bOwnDepth || bAOReceiversWriteDepth == 0u);
+	const bool bOccluder = bReceiver || bOwnDepth || (bAOSceneDepth != 0u && bAOSceneOccluders != 0u);
+	const float Depth = bOccluder ? clamp(ConvertFromDeviceZ(DeviceZ), 1.0e-3f, AO_FAR_DEPTH) : AO_FAR_DEPTH;
+	OutDepth = bReceiver ? Depth : -Depth;
+}
+#endif
+
+#if AO_DEPTH_MIP
+// One mip each: the first of the 2x2 texels of the mip above. Texel (x, y) of mip m is texel (x << m, y << m) of the
+// prepared depth, so a tap knows the exact position of the depth it reads and a flat surface stays flat in every mip.
+// A minimum or an average would lift a slanted surface towards the camera and occlude the surface around it.
+Texture2D<float> AODepthInput;
+
+void DepthMipPS(float4 SvPosition : SV_POSITION, out float OutDepth : SV_Target0)
+{
+	OutDepth = AODepthInput.Load(int3(int2(SvPosition.xy) * 2, 0));
+}
+#endif
+
+#if AO_VISIBILITY || AO_DENOISE
+#include "/Plugin/lilToonUE/Private/lilToonAmbientOcclusionCommon.ush"
+#endif
+
+#if AO_VISIBILITY
+// Radius and occluder thickness in centimeters, and the radius in texels at depth 1 (perspective) or at any depth
+// (orthographic).
+float AORadiusPixels;
+float AOThickness;
+uint AOSliceCount;
+uint AOStepCount;
+// Last mip of the prepared depth.
+float AOMaxMip;
+// Texel positions that hold a prepared depth: a tap outside them ends its side of the slice, like one outside the view.
+float2 AOTapMin;
+float2 AOTapMax;
+
+// The sectors whose centers lie in [MinU, MaxU), where 0 to 1 spans the hemisphere of a slice.
+uint Get_lilToon_AOSectors(float MinU, float MaxU)
+{
+	const uint First = (uint)floor(saturate(MinU) * AO_SECTOR_COUNT + 0.5f);
+	const uint End = (uint)floor(saturate(MaxU) * AO_SECTOR_COUNT + 0.5f);
+	const uint Count = End > First ? End - First : 0u;
+	// A shift by the full width of a uint is undefined.
+	return Count >= AO_SECTOR_COUNT ? 0xFFFFFFFFu : ((1u << Count) - 1u) << First;
+}
+
+// OutVisibility: the unoccluded share of the hemisphere around the normal, 1 for texels that are not receivers.
+void VisibilityPS(float4 SvPosition : SV_POSITION, out float OutVisibility : SV_Target0)
+{
+	const int2 Texel = int2(SvPosition.xy);
+	const float CenterDepth = AODepthTexture.Load(int3(Texel, 0));
+	OutVisibility = 1.0f;
+	if (CenterDepth <= 0.0f)
+	{
+		return;
+	}
+	const float2 Center = float2(Texel) + 0.5f;
+	const float3 Position = Get_lilToon_AOViewPosition(Center, CenterDepth);
+	// Towards the camera.
+	const float3 ViewVector = AOPerspective != 0.0f ? -normalize(Position) : float3(0.0f, 0.0f, -1.0f);
+	const float3 Normal = Get_lilToon_AONormal(Texel, Position, ViewVector);
+	const float RadiusPixels = max(AORadiusPixels / (AOPerspective != 0.0f ? Position.z : 1.0f), 1.0f);
+
+	// The same pattern every frame: nothing after this accumulates over time, so a pattern that changed would flicker.
+	const float SliceNoise = InterleavedGradientNoise(SvPosition.xy, 0.0f);
+	const float StepNoise = InterleavedGradientNoise(SvPosition.xy, 1.0f);
+
+	float Visibility = 0.0f;
+	for (uint Slice = 0u; Slice < AOSliceCount; ++Slice)
+	{
+		// Each slice is a plane through the view vector; together they are evenly turned over half a turn.
+		float2 Direction;
+		sincos((Slice + SliceNoise) * (PI / AOSliceCount), Direction.y, Direction.x);
+		// In the slice: the view vector and the tangent at a right angle to it, on the side of the screen direction.
+		const float3 ScreenDirection = float3(Direction.x, -Direction.y, 0.0f);
+		const float3 Tangent = normalize(ScreenDirection - ViewVector * dot(ScreenDirection, ViewVector));
+		const float3 Axis = cross(Tangent, ViewVector);
+		// Angles are measured from the view vector towards the tangent. The hemisphere of the slice is centered on the
+		// normal projected into it.
+		const float3 NormalInSlice = float3(dot(Normal, Tangent), dot(Normal, ViewVector), dot(Normal, Axis));
+		const float NormalAngle = atan2(NormalInSlice.x, max(NormalInSlice.y, 1.0e-6f));
+		// A tap is read at a texel center, a little off the slice. It is moved back into the slice along the tangent
+		// plane of the surface, which keeps its height above the surface: taps on a flat surface stay on its horizon.
+		const float2 IntoSlice = NormalInSlice.xy * (NormalInSlice.z / max(dot(NormalInSlice.xy, NormalInSlice.xy), 1.0e-6f));
+		// Each slice and each side of it places its taps differently (R2 sequence step).
+		const float SliceStepNoise = frac(StepNoise + Slice * 0.7548776662f);
+
+		uint Sectors = 0u;
+		[unroll]
+		for (int Side = -1; Side <= 1; Side += 2)
+		{
+			const float SideNoise = Side > 0 ? SliceStepNoise : frac(SliceStepNoise + 0.5f);
+			for (uint Step = 0u; Step < AOStepCount; ++Step)
+			{
+				// Denser near the pixel, from one texel away to the radius.
+				const float Fraction = (Step + SideNoise) / AOStepCount;
+				const float Distance = lerp(1.0f, RadiusPixels, Fraction * Fraction);
+				const float2 Tap = Center + Direction * (Side * Distance);
+				if (any(Tap < AOTapMin) || any(Tap >= AOTapMax))
+				{
+					break;
+				}
+				const int Mip = (int)clamp(floor(log2(Distance)) - AO_MIP_DISTANCE_LOG2, 0.0f, AOMaxMip);
+				const int2 MipTexel = min(int2(Tap) >> Mip, max(AOViewSize >> Mip, 1) - 1);
+				const float TapDepth = AODepthTexture.Load(int3(MipTexel, Mip));
+				// The front of the occluder, at the first texel that the mip texel covers, whose depth it holds. Its back
+				// is the front moved away from the camera by the thickness.
+				const float3 Front = Get_lilToon_AOViewPosition(float2(MipTexel << Mip) + 0.5f, TapDepth) - Position;
+				const float2 FrontInSlice = float2(dot(Front, Tangent), dot(Front, ViewVector)) + dot(Front, Axis) * IntoSlice;
+				const float2 Angles = float2(
+					atan2(FrontInSlice.x, FrontInSlice.y),
+					atan2(FrontInSlice.x, FrontInSlice.y - AOThickness));
+				const float2 U = (Angles - NormalAngle) * (1.0f / PI) + 0.5f;
+				Sectors |= Get_lilToon_AOSectors(min(U.x, U.y), max(U.x, U.y));
+			}
+		}
+		Visibility += 1.0f - (float)countbits(Sectors) * (1.0f / AO_SECTOR_COUNT);
+	}
+	OutVisibility = Visibility / AOSliceCount;
+}
+#endif
+
+#if AO_DENOISE
+Texture2D<float> AOVisibilityTexture;
+// Texels between the taps of the 5x5 filter. A later pass with a wider step reaches farther for the same cost.
+int AODenoiseStep;
+
+// Averages the visibility over the receivers around a pixel that lie on its surface: on the plane through its depth
+// and the depth of its neighbors, within about two texels of depth.
+void DenoisePS(float4 SvPosition : SV_POSITION, out float OutVisibility : SV_Target0)
+{
+	const int2 Texel = int2(SvPosition.xy);
+	const float CenterDepth = AODepthTexture.Load(int3(Texel, 0));
+	OutVisibility = 1.0f;
+	if (CenterDepth <= 0.0f)
+	{
+		return;
+	}
+	const int2 Last = AOViewSize - 1;
+	const float Left = AODepthTexture.Load(int3(max(Texel.x - 1, 0), Texel.y, 0));
+	const float Right = AODepthTexture.Load(int3(min(Texel.x + 1, Last.x), Texel.y, 0));
+	const float Up = AODepthTexture.Load(int3(Texel.x, max(Texel.y - 1, 0), 0));
+	const float Down = AODepthTexture.Load(int3(Texel.x, min(Texel.y + 1, Last.y), 0));
+	const float2 Slope = float2(
+		Use_lilToon_AOSecondNeighbor(CenterDepth, Left, Right, Texel.x > 0, Texel.x < Last.x) ? abs(Right) - CenterDepth : CenterDepth - abs(Left),
+		Use_lilToon_AOSecondNeighbor(CenterDepth, Up, Down, Texel.y > 0, Texel.y < Last.y) ? abs(Down) - CenterDepth : CenterDepth - abs(Up));
+	// Two texels at the pixel's depth.
+	const float Tolerance = 2.0f * AOTexelToViewRay.x * (AOPerspective != 0.0f ? CenterDepth : 1.0f);
+
+	static const float Binomial[5] = { 1.0f, 4.0f, 6.0f, 4.0f, 1.0f };
+	float Sum = 0.0f;
+	float WeightSum = 0.0f;
+	for (int Y = -2; Y <= 2; ++Y)
+	{
+		for (int X = -2; X <= 2; ++X)
+		{
+			const int2 Offset = int2(X, Y) * AODenoiseStep;
+			const int2 Tap = Texel + Offset;
+			if (any(Tap < 0) || any(Tap > Last))
+			{
+				continue;
+			}
+			const float TapDepth = AODepthTexture.Load(int3(Tap, 0));
+			if (TapDepth <= 0.0f)
+			{
+				continue;
+			}
+			// A steep surface curves more in depth per texel, so it gets more room.
+			const float Along = dot(Slope, float2(Offset));
+			const float Weight = Binomial[X + 2] * Binomial[Y + 2] *
+				saturate(1.0f - abs(TapDepth - (CenterDepth + Along)) / (Tolerance + 0.25f * abs(Along)));
+			Sum += Weight * AOVisibilityTexture.Load(int3(Tap, 0));
+			WeightSum += Weight;
+		}
+	}
+	// The center always weighs in.
+	OutVisibility = Sum / WeightSum;
+}
+#endif
+
+#if AO_FACTOR || AO_APPLY
+// Color of full occlusion and the strength of the occlusion.
+float3 AOColor;
+float AOIntensity;
+
+// What the lilToon color is multiplied by for an occlusion of 0 (none) to 1.
+float3 Get_lilToon_AOFactor(float3 Occlusion)
+{
+	return lerp(1.0f.xxx, AOColor, saturate(AOIntensity * Occlusion));
+}
+#endif
+
+#if AO_FACTOR
+// First texel of the lilToon view in the lilToon targets.
+int2 AOLilViewMin;
+
+#if AO_FACTOR_CAVITY
+#include "/Plugin/lilToonUE/Private/lilToonAmbientOcclusionCommon.ush"
+
+// The bend of the surface is its curvature in world units, so a part looks the same at every distance and lilToon
+// screen percentage: how far the unit normals of the two neighbors of a pixel differ, divided by the distance between
+// the two surface points (1 / centimeters), times this length (centimeters). A smooth part of radius R bends by
+// length / R along each axis it curves in, however large it is on screen; a crease, whose normals differ within a
+// texel, bends by their difference times length / (distance of the neighbors), so it is full when seen close and fades
+// with distance.
+#define AO_CAVITY_REFERENCE_LENGTH 0.3f
+// The line starts where the bend exceeds the first value and is full at the second. Below the first lie limbs and
+// strands of hair of radius 2 cm and more, heads, and what the faces of a smooth low-poly mesh differ by.
+#define AO_CAVITY_MIN_BEND 0.15f
+#define AO_CAVITY_FULL_BEND 1.0f
+// The bright line of a ridge is drawn only at a fold. A smooth round part and a fold can bend alike between the two
+// neighbors of a pixel, but across twice the distance a smooth curve keeps its curvature while the normals of a fold
+// differ no more than before, which halves it. Twice the difference of the two measurements is the bend of the fold
+// alone: the whole bend at an edge, nothing on a strand of hair or a finger however thin. Start and full value of the
+// line, as for the bend.
+#define AO_CAVITY_MIN_FOLD 0.15f
+#define AO_CAVITY_FULL_FOLD 1.0f
+// A neighbor lies on the surface of the pixel when the depth across the three is no farther from a straight line than
+// this many texels at the pixel's depth. A right-angled crease is two texels off; a silhouette or another part is more.
+#define AO_CAVITY_SURFACE_TEXELS 4.0f
+// The receiver prepass draws the surface that owns a prepared depth when the two depths differ by no more than this
+// (centimeters) plus the depth step to the nearer neighbors. An outline, a fur shell or a transparent surface in
+// front of what the prepass drew is farther off. With multisampled lilToon targets the prepared depth is that of the
+// nearest sample, up to half a texel from the pixel center where the prepass has its one sample, so half the depth
+// step to the farther neighbors is allowed on top (AOCavitySampleSlack).
+#define AO_CAVITY_PREPASS_DEPTH 0.25f
+
+// Targets of the receiver prepass (lilToonPassBase.usf, LIL_SHADOW_RECEIVER_OUTPUT), laid out like the lilToon targets:
+// octahedral world normal, coverage in bit 7 of the mask, device depth.
+Texture2D<float2> AOReceiverNormalTexture;
+Texture2D<uint> AOReceiverMaskTexture;
+Texture2D<float> AOReceiverDepthTexture;
+// Strength of the dark line in concave bends and of the bright line on convex ones.
+float AOCavityValley;
+float AOCavityRidge;
+// 0.5 when the lilToon targets are multisampled, 0 otherwise.
+float AOCavitySampleSlack;
+
+// Unit vector of an octahedral encoding in [-1, 1].
+float3 Decode_lilToon_AOOctahedralNormal(float2 Encoded)
+{
+	float3 Normal = float3(Encoded, 1.0f - abs(Encoded.x) - abs(Encoded.y));
+	if (Normal.z < 0.0f)
+	{
+		Normal.xy = (1.0f - abs(Normal.yx)) * select(Normal.xy >= 0.0f, 1.0f, -1.0f);
+	}
+	return normalize(Normal);
+}
+
+// The view-space normal that the receiver prepass drew at a texel, when the texel is a receiver and the prepass drew
+// the surface that owns its prepared depth. OutDepth: the prepared depth.
+bool Load_lilToon_AOCavityNormal(int2 Texel, float DepthTolerance, out float3 OutNormal, out float OutDepth)
+{
+	OutNormal = 0.0f.xxx;
+	OutDepth = 0.0f;
+	if (any(Texel < 0) || any(Texel >= AOViewSize))
+	{
+		return false;
+	}
+	OutDepth = AODepthTexture.Load(int3(Texel, 0));
+	const int3 Pixel = int3(AOLilViewMin + Texel, 0);
+	if (OutDepth <= 0.0f ||
+		(AOReceiverMaskTexture.Load(Pixel) & 0x80u) == 0u ||
+		abs(ConvertFromDeviceZ(AOReceiverDepthTexture.Load(Pixel)) - OutDepth) > DepthTolerance)
+	{
+		return false;
+	}
+	OutNormal = mul(float4(Decode_lilToon_AOOctahedralNormal(AOReceiverNormalTexture.Load(Pixel)), 0.0f), View.TranslatedWorldToView).xyz;
+	return true;
+}
+
+// How much the surface bends at a receiver: positive where it bends away from the camera on both sides (a ridge),
+// negative where it bends towards it (a valley). Along each screen axis it is the difference of the normals of the two
+// neighbors along that axis, which is 0 on a flat surface whatever its slope, over the distance between their surface
+// points. An axis counts only when both neighbors lie on the pixel's surface.
+// OutAxisCurvature: the curvature along x and y (1 / centimeters), 0 for an axis that does not count (bOutAxis).
+// OutDepthTolerance: how far the receiver prepass may be from the prepared depth around this pixel.
+float Get_lilToon_AOCavityBend(int2 Texel, float CenterDepth, out float2 OutAxisCurvature, out bool2 bOutAxis, out float OutDepthTolerance)
+{
+	OutAxisCurvature = 0.0f.xx;
+	bOutAxis = bool2(false, false);
+	const float TexelSize = AOTexelToViewRay.x * (AOPerspective != 0.0f ? CenterDepth : 1.0f);
+	// Depth step to the nearer neighbor of each axis: the slope of the pixel's own surface, also next to a silhouette.
+	const float Left = abs(AODepthTexture.Load(int3(max(Texel.x - 1, 0), Texel.y, 0)));
+	const float Right = abs(AODepthTexture.Load(int3(min(Texel.x + 1, AOViewSize.x - 1), Texel.y, 0)));
+	const float Up = abs(AODepthTexture.Load(int3(Texel.x, max(Texel.y - 1, 0), 0)));
+	const float Down = abs(AODepthTexture.Load(int3(Texel.x, min(Texel.y + 1, AOViewSize.y - 1), 0)));
+	const float2 StepX = abs(float2(Left, Right) - CenterDepth);
+	const float2 StepY = abs(float2(Up, Down) - CenterDepth);
+	const float DepthTolerance = AO_CAVITY_PREPASS_DEPTH +
+		min(StepX.x, StepX.y) + min(StepY.x, StepY.y) +
+		AOCavitySampleSlack * (max(StepX.x, StepX.y) + max(StepY.x, StepY.y));
+	OutDepthTolerance = DepthTolerance;
+
+	float3 Normal;
+	float Depth;
+	if (!Load_lilToon_AOCavityNormal(Texel, DepthTolerance, Normal, Depth))
+	{
+		return 0.0f;
+	}
+	float3 NormalLeft, NormalRight, NormalUp, NormalDown;
+	float DepthLeft, DepthRight, DepthUp, DepthDown;
+	const bool bLeft = Load_lilToon_AOCavityNormal(Texel - int2(1, 0), DepthTolerance, NormalLeft, DepthLeft);
+	const bool bRight = Load_lilToon_AOCavityNormal(Texel + int2(1, 0), DepthTolerance, NormalRight, DepthRight);
+	const bool bUp = Load_lilToon_AOCavityNormal(Texel - int2(0, 1), DepthTolerance, NormalUp, DepthUp);
+	const bool bDown = Load_lilToon_AOCavityNormal(Texel + int2(0, 1), DepthTolerance, NormalDown, DepthDown);
+	const float SurfaceTolerance = AO_CAVITY_SURFACE_TEXELS * TexelSize;
+
+	const float2 Center = float2(Texel) + 0.5f;
+	float Curvature = 0.0f;
+	if (bLeft && bRight && abs(DepthLeft + DepthRight - 2.0f * CenterDepth) <= SurfaceTolerance)
+	{
+		const float3 Span =
+			Get_lilToon_AOViewPosition(Center + float2(1.0f, 0.0f), DepthRight) -
+			Get_lilToon_AOViewPosition(Center - float2(1.0f, 0.0f), DepthLeft);
+		// View x points right: on a ridge the right normal leans right of the left one.
+		OutAxisCurvature.x = (NormalRight.x - NormalLeft.x) * rsqrt(max(dot(Span, Span), 1.0e-12f));
+		bOutAxis.x = true;
+		Curvature += OutAxisCurvature.x;
+	}
+	if (bUp && bDown && abs(DepthUp + DepthDown - 2.0f * CenterDepth) <= SurfaceTolerance)
+	{
+		const float3 Span =
+			Get_lilToon_AOViewPosition(Center + float2(0.0f, 1.0f), DepthDown) -
+			Get_lilToon_AOViewPosition(Center - float2(0.0f, 1.0f), DepthUp);
+		// View y points up and texel y down.
+		OutAxisCurvature.y = (NormalUp.y - NormalDown.y) * rsqrt(max(dot(Span, Span), 1.0e-12f));
+		bOutAxis.y = true;
+		Curvature += OutAxisCurvature.y;
+	}
+	return Curvature * AO_CAVITY_REFERENCE_LENGTH;
+}
+
+// The part of a convex bend that is a fold (AO_CAVITY_MIN_FOLD): per axis, twice what the curvature between the
+// neighbors one texel away exceeds the convex curvature between those two texels away by, and no more than the convex
+// curvature between the near neighbors itself. A fold keeps its whole bend, a smooth curve gives nothing, and so does
+// the flat or gently curved surface beside a valley crease, which only the far neighbors reach across. An axis whose
+// far neighbors do not lie on the pixel's surface gives nothing either, so a part only a few texels wide never
+// brightens as a whole.
+float Get_lilToon_AOCavityFold(int2 Texel, float CenterDepth, float2 AxisCurvature, bool2 bAxis, float DepthTolerance)
+{
+	const float TexelSize = AOTexelToViewRay.x * (AOPerspective != 0.0f ? CenterDepth : 1.0f);
+	// The depth of a crease is twice as far from a straight line across twice the distance.
+	const float SurfaceTolerance = 2.0f * AO_CAVITY_SURFACE_TEXELS * TexelSize;
+	const float2 Center = float2(Texel) + 0.5f;
+	float Fold = 0.0f;
+	[unroll]
+	for (int Axis = 0; Axis < 2; ++Axis)
+	{
+		const int2 Offset = Axis == 0 ? int2(2, 0) : int2(0, 2);
+		float3 NormalBefore, NormalAfter;
+		float DepthBefore, DepthAfter;
+		if (bAxis[Axis] &&
+			Load_lilToon_AOCavityNormal(Texel - Offset, DepthTolerance, NormalBefore, DepthBefore) &&
+			Load_lilToon_AOCavityNormal(Texel + Offset, DepthTolerance, NormalAfter, DepthAfter) &&
+			abs(DepthBefore + DepthAfter - 2.0f * CenterDepth) <= SurfaceTolerance)
+		{
+			const float3 Span =
+				Get_lilToon_AOViewPosition(Center + float2(Offset), DepthAfter) -
+				Get_lilToon_AOViewPosition(Center - float2(Offset), DepthBefore);
+			// As in the bend: view x points right, view y up and texel y down.
+			const float Difference = Axis == 0 ? NormalAfter.x - NormalBefore.x : NormalBefore.y - NormalAfter.y;
+			const float WideCurvature = Difference * rsqrt(max(dot(Span, Span), 1.0e-12f));
+			// Beside a valley crease the near neighbors lie on one face and the far ones straddle the crease: a concave
+			// wide measurement adds nothing, and a fold is never more than the convex bend between the near neighbors.
+			Fold += clamp(2.0f * (AxisCurvature[Axis] - max(WideCurvature, 0.0f)), 0.0f, max(AxisCurvature[Axis], 0.0f));
+		}
+	}
+	return Fold * AO_CAVITY_REFERENCE_LENGTH;
+}
+#else
+Texture2D<float> AODepthTexture;
+#endif
+
+#if AO_FACTOR_OCCLUSION
+Texture2D<float> AOVisibilityTexture;
+#if AO_SAMPLES > 1
+Texture2DMS<float4> lilColorTextureMS;
+#else
+Texture2D lilColorTexture;
+#endif
+// Share of the multi-bounce fill-in.
+float AOBounce;
+// Occlusion' = (occlusion - AORemapStart) x AOInvSoftness: the occlusion from Threshold x (1 - Softness) to
+// Threshold + (1 - Threshold) x Softness, a range as wide as Softness, becomes 0 to 1. Softness 1 keeps the occlusion
+// for every threshold (start 0, scale 1); towards 0 it becomes a step at the threshold.
+float AORemapStart;
+float AOInvSoftness;
+
+// Visibility with the light that bounces between surfaces of this albedo: the cubic fit of Jimenez, Wu, Pesce and
+// Jarabo 2016, "Practical Real-Time Strategies for Accurate Indirect Occlusion", equation 10,
+// G(A, rho) = a A^3 - b A^2 + c A. The maximum with the visibility is not part of the fit: it only keeps the fit from
+// darkening, as bounces add light.
+float3 Get_lilToon_AOMultiBounce(float Visibility, float3 Albedo)
+{
+	const float3 A = 2.0404f * Albedo - 0.3324f;
+	const float3 B = 4.7951f * Albedo - 0.6417f;
+	const float3 C = 2.7552f * Albedo + 0.6903f;
+	return max(Visibility.xxx, ((Visibility * A - B) * Visibility + C) * Visibility);
+}
+
+// The lilToon color drawn so far, straight: the average of the samples, weighted by their coverage.
+float3 Load_lilToon_AOColor(int2 Pixel)
+{
+#if AO_SAMPLES > 1
+	float4 Color = lilColorTextureMS.Load(Pixel, 0);
+	[unroll]
+	for (uint SampleIndex = 1u; SampleIndex < AO_SAMPLES; ++SampleIndex)
+	{
+		Color += lilColorTextureMS.Load(Pixel, SampleIndex);
+	}
+#else
+	const float4 Color = lilColorTexture.Load(int3(Pixel, 0));
+#endif
+	return Color.rgb / max(Color.a, 1.0e-5f);
+}
+#endif // AO_FACTOR_OCCLUSION
+
+// OutFactor: what Apply multiplies the lilToon color of a receiver by, per channel.
+void FactorPS(float4 SvPosition : SV_POSITION, out float4 OutFactor : SV_Target0)
+{
+	const int2 Texel = int2(SvPosition.xy);
+	OutFactor = 1.0f;
+	const float CenterDepth = AODepthTexture.Load(int3(Texel, 0));
+	if (CenterDepth <= 0.0f)
+	{
+		return;
+	}
+#if AO_FACTOR_OCCLUSION
+	const float Visibility = AOVisibilityTexture.Load(int3(Texel, 0));
+	// The color as drawn, lighting included, stands in for the albedo: bright surfaces light each other more. The
+	// lilToon color target holds display-referred colors in both composite locations.
+	const float3 Albedo = saturate(Load_lilToon_AOColor(AOLilViewMin + Texel));
+	const float3 Bounced = lerp(Visibility.xxx, Get_lilToon_AOMultiBounce(Visibility, Albedo), AOBounce);
+	const float3 Occlusion = saturate((1.0f - Bounced - AORemapStart) * AOInvSoftness);
+	OutFactor = float4(Get_lilToon_AOFactor(Occlusion), 1.0f);
+#endif
+#if AO_FACTOR_CAVITY
+	float2 AxisCurvature;
+	bool2 bAxis;
+	float DepthTolerance;
+	const float Bend = Get_lilToon_AOCavityBend(Texel, CenterDepth, AxisCurvature, bAxis, DepthTolerance);
+	if (Bend < 0.0f)
+	{
+		// A valley darkens towards black.
+		const float Line = saturate((abs(Bend) - AO_CAVITY_MIN_BEND) * (1.0f / (AO_CAVITY_FULL_BEND - AO_CAVITY_MIN_BEND)));
+		OutFactor.rgb *= saturate(1.0f - AOCavityValley * Line);
+	}
+	else if (Bend > 0.0f && AOCavityRidge > 0.0f)
+	{
+		// A ridge brightens where it is a fold. Only these pixels read the far neighbors.
+		const float Fold = Get_lilToon_AOCavityFold(Texel, CenterDepth, AxisCurvature, bAxis, DepthTolerance);
+		const float Line = saturate((Fold - AO_CAVITY_MIN_FOLD) * (1.0f / (AO_CAVITY_FULL_FOLD - AO_CAVITY_MIN_FOLD)));
+		OutFactor.rgb *= 1.0f + AOCavityRidge * Line;
+	}
+#endif
+}
+#endif
+
+#if AO_APPLY
+Texture2D<float> AODepthTexture;
+#if AO_APPLY_FACTOR
+Texture2D AOFactorTexture;
+#else
+Texture2D<float> AOVisibilityTexture;
+#endif
+// Receive strength of the material that owns the depth of each sample of the lilToon targets; 1 where no material
+// says otherwise.
+#if AO_APPLY_MASK_SAMPLES > 1
+Texture2DMS<float> AOReceiveMaskTextureMS;
+#elif AO_APPLY_MASK_SAMPLES == 1
+Texture2D<float> AOReceiveMaskTexture;
+#endif
+// First texel of the lilToon view in the lilToon targets.
+int2 AOLilViewMin;
+
+// OutFactor: what the blend state multiplies the lilToon color of a receiver by. Other pixels stay untouched.
+void ApplyPS(
+	float4 SvPosition : SV_POSITION,
+#if AO_APPLY_MASK_SAMPLES > 1
+	uint SampleIndex : SV_SampleIndex,
+#endif
+	out float4 OutFactor : SV_Target0)
+{
+	const int2 Pixel = int2(SvPosition.xy);
+	const int3 Texel = int3(Pixel - AOLilViewMin, 0);
+	if (AODepthTexture.Load(Texel) <= 0.0f)
+	{
+		discard;
+	}
+#if AO_APPLY_FACTOR
+	float3 Factor = AOFactorTexture.Load(Texel).rgb;
+#else
+	float3 Factor = Get_lilToon_AOFactor(1.0f - AOVisibilityTexture.Load(Texel));
+#endif
+#if AO_APPLY_MASK_SAMPLES > 0
+#if AO_APPLY_MASK_SAMPLES > 1
+	const float Receive = AOReceiveMaskTextureMS.Load(Pixel, SampleIndex);
+#else
+	const float Receive = AOReceiveMaskTexture.Load(int3(Pixel, 0));
+#endif
+	// A full strength keeps the factor as it is, bit for bit.
+	Factor = Receive < 1.0f ? lerp(1.0f.xxx, Factor, Receive) : Factor;
+#endif
+	OutFactor = float4(Factor, 1.0f);
+}
+#endif

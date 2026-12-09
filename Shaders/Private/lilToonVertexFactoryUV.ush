@@ -1,0 +1,59 @@
+#pragma once
+
+#ifndef LIL_UE_ANDROID_UV_ACCESS
+#define LIL_UE_ANDROID_UV_ACCESS 0
+#endif
+
+#if !LIL_UE_ANDROID_UV_ACCESS
+// Preserve the existing desktop expressions, including dynamic UV selection.
+// Android's driver workaround must not change the Windows material contract.
+#define Get_lilToon_UV GetUV
+#else
+// Android's SPIR-V driver patch scalarizes interpolator arrays. It cannot
+// handle dynamic indexing, nor references to UV channels absent from the VF.
+// Keep every array access constant and return zero for unavailable channels.
+float2 Get_lilToon_UV(FVertexFactoryInterpolantsVSToPS Interps, int UVIndex)
+{
+#if NUM_TEX_COORD_INTERPOLATORS > 0
+	if (UVIndex == 0) return GetUV(Interps, 0);
+#endif
+#if NUM_TEX_COORD_INTERPOLATORS > 1
+	if (UVIndex == 1) return GetUV(Interps, 1);
+#endif
+#if NUM_TEX_COORD_INTERPOLATORS > 2
+	if (UVIndex == 2) return GetUV(Interps, 2);
+#endif
+#if NUM_TEX_COORD_INTERPOLATORS > 3
+	if (UVIndex == 3) return GetUV(Interps, 3);
+#endif
+#if NUM_TEX_COORD_INTERPOLATORS > 4
+	if (UVIndex == 4) return GetUV(Interps, 4);
+#endif
+#if NUM_TEX_COORD_INTERPOLATORS > 5
+	if (UVIndex == 5) return GetUV(Interps, 5);
+#endif
+#if NUM_TEX_COORD_INTERPOLATORS > 6
+	if (UVIndex == 6) return GetUV(Interps, 6);
+#endif
+#if NUM_TEX_COORD_INTERPOLATORS > 7
+	if (UVIndex == 7) return GetUV(Interps, 7);
+#endif
+	return float2(0.0f, 0.0f);
+}
+#endif
+
+#if VERTEXSHADER
+// Dedicated passes compile against the default material, whose generated
+// GetMaterialCustomizedUVs forwards only the UVs that material samples (UV0).
+// lilToon reads UV0-UV3 (UV0-UV7 for Fur on Local) itself, so forward the mesh's own coordinates.
+void Forward_lilToon_MeshUVs(inout FVertexFactoryInterpolantsVSToPS Interps, FMaterialVertexParameters VertexParameters)
+{
+#if NUM_MATERIAL_TEXCOORDS && NUM_MATERIAL_TEXCOORDS_VERTEX
+	UNROLL
+	for (int UVIndex = 0; UVIndex < min(NUM_MATERIAL_TEXCOORDS, NUM_MATERIAL_TEXCOORDS_VERTEX); ++UVIndex)
+	{
+		SetUV(Interps, UVIndex, VertexParameters.TexCoords[UVIndex].xy);
+	}
+#endif
+}
+#endif

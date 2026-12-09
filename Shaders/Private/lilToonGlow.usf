@@ -1,0 +1,82 @@
+// lilToonGlow.usf
+// Glow of the lilToon Post Process Volume (lilToonPostProcessEffects.cpp): the bright part of the lilToon
+// color at half resolution, then a chain of 2x downsamples. The blurs are the engine's AddGaussianBlurPass,
+// and lilToonComposite.usf adds the result over the composite.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+#include "lilToonPostProcessColor.ush"
+
+#if GLOW_PREFILTER
+#include "/Engine/Private/TonemapCommon.ush"
+// The lilToon color target holds display-referred colors; Scene Integrated takes them through the
+// composite's inverse of UE's tone curve (lilToonComposite.usf) before the color grading and para.
+Texture3D TonemapCompFilmInverseLUT;
+SamplerState TonemapCompFilmInverseLUTSampler;
+float TonemapCompFilmInverseLUTSize;
+#define LIL_TONEMAP_COMP_SAMPLE_FILM_INVERSE_LUT(UVW) TonemapCompFilmInverseLUT.SampleLevel(TonemapCompFilmInverseLUTSampler, UVW, 0).rgb
+#define LIL_TONEMAP_COMP_LOOK_WHITE 1
+#include "lilToonTonemapCompensation.ush"
+
+Texture2D lilColorTexture;
+SamplerState lilColorSampler;
+FScreenTransform SvPositionToLilTextureUV;
+// lilToon texture UV of the view's first and last texel centers, so the taps stay inside the view.
+float4 GlowLilUVClamp;
+// Tap offset in lilToon texture UV: a quarter of an output texel.
+float2 GlowTapOffset;
+// Converts the color to exposed values: 1 for Reference Color, GlobalExposure / PreExposure for Scene Integrated.
+float GlowInputScale;
+float GlowThreshold;
+
+float4 Sample_lilToon_GlowColor(float2 LilUV)
+{
+	return lilColorTexture.SampleLevel(lilColorSampler, clamp(LilUV, GlowLilUVClamp.xy, GlowLilUVClamp.zw), 0);
+}
+
+// The part of the lilToon color above the threshold, premultiplied by its coverage, in exposed units.
+void PrefilterPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 LilUV = ApplyScreenTransform(SvPosition.xy, SvPositionToLilTextureUV);
+	// Four bilinear taps cover the lilToon texels of this half-resolution texel. The color grading and para run once
+	// on their average: the glow is blurred far beyond this texel anyway.
+	const float4 lilColor = 0.25f * (
+		Sample_lilToon_GlowColor(LilUV + float2(-GlowTapOffset.x, -GlowTapOffset.y)) +
+		Sample_lilToon_GlowColor(LilUV + float2(GlowTapOffset.x, -GlowTapOffset.y)) +
+		Sample_lilToon_GlowColor(LilUV + float2(-GlowTapOffset.x, GlowTapOffset.y)) +
+		Sample_lilToon_GlowColor(LilUV + float2(GlowTapOffset.x, GlowTapOffset.y)));
+	const float Coverage = saturate(lilColor.a);
+	if (Coverage <= 1.0e-5f)
+	{
+		OutColor = 0.0f;
+		return;
+	}
+	// The same color grading and para as the composite, so the glow comes from what is shown.
+	const float3 Exposed = Apply_lilToon_PostProcessColor(LilTonemapComp_ResolveCompositeColor(lilColor.rgb / Coverage), LilUV) *
+		GlowInputScale;
+	const float Luminance = dot(Exposed, float3(0.2126f, 0.7152f, 0.0722f));
+	OutColor = float4(Exposed * (max(Luminance - GlowThreshold, 0.0f) / max(Luminance, 1.0e-4f)) * Coverage, 0.0f);
+}
+#endif
+
+#if GLOW_DOWNSAMPLE
+Texture2D GlowInputTexture;
+SamplerState GlowInputSampler;
+// The input and output textures each hold exactly one view, from texel (0, 0).
+float2 GlowInputTexelSize;
+float2 GlowOutputTexelSize;
+
+void DownsamplePS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = SvPosition.xy * GlowOutputTexelSize;
+	// Four bilinear taps one input texel from the center: a 4x4 input footprint, which keeps moving
+	// highlights from flickering between the 2x2 blocks of a plain box filter.
+	const float2 Offset = GlowInputTexelSize;
+	OutColor = 0.25f * (
+		GlowInputTexture.SampleLevel(GlowInputSampler, UV + float2(-Offset.x, -Offset.y), 0) +
+		GlowInputTexture.SampleLevel(GlowInputSampler, UV + float2(Offset.x, -Offset.y), 0) +
+		GlowInputTexture.SampleLevel(GlowInputSampler, UV + float2(-Offset.x, Offset.y), 0) +
+		GlowInputTexture.SampleLevel(GlowInputSampler, UV + float2(Offset.x, Offset.y), 0));
+}
+#endif

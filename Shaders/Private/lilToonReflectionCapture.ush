@@ -1,0 +1,134 @@
+#ifndef LILTOON_REFLECTION_CAPTURE_INCLUDED
+#define LILTOON_REFLECTION_CAPTURE_INCLUDED
+
+// UE Sphere/Box Reflection Captures selected for this draw, composited per pixel
+// in UE's sorted order. Only the base pixel shader defines the capacity; every
+// other shader keeps the sky alone. The capture projections and the
+// roughness-to-mip mapping are UE's own functions, called from the engine header.
+#include "/Engine/Private/ReflectionEnvironmentShared.ush"
+
+#ifndef LIL_MAX_REFLECTION_CAPTURES
+#define LIL_MAX_REFLECTION_CAPTURES 0
+#endif
+
+struct FlilToonReflectionCaptureComposite
+{
+	float3 Color;
+	// The share no capture covers, filled by the SkyLight (UE's ImageBasedReflections.a).
+	float RemainingAlpha;
+};
+
+#if LIL_MAX_REFLECTION_CAPTURES > 0
+/** X: number of captures, in UE's sorted order (smaller influence radius first). */
+float4 lilReflectionCaptureControls;
+float4 lilReflectionCapturePositionHighAndRadius[LIL_MAX_REFLECTION_CAPTURES];
+/** W: 1 for a box, 0 for a sphere. */
+float4 lilReflectionCapturePositionLowAndShape[LIL_MAX_REFLECTION_CAPTURES];
+/** Brightness, cubemap array index, fade alpha, box transition distance. */
+float4 lilReflectionCaptureProperties[LIL_MAX_REFLECTION_CAPTURES];
+float4 lilReflectionCaptureOffset[LIL_MAX_REFLECTION_CAPTURES];
+/** XYZ: rows of the world-to-box rotation and scale, W: box scale. */
+float4 lilReflectionCaptureBoxRow0[LIL_MAX_REFLECTION_CAPTURES];
+float4 lilReflectionCaptureBoxRow1[LIL_MAX_REFLECTION_CAPTURES];
+float4 lilReflectionCaptureBoxRow2[LIL_MAX_REFLECTION_CAPTURES];
+TextureCubeArray lilReflectionCaptureCubemap;
+
+// What one capture contributes at a receiver: its reflected radiance and how much of
+// the reflection it covers, both already weighted by the capture's influence.
+struct FlilToonReflectionCaptureSample
+{
+	float3 Radiance;
+	float Coverage;
+};
+
+// False when the receiver lies outside the capture's influence radius.
+bool Sample_lilToon_ReflectionCapture(uint Index, float3 TranslatedWorldPosition, float3 UnitReflection, float Mip,
+	out FlilToonReflectionCaptureSample Captured)
+{
+	Captured.Radiance = 0.0f.xxx;
+	Captured.Coverage = 0.0f;
+	const float4 PositionHighAndRadius = lilReflectionCapturePositionHighAndRadius[Index];
+	const float4 PositionLowAndShape = lilReflectionCapturePositionLowAndShape[Index];
+	const float3 Center = DFFastToTranslatedWorld(
+		MakeDFVector3(PositionHighAndRadius.xyz, PositionLowAndShape.xyz), ResolvedView.PreViewTranslation);
+	const float InfluenceRadius = PositionHighAndRadius.w;
+	const float3 FromCenter = TranslatedWorldPosition - Center;
+	const float DistanceSquared = dot(FromCenter, FromCenter);
+	if (!(DistanceSquared < InfluenceRadius * InfluenceRadius))
+	{
+		return false;
+	}
+
+	// Brightness, cubemap array slice, time fade, box transition distance.
+	const float4 Properties = lilReflectionCaptureProperties[Index];
+	const float3 LookupOffset = lilReflectionCaptureOffset[Index].xyz;
+	const float4 CenterAndRadius = float4(Center, InfluenceRadius);
+	float Influence = 0.0f;
+	float3 LookupDirection;
+	BRANCH
+	if (PositionLowAndShape.w > 0.5f)
+	{
+		// The box rotation and scale as rows, with no translation (the engine's layout);
+		// the specular lookup uses no diffuse normal adjustment.
+		const float4 Row0 = lilReflectionCaptureBoxRow0[Index];
+		const float4 Row1 = lilReflectionCaptureBoxRow1[Index];
+		const float4 Row2 = lilReflectionCaptureBoxRow2[Index];
+		const float4x4 WorldToBox = float4x4(
+			float4(Row0.xyz, 0.0f), float4(Row1.xyz, 0.0f), float4(Row2.xyz, 0.0f), float4(0.0f, 0.0f, 0.0f, 1.0f));
+		LookupDirection = GetLookupVectorForBoxCapture(UnitReflection, TranslatedWorldPosition, CenterAndRadius,
+			WorldToBox, float4(Row0.w, Row1.w, Row2.w, Properties.w), LookupOffset, 0.0f, Influence);
+	}
+	else
+	{
+		LookupDirection = GetLookupVectorForSphereCapture(UnitReflection, TranslatedWorldPosition, CenterAndRadius,
+			saturate(sqrt(DistanceSquared) / InfluenceRadius), LookupOffset, Influence);
+	}
+	Influence *= Properties.z;
+	const float4 Texel = lilReflectionCaptureCubemap.SampleLevel(lilReflectionCubeTexSampler,
+		float4(LookupDirection, Properties.y), Mip);
+	// A capture texel's alpha is how much of it the captured scene covers.
+	Captured.Radiance = Texel.rgb * (Properties.x * Influence);
+	Captured.Coverage = Texel.a * Influence;
+	return true;
+}
+
+FlilToonReflectionCaptureComposite Composite_lilToon_ReflectionCaptures(float3 TranslatedWorldPosition, float3 Direction, float PerceptualRoughness)
+{
+	FlilToonReflectionCaptureComposite Result;
+	Result.Color = 0.0f.xxx;
+	Result.RemainingAlpha = 1.0f;
+	const uint Count = min((uint)lilReflectionCaptureControls.x, (uint)LIL_MAX_REFLECTION_CAPTURES);
+	if (Count == 0u) return Result;
+	// The sphere intersection needs a unit ray; a lerped reflection normal is not unit length.
+	const float3 UnitReflection = normalize(Direction);
+	// Same roughness-to-mip convention as the scene sky cube.
+	const float Mip = ComputeReflectionCaptureMipFromRoughness(PerceptualRoughness, View.ReflectionCubemapMaxMip);
+	// Captures arrive smallest first, and a smaller one hides what larger ones would
+	// add behind it: each contributes only to the share still uncovered. The share
+	// no capture covers is left to the sky.
+	LOOP
+	for (uint Index = 0u; Index < Count && Result.RemainingAlpha >= 0.001f; ++Index)
+	{
+		FlilToonReflectionCaptureSample Captured;
+		BRANCH
+		if (Sample_lilToon_ReflectionCapture(Index, TranslatedWorldPosition, UnitReflection, Mip, Captured))
+		{
+			Result.Color += Captured.Radiance * Result.RemainingAlpha;
+			Result.RemainingAlpha *= 1.0f - Captured.Coverage;
+		}
+	}
+	// lilToon receives no Lumen reflections, so the view's indirect specular scale
+	// applies to the captures without Lumen's zeroing.
+	Result.Color *= View.IndirectLightingColorScale;
+	return Result;
+}
+#else
+FlilToonReflectionCaptureComposite Composite_lilToon_ReflectionCaptures(float3 TranslatedWorldPosition, float3 Direction, float PerceptualRoughness)
+{
+	FlilToonReflectionCaptureComposite Result;
+	Result.Color = 0.0f.xxx;
+	Result.RemainingAlpha = 1.0f;
+	return Result;
+}
+#endif
+#endif

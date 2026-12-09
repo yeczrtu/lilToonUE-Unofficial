@@ -1,0 +1,264 @@
+// lilToon origin: Assets/lilToon/Shader/Includes/lil_common_vert.hlsl
+// UE port note: MainVS keeps the existing VertexFactory path and lilToon vertex hooks.
+#ifndef LIL_COMMON_VERT_INCLUDED
+#define LIL_COMMON_VERT_INCLUDED
+#ifndef LIL_UE_SHADER_PROFILE
+#define LIL_UE_SHADER_PROFILE 0
+#endif
+
+#include "/Plugin/lilToonUE/Private/lilToonVertexFactoryTangent.ush"
+
+#if VERTEXSHADER
+void MainVS(
+	FVertexFactoryInput Input LILTOON_RENDER_VERTEX_INPUT,
+	out FlilToonBaseVSOutput Output
+#if USE_GLOBAL_CLIP_PLANE
+	, out float OutGlobalClipPlaneDistance : SV_ClipDistance
+#endif
+	, out FStereoVSOutput StereoOutput)
+{
+	StereoSetupVF(Input, StereoOutput);
+
+	FVertexFactoryIntermediates VFIntermediates = GetVertexFactoryIntermediates(Input);
+	float4 WorldPos = VertexFactoryGetWorldPosition(Input, VFIntermediates);
+	float4 WorldPositionExcludingWPO = WorldPos;
+
+	half3x3 TangentToLocal = VertexFactoryGetTangentToLocal(Input, VFIntermediates);
+	FMaterialVertexParameters VertexParameters = GetMaterialVertexParameters(Input, VFIntermediates, WorldPos.xyz, TangentToLocal);
+	Output.UnityObjectPositionAndDistance =
+		Get_lilToon_UnityObjectPositionAndDistance(VertexParameters, WorldPos.xyz);
+
+	const float3 MaterialWorldPositionOffset = GetMaterialWorldPositionOffset(VertexParameters);
+	WorldPos.xyz += MaterialWorldPositionOffset;
+	Output.UnityObjectPositionAndDistance.xyz +=
+		Convert_lilToon_TranslatedWorldOffsetToUnityObjectM(VertexParameters, MaterialWorldPositionOffset);
+#if LIL_UE_SHADER_PROFILE != 1
+#if LIL_GEM
+	if (!(lilPreControls.z > 0.5f && lilGemPassControls.x > 0.5f))
+#endif
+	{
+	float3 AudioLinkUnityObjectOffsetM = 0.0f.xxx;
+	WorldPos.xyz += Get_lilToon_AudioLinkVertexOffsetWS(
+		VertexParameters,
+		TangentToLocal[2],
+		VertexParameters.TexCoords[0].xy,
+		Output.UnityObjectPositionAndDistance.xyz,
+		AudioLinkUnityObjectOffsetM);
+	Output.UnityObjectPositionAndDistance.xyz += AudioLinkUnityObjectOffsetM;
+	}
+#endif
+	ApplyMaterialFirstPersonTransform(VertexParameters, WorldPos.xyz);
+	#if LIL_UE_SHADER_PROFILE != 1
+#if LIL_GEM
+	if (!(lilPreControls.z > 0.5f && lilGemPassControls.x > 0.5f))
+#endif
+	Apply_lilToon_UDIMVertexDiscard(WorldPos, VertexParameters);
+	#endif
+
+#if LIL_UE_TESSELLATION
+	Output.TessTranslatedWorldPosition = WorldPos.xyz;
+#endif
+
+	float4 RasterizedWorldPosition = VertexFactoryGetRasterizedWorldPosition(Input, VFIntermediates, WorldPos);
+	Output.Position = INVARIANT(Apply_lilToon_DepthOffset(
+		Apply_lilToon_ClippingCanceller(Project_lilToon_UnjitteredClip(RasterizedWorldPosition), false),
+		false));
+
+#if LIL_TEMPORAL_OUTPUT
+	float4 PreviousWorldPosition = VertexFactoryGetPreviousWorldPosition(Input, VFIntermediates);
+	FMaterialVertexParameters PreviousParameters = GetMaterialVertexParameters(
+		Input, VFIntermediates, PreviousWorldPosition.xyz, TangentToLocal, true);
+	PreviousWorldPosition.xyz += GetMaterialPreviousWorldPositionOffset(PreviousParameters);
+	ApplyMaterialPreviousFirstPersonTransform(PreviousParameters, PreviousWorldPosition.xyz);
+	Output.TemporalCurrentClip = Output.Position;
+	Output.TemporalPreviousClip = Apply_lilToon_DepthOffset(Apply_lilToon_ClippingCanceller(
+		mul(PreviousWorldPosition, ResolvedView.PrevTranslatedWorldToClip), false), false);
+#endif
+
+#if USE_GLOBAL_CLIP_PLANE
+	OutGlobalClipPlaneDistance = dot(ResolvedView.GlobalClippingPlane, float4(WorldPos.xyz, 1.0f));
+#endif
+
+	Output.Interps = VertexFactoryGetInterpolants(Input, VFIntermediates, VertexParameters);
+	Forward_lilToon_MeshUVs(Output.Interps, VertexParameters);
+	Apply_lilToon_UnityTangentToWorld(Output.Interps, VFIntermediates, TangentToLocal);
+	// lilToon origin: lil_common_vert.hlsl IDMask. A masked vertex removes every primitive it belongs to.
+#if LIL_UE_SHADER_PROFILE == 1
+	Output.lilIDMask = LILTOON_IDMASK_SLOT_DEFAULT;
+#else
+	bool bIDMaskHidePass = true;
+#if LIL_GEM
+	// Multi Gem PRE does not include the feature-keyword replacement header, so it has no ID Mask.
+	bIDMaskHidePass = !(lilPreControls.z > 0.5f && lilGemPassControls.x > 0.5f);
+#endif
+	bool bIDMaskHidden = false;
+	Output.lilIDMask = Evaluate_lilToon_IDMaskVertex(
+		Input, VertexParameters, LILTOON_RENDER_VERTEX_ID, bIDMaskHidePass, bIDMaskHidden);
+	if (bIDMaskHidden)
+		Output.Position = asfloat(0x7fc00000u).xxxx;
+#endif
+
+#if LIL_GEM
+	Output.GemVertexLight = Get_lilToon_GemVertexLighting(WorldPos.xyz);
+	const float ViewDepthM = mul(float4(WorldPos.xyz, 1.0f), ResolvedView.TranslatedWorldToView).z * 0.01f;
+	// Unity's fog factors (UnityCG.cginc UNITY_CALC_FOG_FACTOR_RAW, Unity built-in shaders, MIT).
+	Output.UnityFogFactor = lilUnityFogProjection.y > lilUnityFogProjection.x
+		? max((ViewDepthM - lilUnityFogProjection.x) * lilUnityFogProjection.y /
+			(lilUnityFogProjection.y - lilUnityFogProjection.x), 0.0f) : 0.0f;
+	const float FogDistance = Output.UnityFogFactor;
+	Output.UnityFogFactor = 1.0f;
+	if (lilUnityFog.x == 1.0f) Output.UnityFogFactor = (lilUnityFog.w - FogDistance) / (lilUnityFog.w - lilUnityFog.z);
+	if (lilUnityFog.x == 2.0f) Output.UnityFogFactor = exp2(-lilUnityFog.y * 1.44269504089f * FogDistance);
+	if (lilUnityFog.x == 3.0f)
+	{
+		const float D = lilUnityFog.y * 1.20112240879f * FogDistance;
+		Output.UnityFogFactor = exp2(-D * D);
+	}
+#endif
+
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	Output.PixelPositionExcludingWPO = WorldPositionExcludingWPO.xyz;
+#endif
+}
+
+#endif // VERTEXSHADER
+
+#if GEOMETRYSHADER && LIL_UE_TESSELLATION
+
+#include "/Plugin/lilToonUE/Private/lilToonTessellation.ush"
+
+struct FlilToonBaseGeometryVertex
+{
+	FlilToonBaseVSToPS Surface;
+#if USE_GLOBAL_CLIP_PLANE
+	float GlobalClipPlaneDistance : SV_ClipDistance;
+#endif
+	FStereoVSOutput Stereo;
+};
+
+FlilToonBaseGeometryVertex Make_lilToon_BaseTessellationVertex(
+	FlilToonBaseGeometryVertex Inputs[3],
+	float3 Positions[3],
+	float3 Normals[3],
+	float3 Bary)
+{
+	FlilToonBaseGeometryVertex Output = Inputs[0];
+	bool bIDMaskHidden = false;
+	Output.Surface.lilIDMask = Evaluate_lilToon_IDMaskTessellation(
+		Inputs[0].Surface.lilIDMask, Inputs[1].Surface.lilIDMask, Inputs[2].Surface.lilIDMask, Bary, bIDMaskHidden);
+	Output.Surface.Interps = Interpolate_lilToon_TessellationInterps(
+		Inputs[0].Surface.Interps,
+		Inputs[1].Surface.Interps,
+		Inputs[2].Surface.Interps,
+		Bary);
+	Output.Surface.UnityObjectPositionAndDistance =
+		Inputs[0].Surface.UnityObjectPositionAndDistance * Bary.x +
+		Inputs[1].Surface.UnityObjectPositionAndDistance * Bary.y +
+		Inputs[2].Surface.UnityObjectPositionAndDistance * Bary.z;
+#if LIL_GEM
+	Output.Surface.UnityFogFactor = Inputs[0].Surface.UnityFogFactor * Bary.x +
+		Inputs[1].Surface.UnityFogFactor * Bary.y + Inputs[2].Surface.UnityFogFactor * Bary.z;
+	Output.Surface.GemVertexLight = Inputs[0].Surface.GemVertexLight * Bary.x +
+		Inputs[1].Surface.GemVertexLight * Bary.y + Inputs[2].Surface.GemVertexLight * Bary.z;
+#endif
+	const float3 LinearPosition =
+		Positions[0] * Bary.x + Positions[1] * Bary.y + Positions[2] * Bary.z;
+	Output.Surface.TessTranslatedWorldPosition =
+		Evaluate_lilToon_TessellationPosition(Positions, Normals, Bary);
+	const float3 TessellationOffset = Output.Surface.TessTranslatedWorldPosition - LinearPosition;
+	Output.Surface.UnityObjectPositionAndDistance.xyz +=
+		Convert_lilToon_TessellationWorldOffsetToUnityObjectM(
+			Output.Surface.Interps,
+			TessellationOffset);
+	Output.Surface.Position = INVARIANT(Apply_lilToon_DepthOffset(
+		Apply_lilToon_ClippingCanceller(
+			Project_lilToon_UnjitteredClip(float4(Output.Surface.TessTranslatedWorldPosition, 1.0f)),
+			false),
+		false));
+#if !LIL_GEM
+	// Gem keeps its whole-patch removal in MainGS; other families follow upstream's per-generated-vertex mask.
+	if (bIDMaskHidden)
+		Output.Surface.Position = asfloat(0x7fc00000u).xxxx;
+#endif
+#if USE_GLOBAL_CLIP_PLANE
+	Output.GlobalClipPlaneDistance = dot(
+		ResolvedView.GlobalClippingPlane,
+		float4(Output.Surface.TessTranslatedWorldPosition, 1.0f));
+#endif
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	Output.Surface.PixelPositionExcludingWPO =
+		Inputs[0].Surface.PixelPositionExcludingWPO * Bary.x +
+		Inputs[1].Surface.PixelPositionExcludingWPO * Bary.y +
+		Inputs[2].Surface.PixelPositionExcludingWPO * Bary.z +
+		TessellationOffset;
+#endif
+	return Output;
+}
+
+[instance(8)]
+[maxvertexcount(9)]
+void MainGS(
+	triangle FlilToonBaseGeometryVertex Inputs[3],
+	uint GeometryInstanceID : SV_GSInstanceID,
+	inout TriangleStream<FlilToonBaseGeometryVertex> OutStream)
+{
+#if INSTANCED_STEREO
+	ResolvedView = ResolveView(Inputs[0].Stereo.StereoInterpolants.EyeIndex);
+#else
+	ResolvedView = ResolveView();
+#endif
+#if LIL_GEM
+
+	if (!all(isfinite(Inputs[0].Surface.Position)) || !all(isfinite(Inputs[1].Surface.Position)) ||
+		!all(isfinite(Inputs[2].Surface.Position))) return;
+#endif
+
+	float3 Positions[3];
+	float3 Normals[3];
+	UNROLL
+	for (uint ControlPoint = 0; ControlPoint < 3; ++ControlPoint)
+	{
+		Positions[ControlPoint] = Inputs[ControlPoint].Surface.TessTranslatedWorldPosition;
+		Normals[ControlPoint] = normalize(Inputs[ControlPoint].Surface.Interps.TangentToWorld2.xyz);
+	}
+	const uint3 EdgeFactors = Get_lilToon_TessellationEdgeFactors(Positions, Normals);
+	if (EdgeFactors.x == 1u && EdgeFactors.y == 1u && EdgeFactors.z == 1u)
+	{
+		if (GeometryInstanceID == 0u)
+		{
+			OutStream.Append(Make_lilToon_BaseTessellationVertex(
+				Inputs, Positions, Normals, float3(1.0f, 0.0f, 0.0f)));
+			OutStream.Append(Make_lilToon_BaseTessellationVertex(
+				Inputs, Positions, Normals, float3(0.0f, 1.0f, 0.0f)));
+			OutStream.Append(Make_lilToon_BaseTessellationVertex(
+				Inputs, Positions, Normals, float3(0.0f, 0.0f, 1.0f)));
+			OutStream.RestartStrip();
+		}
+		return;
+	}
+	const float3 CenterBary = float3(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f);
+	uint TriangleOrdinal = 0u;
+	[loop]
+	for (uint EdgeIndex = 0u; EdgeIndex < 3u; ++EdgeIndex)
+	{
+		const uint EdgeFactor = EdgeFactors[EdgeIndex];
+		[loop]
+		for (uint Segment = 0u; Segment < EdgeFactor; ++Segment)
+		{
+			const float3 Bary0 = Get_lilToon_TessellationBoundaryBary(EdgeIndex, Segment, EdgeFactor);
+			const float3 Bary1 = Get_lilToon_TessellationBoundaryBary(EdgeIndex, Segment + 1u, EdgeFactor);
+			if ((TriangleOrdinal & 7u) == GeometryInstanceID)
+			{
+				OutStream.Append(Make_lilToon_BaseTessellationVertex(Inputs, Positions, Normals, CenterBary));
+				OutStream.Append(Make_lilToon_BaseTessellationVertex(Inputs, Positions, Normals, Bary0));
+				OutStream.Append(Make_lilToon_BaseTessellationVertex(Inputs, Positions, Normals, Bary1));
+				OutStream.RestartStrip();
+			}
+			++TriangleOrdinal;
+		}
+	}
+}
+
+#endif // GEOMETRYSHADER && LIL_UE_TESSELLATION
+
+#endif // LIL_COMMON_VERT_INCLUDED

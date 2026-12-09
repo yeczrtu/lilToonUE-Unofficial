@@ -1,0 +1,200 @@
+// lilToonPostProcessColor.ush
+// Per-pixel lilToon Post Process Volume effects on the straight lilToon color, shared by the composite
+// (lilToonComposite.usf) and the glow source (lilToonGlow.usf). The CPU side is lilToonPostProcessEffects.cpp.
+//   LIL_COLOR_GRADING: Color' = M * (Scale * pow(Color, Contrast)).
+//   LIL_PARA: up to two gradients over the color (Multiply, Add, Screen, Overlay).
+//   LIL_BACKGROUND: the color cast toward the background's hue, and the light wrap (lilToonBackground.usf).
+// The color is in the composite's domain: display-referred linear for Reference Color, the pre-tonemap buffer
+// value for Scene Integrated.
+// Requires ScreenPass.ush (ApplyScreenTransform).
+
+#pragma once
+
+#ifndef LIL_COLOR_GRADING
+#define LIL_COLOR_GRADING 0
+#endif
+#ifndef LIL_PARA
+#define LIL_PARA 0
+#endif
+#ifndef LIL_BACKGROUND
+#define LIL_BACKGROUND 0
+#endif
+
+#if LIL_BACKGROUND
+// Blurred background without the lilToon pixels, in exposed units: RGB = blur(background * (1 - coverage)),
+// A = blur(1 - coverage). Wrap and Cast are blurred to Light Wrap Size and Color Cast Size; View is the 1x1 average
+// of the whole view. Each texture holds exactly the view, from texel (0, 0).
+Texture2D BackgroundWrapTexture;
+Texture2D BackgroundCastTexture;
+Texture2D BackgroundViewTexture;
+SamplerState BackgroundSampler;
+FScreenTransform LilUVToBackgroundUV;
+float LightWrapIntensity;
+float ColorCastAmount;
+// Converts composite values to exposed ones: 1 for Reference Color, GlobalExposure / PreExposure for Scene Integrated.
+float BackgroundExposureScale;
+#endif
+
+// Shifts the color toward the hue of the background around it, keeping its brightness.
+float3 Apply_lilToon_ColorCast(float3 Color, float2 LilUV)
+{
+#if LIL_BACKGROUND
+	if (ColorCastAmount > 0.0f)
+	{
+		const float4 Local = BackgroundCastTexture.SampleLevel(BackgroundSampler, ApplyScreenTransform(LilUV, LilUVToBackgroundUV), 0);
+		const float4 Whole = BackgroundViewTexture.SampleLevel(BackgroundSampler, float2(0.5f, 0.5f), 0);
+		// The background within Color Cast Size, and where that holds almost no background (deep inside a large
+		// lilToon area), the average of the whole visible background. No threshold, so no seam between the two.
+		const float ViewWeight = 0.05f;
+		const float3 Background = (Local.rgb + ViewWeight * Whole.rgb) / max(Local.a + ViewWeight * Whole.a, 1.0e-6f);
+		// Hue with unit luminance. The offset fades it to neutral as the background gets dark, so a near-black
+		// background neither darkens the color nor amplifies noise; without any background it is neutral.
+		const float Offset = 0.005f;
+		const float3 Hue = clamp((max(Background, 0.0f) + Offset) / (dot(max(Background, 0.0f), float3(0.2126f, 0.7152f, 0.0722f)) + Offset), 0.0f, 4.0f);
+		Color *= lerp(1.0f.xxx, Hue, ColorCastAmount);
+	}
+#endif
+	return Color;
+}
+
+// Background light to add to the lilToon color at its edges, in the composite's units.
+float3 Get_lilToon_LightWrap(float2 LilUV)
+{
+#if LIL_BACKGROUND
+	if (LightWrapIntensity > 0.0f)
+	{
+		// blur(background * (1 - coverage)) is the background light near the edge, already fading to zero inside.
+		const float3 Wrap = BackgroundWrapTexture.SampleLevel(BackgroundSampler, ApplyScreenTransform(LilUV, LilUVToBackgroundUV), 0).rgb;
+		return max(Wrap, 0.0f) * (LightWrapIntensity / BackgroundExposureScale);
+	}
+#endif
+	return 0.0f;
+}
+
+#if LIL_COLOR_GRADING
+float4 ColorGradingMatrixR;
+float4 ColorGradingMatrixG;
+float4 ColorGradingMatrixB;
+float ColorGradingScale;
+float ColorGradingContrast;
+#endif
+
+float3 Apply_lilToon_ColorGrading(float3 Color)
+{
+#if LIL_COLOR_GRADING
+	Color = max(Color, 0.0f);
+	// pow is about half the cost of the grading; contrast 1 skips it.
+	if (ColorGradingContrast != 1.0f)
+	{
+		Color = pow(Color, ColorGradingContrast);
+	}
+	Color *= ColorGradingScale;
+	return max(float3(dot(ColorGradingMatrixR.xyz, Color), dot(ColorGradingMatrixG.xyz, Color), dot(ColorGradingMatrixB.xyz, Color)), 0.0f);
+#else
+	return Color;
+#endif
+}
+
+#if LIL_PARA
+// Per slot: xy start point, zw end point, in the slot's space (0..1 across it).
+float4 ParaPoints[2];
+// Per slot: RGB premultiplied by A, the opacity.
+float4 ParaStartColors[2];
+float4 ParaEndColors[2];
+// x, y: shape | space << 2 | blend << 4 of slots 0 and 1. z: bit mask of the slots that change the color.
+uint4 ParaModes;
+// The lilToon viewport in lilToon texels: xy min, zw size. Screen space.
+float4 ParaLilViewRect;
+float2 ParaLilTextureSize;
+// Converts the color to exposed values: 1 for Reference Color, GlobalExposure / PreExposure for Scene Integrated.
+float ParaExposureScale;
+// minX, minY, ~maxX, ~maxY of the covered lilToon texels (lilToonParaBounds.usf); 0xFFFFFFFF when nothing is covered.
+Buffer<uint> ParaBounds;
+
+// C: color. P: gradient color premultiplied by its opacity A. Every mode is linear in P and A.
+float3 Blend_lilToon_Para(float3 C, float3 P, float A, uint BlendMode)
+{
+	if (BlendMode == 0u)
+	{
+		// Multiply: lerp(C, C * S, A).
+		return C * (1.0f - A + P);
+	}
+	if (BlendMode == 1u)
+	{
+		// Add: P in exposed units.
+		return C + P / ParaExposureScale;
+	}
+
+	// Screen and Overlay are defined up to exposed white. Above it (HDR highlights) the color stays as it is,
+	// which joins both formulas continuously at 1.
+	const float3 X = C * ParaExposureScale;
+	float3 Y;
+	if (BlendMode == 2u)
+	{
+		// Screen: lerp(X, 1 - (1 - X)(1 - S), A).
+		Y = X + P * max(1.0f - X, 0.0f);
+	}
+	else
+	{
+		// Overlay: lerp(X, X < 0.5 ? 2 X S : 1 - 2 (1 - X)(1 - S), A).
+		const float3 Low = X * (1.0f - A) + 2.0f * X * P;
+		const float3 High = X * (1.0f - A) + A - 2.0f * (1.0f - X) * (A - P);
+		Y = lerp(lerp(Low, High, step(0.5f, X)), X, step(1.0f, X));
+	}
+	return Y / ParaExposureScale;
+}
+
+// One slot over the color. Rect: the slot's space in lilToon texels, xy min and zw size.
+float3 Apply_lilToon_ParaSlot(float3 Color, float2 LilPixel, uint Slot, uint Mode, float4 Rect)
+{
+	// In texels, so a radial gradient is round whatever the aspect ratio of its space.
+	const float2 Position = LilPixel - Rect.xy;
+	const float2 Start = ParaPoints[Slot].xy * Rect.zw;
+	const float2 End = ParaPoints[Slot].zw * Rect.zw;
+	const float2 Direction = End - Start;
+	const float T = saturate((Mode & 3u) == 0u
+		? dot(Position - Start, Direction) / max(dot(Direction, Direction), 1.0e-8f)
+		: length(Position - Start) / max(length(Direction), 1.0e-4f));
+	const float4 Para = lerp(ParaStartColors[Slot], ParaEndColors[Slot], T);
+	return Blend_lilToon_Para(Color, Para.rgb, Para.a, (Mode >> 4u) & 7u);
+}
+#endif
+
+// LilUV: lilToon texture UV of the pixel.
+float3 Apply_lilToon_Para(float3 Color, float2 LilUV)
+{
+#if LIL_PARA
+	const float2 LilPixel = LilUV * ParaLilTextureSize;
+	const bool bActive0 = (ParaModes.z & 1u) != 0u;
+	const bool bActive1 = (ParaModes.z & 2u) != 0u;
+	const bool bBoundsSpace0 = bActive0 && ((ParaModes.x >> 2u) & 3u) == 1u;
+	const bool bBoundsSpace1 = bActive1 && ((ParaModes.y >> 2u) & 3u) == 1u;
+	// The lilToon Bounds rectangle, read once for both slots when either uses it. Without covered lilToon texels,
+	// slots in lilToon Bounds space leave the color unchanged.
+	float4 Bounds = ParaLilViewRect;
+	bool bHasBounds = true;
+	if (bBoundsSpace0 || bBoundsSpace1)
+	{
+		const uint4 Packed = uint4(ParaBounds[0], ParaBounds[1], ParaBounds[2], ParaBounds[3]);
+		bHasBounds = Packed.x != 0xFFFFFFFFu;
+		// Inclusive max texel, so the rectangle reaches its far edge.
+		Bounds = float4(Packed.xy, float2(~Packed.zw) + 1.0f - float2(Packed.xy));
+	}
+	if (bActive0 && (!bBoundsSpace0 || bHasBounds))
+	{
+		Color = Apply_lilToon_ParaSlot(Color, LilPixel, 0u, ParaModes.x, bBoundsSpace0 ? Bounds : ParaLilViewRect);
+	}
+	if (bActive1 && (!bBoundsSpace1 || bHasBounds))
+	{
+		Color = Apply_lilToon_ParaSlot(Color, LilPixel, 1u, ParaModes.y, bBoundsSpace1 ? Bounds : ParaLilViewRect);
+	}
+#endif
+	return Color;
+}
+
+// The lilToon-only per-pixel post process: color grading, color cast, then the paras in order. The light wrap is
+// added by the composite after these (Get_lilToon_LightWrap), and is not part of the glow source.
+float3 Apply_lilToon_PostProcessColor(float3 StraightColor, float2 LilUV)
+{
+	return Apply_lilToon_Para(Apply_lilToon_ColorCast(Apply_lilToon_ColorGrading(StraightColor), LilUV), LilUV);
+}

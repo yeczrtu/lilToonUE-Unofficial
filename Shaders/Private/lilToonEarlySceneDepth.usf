@@ -1,0 +1,239 @@
+// Early scene depth for Scene Integrated.
+// Reversed Z throughout: 0 is far and also means "no valid lilToon occluder".
+
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+#ifndef LIL_EARLY_DEPTH_SAMPLES
+#define LIL_EARLY_DEPTH_SAMPLES 1
+#endif
+
+#if LIL_EARLY_DEPTH_CANDIDATE
+
+// Occluder depth at the dedicated lilToon resolution, after hidden and vetoed samples were cleared.
+Texture2D<float> CandidateDepth;
+Texture2DMS<float> CandidateDepthMS;
+FScreenTransform SvPositionToLilTextureUV;
+float2 LilTextureExtent;
+int4 LilViewRect;
+int2 ErosionRadius;
+float InstallDepthScale;
+
+// Farthest sample of one lilToon texel. Zero when any sample has no occluder: the composite
+// needs every sample covered to end at alpha one.
+float LoadCandidateTexel(int2 Texel)
+{
+	if (any(Texel < LilViewRect.xy) || any(Texel >= LilViewRect.zw))
+	{
+		return 0.0f;
+	}
+#if LIL_EARLY_DEPTH_SAMPLES > 1
+	float Depth = 1.0f;
+	for (uint SampleIndex = 0u; SampleIndex < LIL_EARLY_DEPTH_SAMPLES; ++SampleIndex)
+	{
+		Depth = min(Depth, CandidateDepthMS.Load(Texel, SampleIndex));
+	}
+	return Depth;
+#else
+	return CandidateDepth.Load(int3(Texel, 0));
+#endif
+}
+
+// Farthest occluder depth over the composite footprint of this scene pixel, or zero when
+// the footprint is not completely covered.
+float ResolveInstallDepth(float2 SvPosition)
+{
+	const float2 LilUV = ApplyScreenTransform(SvPosition, SvPositionToLilTextureUV);
+	const float2 MaxTexel = max(LilTextureExtent - 1.0f, 0.0f.xx);
+	const int2 Center = (int2)clamp(floor(LilUV * LilTextureExtent), 0.0f.xx, MaxTexel);
+
+	float Depth = LoadCandidateTexel(Center);
+	if (Depth <= 0.0f)
+	{
+		return 0.0f;
+	}
+	for (int Y = -ErosionRadius.y; Y <= ErosionRadius.y && Depth > 0.0f; ++Y)
+	{
+		for (int X = -ErosionRadius.x; X <= ErosionRadius.x && Depth > 0.0f; ++X)
+		{
+			Depth = min(Depth, LoadCandidateTexel(Center + int2(X, Y)));
+		}
+	}
+	return Depth * InstallDepthScale;
+}
+
+#endif // LIL_EARLY_DEPTH_CANDIDATE
+
+#if LIL_EARLY_DEPTH_BACKUP_PS
+
+Texture2D<float> SceneDepthTexture;
+
+// The original UE depth where the install pass will write, -1 elsewhere.
+void BackupPS(float4 SvPosition : SV_POSITION, out float OutBackup : SV_Target0)
+{
+	const float InstallDepth = ResolveInstallDepth(SvPosition.xy);
+	const float SceneDepth = SceneDepthTexture.Load(int3(SvPosition.xy, 0));
+	OutBackup = InstallDepth > SceneDepth ? SceneDepth : -1.0f;
+}
+
+#endif
+
+#if LIL_EARLY_DEPTH_INSTALL_PS
+
+#if LIL_EARLY_DEPTH_USE_BACKUP
+Texture2D<float> BackupTexture;
+#endif
+
+void InstallPS(float4 SvPosition : SV_POSITION, out float OutDepth : SV_Depth)
+{
+#if LIL_EARLY_DEPTH_USE_BACKUP
+	// Write exactly the pixels whose original depth was saved.
+	if (BackupTexture.Load(int3(SvPosition.xy, 0)) < 0.0f)
+	{
+		discard;
+	}
+#endif
+	OutDepth = ResolveInstallDepth(SvPosition.xy);
+	if (OutDepth <= 0.0f)
+	{
+		discard;
+	}
+}
+
+#endif
+
+#if LIL_EARLY_DEPTH_RESTORE_PS
+
+Texture2D<float> BackupTexture;
+
+void RestorePS(float4 SvPosition : SV_POSITION, out float OutDepth : SV_Depth)
+{
+	OutDepth = BackupTexture.Load(int3(SvPosition.xy, 0));
+	if (OutDepth < 0.0f)
+	{
+		discard;
+	}
+}
+
+#endif
+
+#if LIL_EARLY_DEPTH_SHADOW_PAGE_PS
+
+// The engine requests virtual shadow map pages only for pixels whose G-buffer is not Unlit. Early
+// depth before the base pass leaves the cleared G-buffer under the character.
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+// Scene depth with early depth in it. DeferredShadingCommon.ush owns the name SceneDepthTexture.
+Texture2D<float> EarlyDepthTexture;
+Texture2D<float> BackupTexture;
+
+float3 LoadTranslatedWorldPosition(int2 Pixel)
+{
+	const float DeviceZ = EarlyDepthTexture.Load(int3(Pixel, 0));
+	return SvPositionToTranslatedWorld(float4(float2(Pixel) + 0.5f, DeviceZ, 1.0f));
+}
+
+// Default Lit with the normal of the early depth surface, on exactly the pixels early depth wrote.
+void ShadowPagePS(
+	float4 SvPosition : SV_POSITION,
+	out float4 OutGBufferA : SV_Target0,
+	out float4 OutGBufferB : SV_Target1)
+{
+	const int2 Pixel = (int2)SvPosition.xy;
+	if (BackupTexture.Load(int3(Pixel, 0)) < 0.0f)
+	{
+		discard;
+	}
+	const float3 Center = LoadTranslatedWorldPosition(Pixel);
+	const float3 ToCamera = normalize(View.TranslatedWorldCameraOrigin - Center);
+	// Take each difference toward the neighbour nearer in space so a silhouette does not tilt it.
+	const float3 Right = LoadTranslatedWorldPosition(Pixel + int2(1, 0)) - Center;
+	const float3 Left = Center - LoadTranslatedWorldPosition(Pixel - int2(1, 0));
+	const float3 Down = LoadTranslatedWorldPosition(Pixel + int2(0, 1)) - Center;
+	const float3 Up = Center - LoadTranslatedWorldPosition(Pixel - int2(0, 1));
+	const float3 DX = dot(Right, Right) < dot(Left, Left) ? Right : Left;
+	const float3 DY = dot(Down, Down) < dot(Up, Up) ? Down : Up;
+	float3 Normal = cross(DX, DY);
+	const float LengthSquared = dot(Normal, Normal);
+	// A pixel between two far-plane neighbours has no usable difference: face the camera.
+	Normal = LengthSquared > 1.0e-12f && LengthSquared < 1.0e30f ? Normal * rsqrt(LengthSquared) : ToCamera;
+	Normal = dot(Normal, ToCamera) < 0.0f ? -Normal : Normal;
+	OutGBufferA = float4(EncodeNormal(Normal), 0.0f);
+	// Metallic 0, specular 0, roughness 1: nothing for Lumen reflections to trace.
+	OutGBufferB = float4(0.0f, 0.0f, 1.0f, EncodeShadingModelIdAndSelectiveOutputMask(SHADINGMODELID_DEFAULT_LIT, 0u));
+}
+
+#endif
+
+#if LIL_EARLY_DEPTH_CLEAR_PS
+
+// Runs with a stencil test: only samples marked as hidden or vetoed are reset to far.
+void MarkedClearPS(out float OutDepth : SV_Depth)
+{
+	OutDepth = 0.0f;
+}
+
+#endif
+
+#if LIL_EARLY_DEPTH_HZB_CS
+
+// Scene depth for mip 0, otherwise the parent mip of the same HZB.
+Texture2D<float> HZBSource;
+RWTexture2D<float> HZBOutput;
+// Mip 0: the HZB view rect in scene pixels. Other mips: the parent mip, origin at zero.
+int4 HZBSourceRect;
+int2 HZBSourceMaxTexel;
+int2 HZBOutputSize;
+uint bHZBClosest;
+uint bHZBFromSceneDepth;
+
+float LoadHZBSource(int2 Texel)
+{
+	return HZBSource.Load(int3(clamp(Texel, int2(0, 0), HZBSourceMaxTexel), 0));
+}
+
+// The HZB stores halves. A closest depth must not round away from the camera, so take the
+// next representable half above the value.
+float NextHalfAbove(float Value)
+{
+	return f16tof32(f32tof16(Value) + 1u);
+}
+
+[numthreads(8, 8, 1)]
+void HZBReduceCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const int2 OutputTexel = (int2)DispatchThreadId.xy;
+	if (any(OutputTexel >= HZBOutputSize))
+	{
+		return;
+	}
+
+	// Each texel reduces a 2x2 block. Blocks past the source edge reuse the last block inside it.
+	const int2 Base = min(HZBSourceRect.xy + 2 * OutputTexel, HZBSourceRect.zw - 2);
+	const float Z00 = LoadHZBSource(Base);
+	const float Z10 = LoadHZBSource(Base + int2(1, 0));
+	const float Z01 = LoadHZBSource(Base + int2(0, 1));
+	const float Z11 = LoadHZBSource(Base + int2(1, 1));
+
+	float Reduced;
+	if (bHZBClosest != 0u)
+	{
+		Reduced = max(max(Z00, Z10), max(Z01, Z11));
+		if (bHZBFromSceneDepth != 0u)
+		{
+			Reduced = NextHalfAbove(Reduced);
+		}
+	}
+	else
+	{
+		Reduced = min(min(Z00, Z10), min(Z01, Z11));
+	}
+
+	// Early depth only moves pixels toward the camera, so both the closest and the furthest
+	// value of a block can only grow. Keeping the larger value leaves every block without
+	// early depth exactly as the engine built it.
+	HZBOutput[OutputTexel] = max(HZBOutput[OutputTexel], Reduced);
+}
+
+#endif

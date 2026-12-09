@@ -1,0 +1,167 @@
+#ifndef LILTOON_PIPELINE_OUTPUT_INCLUDED
+#define LILTOON_PIPELINE_OUTPUT_INCLUDED
+
+#if PIXELSHADER
+#include "/Engine/Private/TonemapCommon.ush"
+
+// HDRP: camera exposure. Built-in/URP: 2^-offset of the view's reference illuminance (one without a
+// lilToon Post Process Volume). Explicit Unity reference lighting (w = 0) bypasses physical conversion, so it keeps one.
+float Get_lilToon_PipelineShadingExposure()
+{
+	if (lilPipelineControls.x > 1.5f) return max(lilPipelineControls.z, 1.0e-8f);
+	return lilPipelineControls.w > 0.5f ? max(lilToonPipelineOutput.BuiltInShadingExposure, 1.0e-8f) : 1.0f;
+}
+
+#define LIL_TONEMAP_COMP_EXTERNAL_PARAMETERS 1
+#define TonemapCompMode lilToonPipelineOutput.TonemapCompMode
+#define bTonemapCompPreTonemapOutput lilToonPipelineOutput.bTonemapCompPreTonemapOutput
+#define TonemapCompHighlightCompression lilToonPipelineOutput.TonemapCompHighlightCompression
+#define TonemapCompMaxSceneIntensity lilToonPipelineOutput.TonemapCompMaxSceneIntensity
+#define TonemapCompShadowPreserveRange lilToonPipelineOutput.TonemapCompShadowPreserveRange
+#define TonemapCompAdaptationLuminance lilToonPipelineOutput.TonemapCompAdaptationLuminance
+#define TonemapCompChromaProtection lilToonPipelineOutput.TonemapCompChromaProtection
+#define TonemapCompWhitePull lilToonPipelineOutput.TonemapCompWhitePull
+#define TonemapCompDarkChromaTaper lilToonPipelineOutput.TonemapCompDarkChromaTaper
+// HDRP has already exposed the shading input before its toon clamp. Evaluate
+// compensation relative to that exposure so adaptive/tracked methods do not
+// apply it again. The final U-to-buffer ratio remains raw PreExposure / Exposure.
+#define TonemapCompPreExposure (lilToonPipelineOutput.TonemapCompPreExposure / Get_lilToon_PipelineShadingExposure())
+#define TonemapCompGlobalExposure (lilToonPipelineOutput.TonemapCompGlobalExposure / Get_lilToon_PipelineShadingExposure())
+#define TonemapCompBlueCorrection lilToonPipelineOutput.TonemapCompBlueCorrection
+#define TonemapCompExpandGamut lilToonPipelineOutput.TonemapCompExpandGamut
+#define TonemapCompToneCurveAmount lilToonPipelineOutput.TonemapCompToneCurveAmount
+#define TonemapCompViewShadingExposure lilToonPipelineOutput.TonemapCompViewShadingExposure
+
+// Scene Integrated composites before the tonemapper. Reference Color and an explicit Unity
+// reference target keep the reference output.
+bool Is_lilToon_SceneIntegratedOutput()
+{
+	return lilReferenceTargetControls.x <= 0.5f && bTonemapCompPreTonemapOutput != 0u;
+}
+// The film LUT is copied into the shared environment atlas: the Full pixel shaders have
+// no SRV slot left for the volume itself.
+#include "/Plugin/lilToonUE/Private/lilToonEnvironmentAtlasSampling.ush"
+#if LIL_REFRACTION || LIL_REFRACTION_BLUR2
+// Refraction already uses all 16 SM5 samplers; at explicit mip 0 its trilinear clamp
+// scene-color sampler filters like the bilinear clamp history sampler.
+#define LIL_FILM_LUT_SAMPLER lilSceneColorSampler
+#else
+#define LIL_FILM_LUT_SAMPLER lilToonEnvironment.HistorySampler
+#endif
+// A Size^3 table in the atlas, slice Z at tile (Z mod TilesPerRow, Z / TilesPerRow), read like a
+// Texture3D with linear filtering: two filtered taps on the slices around Z. The tile is found
+// with float math, exact for these small integers and much cheaper per pixel than an integer
+// division; these reads run in every Scene Integrated lilToon pixel.
+float3 Sample_lilToon_AtlasTable(float3 UVW, float Size, float FirstSlice, float2 Origin, float TilesPerRow)
+{
+	const float3 Texel = clamp(UVW * Size - 0.5f, 0.0f.xxx, (Size - 1.0f).xxx);
+	const float Z0 = floor(Texel.z);
+	const float Z1 = min(Z0 + 1.0f, Size - 1.0f);
+	const float Row0 = floor((FirstSlice + Z0 + 0.5f) / TilesPerRow);
+	const float Row1 = floor((FirstSlice + Z1 + 0.5f) / TilesPerRow);
+	const float2 Tile0 = float2(FirstSlice + Z0 - Row0 * TilesPerRow, Row0);
+	const float2 Tile1 = float2(FirstSlice + Z1 - Row1 * TilesPerRow, Row1);
+	const float2 Base = Origin + Texel.xy + 0.5f;
+	const float3 A = lilToonEnvironment.Atlas.SampleLevel(LIL_FILM_LUT_SAMPLER, (Base + Tile0 * Size) * lilToonEnvironment.AtlasInvSize, 0).rgb;
+	const float3 B = lilToonEnvironment.Atlas.SampleLevel(LIL_FILM_LUT_SAMPLER, (Base + Tile1 * Size) * lilToonEnvironment.AtlasInvSize, 0).rgb;
+	return lerp(A, B, Texel.z - Z0);
+}
+float3 Sample_lilToon_FilmLUT(float3 UVW)
+{
+	return Sample_lilToon_AtlasTable(UVW, (float)lilToonEnvironment.FilmLUTSize, 0.0f,
+		(float2)lilToonEnvironment.FilmLUTAtlasOrigin, (float)lilToonEnvironment.FilmLUTTilesPerRow);
+}
+// The Toon Look table sits in the same atlas and is read through the same sampler. It holds
+// one Size^3 table per exposure region, stacked along Z; filtering stays inside a region.
+float3 Sample_lilToon_LookLUT(float3 UVW, uint Region)
+{
+	const float Size = (float)lilToonEnvironment.LookLUTSize;
+	return Sample_lilToon_AtlasTable(UVW, Size, (float)Region * Size,
+		(float2)lilToonEnvironment.LookLUTAtlasOrigin, (float)lilToonEnvironment.LookLUTTilesPerRow);
+}
+// The region whose exposure matches Get_lilToon_PipelineShadingExposure (lilToonLookLUT.cpp):
+// 0 Built-in / URP with physical light conversion, 1 Built-in / URP with explicit Unity
+// reference lighting, 2 HDRP.
+uint Get_lilToon_LookRegion()
+{
+	if (lilPipelineControls.x > 1.5f) return 2u;
+	return lilPipelineControls.w > 0.5f ? 0u : 1u;
+}
+// The table's entry for authored white in the view's region: the white level the composite
+// inverts with (LilTonemapComp_GetLookWhite). RGB: its target, A: its film curve input.
+float4 Get_lilToon_ViewLookWhite()
+{
+	if (lilToonEnvironment.LookLUTSize < 2)
+		return float4(1.0f, 1.0f, 1.0f, 0.0f);
+	// One texel, the same for the whole view, located on the CPU: read without filtering.
+	return lilToonEnvironment.Atlas.Load(int3(lilToonEnvironment.LookLUTViewWhiteTexel, 0));
+}
+#undef LIL_FILM_LUT_SAMPLER
+#define LIL_TONEMAP_COMP_SAMPLE_FILM_LUT(UVW) Sample_lilToon_FilmLUT(UVW)
+#define TonemapCompFilmLUTSize ((float)lilToonEnvironment.FilmLUTSize)
+#define LIL_TONEMAP_COMP_SAMPLE_LOOK_LUT(UVW, Region) Sample_lilToon_LookLUT(UVW, Region)
+#define LIL_TONEMAP_COMP_LOOK_REGION Get_lilToon_LookRegion()
+#define TonemapCompLookLUTSize ((float)lilToonEnvironment.LookLUTSize)
+#include "/Plugin/lilToonUE/Private/lilToonTonemapCompensation.ush"
+
+// Fog consumes UE buffer/view scales, not the relative inputs used inside the
+// compensation functions above.
+#undef TonemapCompPreExposure
+#undef TonemapCompGlobalExposure
+#define TonemapCompPreExposure lilToonPipelineOutput.TonemapCompPreExposure
+#define TonemapCompGlobalExposure lilToonPipelineOutput.TonemapCompGlobalExposure
+
+// The view's shading exposure over this material's. Materials whose pipeline differs from the
+// project's (an imported override, explicit Unity reference lighting of a gem) shade with their
+// own H; the linear methods take the view's H in the composite.
+float Get_lilToon_PipelineViewShadingScale()
+{
+	return max(TonemapCompViewShadingExposure, 1.0e-8f) / Get_lilToon_PipelineShadingExposure();
+}
+
+// Input is straight linear color after the selected pipeline's toon correction. Scene
+// Integrated writes the look of the selected tonemap compensation method, a display-referred
+// color, so the lilToon color target blends (alpha, multiply, add, screen) like Unity's frame
+// buffer. The composite cancels UE's tone curve once, after every blend
+// (LilTonemapComp_ToSceneReferred).
+float3 Prepare_lilToon_PipelineOutputColor(float3 LinearColor)
+{
+	// Preserve zero energy exactly, independently of the compensation mode.
+	if (all(LinearColor == 0.0f)) return LinearColor;
+	if (!Is_lilToon_SceneIntegratedOutput())
+		return LinearColor;
+	if (TonemapCompMode == LIL_TONEMAP_COMP_KEEP_AS_IS || TonemapCompMode == LIL_TONEMAP_COMP_FILM_INVERSE)
+		return LinearColor * Get_lilToon_PipelineViewShadingScale();
+#if LIL_REFRACTION || LIL_REFRACTION_BLUR2 || LIL_GEM
+	// Refraction and gems are independent of the tonemap compensation: they show the background
+	// they grab as it is, and their own color without a look.
+	return LinearColor;
+#else
+	return LilTonemapComp_ApplyLook(LinearColor);
+#endif
+}
+
+// A scene color buffer value (fog light) in the lilToon color target: the inverse of the
+// composite, so that the composite returns it as it was.
+float3 Convert_lilToon_SceneColorToTarget(float3 BufferColor)
+{
+	// Toon Look continues above its white level, as the composite does for this view.
+	float4 LookWhite = float4(1.0f, 1.0f, 1.0f, 0.0f);
+	if (TonemapCompMode == LIL_TONEMAP_COMP_TOON_LOOK)
+		LookWhite = Get_lilToon_ViewLookWhite();
+	return LilTonemapComp_ToDisplayReferred(BufferColor, TonemapCompPreExposure, TonemapCompGlobalExposure,
+		TonemapCompViewShadingExposure, LookWhite);
+}
+
+// The grab holds the lilToon color target over the background brought into it
+// (lilToonGrabPass.usf): display-referred, in the view's shading exposure for the linear methods.
+float3 Resolve_lilToon_PipelineGrabColor(float3 CommonTargetColor)
+{
+	if (Is_lilToon_SceneIntegratedOutput() &&
+		(TonemapCompMode == LIL_TONEMAP_COMP_KEEP_AS_IS || TonemapCompMode == LIL_TONEMAP_COMP_FILM_INVERSE))
+		return CommonTargetColor / Get_lilToon_PipelineViewShadingScale();
+	return CommonTargetColor;
+}
+#endif
+
+#endif
