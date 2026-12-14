@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 1,
-	"VersionName": "1.0.0",
+	"Version": 2,
+	"VersionName": "1.0.1",
 	"FriendlyName": "lilToonUE-Unofficial",
 	"Description": "UE5.8/5.9 character-first lilToon port with a dedicated skeletal renderer, schema-backed material assets, a safe Unity package importer, and UE-standard Static/Nanite fallback.",
 	"Category": "Rendering",

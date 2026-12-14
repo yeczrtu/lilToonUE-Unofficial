@@ -6,7 +6,7 @@ An unofficial Unreal Engine 5 plugin that reproduces [lilToon](https://github.co
 
 [![Unreal Engine 5.8 | 5.9](https://img.shields.io/badge/Unreal%20Engine-5.8%20%7C%205.9-313131?logo=unrealengine&logoColor=white)](#requirements)
 [![lilToon 2.3.4](https://img.shields.io/badge/lilToon-2.3.4-EC6A9B)](https://github.com/lilxyzw/lilToon)
-[![Version 1.0.0](https://img.shields.io/badge/version-1.0.0-blue)](https://github.com/yeczrtu/lilToonUE-Unofficial/releases)
+[![Version 1.0.1](https://img.shields.io/badge/version-1.0.1-blue)](https://github.com/yeczrtu/lilToonUE-Unofficial/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [**Documentation (Japanese)**](https://liltoonue-docs.pages.dev/) · [**Download**](https://github.com/yeczrtu/lilToonUE-Unofficial/releases) · [**Report an issue**](https://github.com/yeczrtu/lilToonUE-Unofficial/issues) · [**日本語**](README.md)
