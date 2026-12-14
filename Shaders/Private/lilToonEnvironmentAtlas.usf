@@ -6,8 +6,14 @@ float4 SkyColorAndEnabled;
 float4 SkyColorAndEnabledISR;
 StructuredBuffer<float4> SkySH;
 StructuredBuffer<float4> SkySHISR;
+// UE's distant sky light LUT: a typed float4 buffer since UE 5.9, structured before.
+#if LIL_FOG_SKY_TYPED_BUFFER
+Buffer<float4> FogSky;
+Buffer<float4> FogSkyISR;
+#else
 StructuredBuffer<float4> FogSky;
 StructuredBuffer<float4> FogSkyISR;
+#endif
 float2 FogSkyEnabled;
 int3 EyeTextureSize;
 int2 EyeAtlasOrigin;

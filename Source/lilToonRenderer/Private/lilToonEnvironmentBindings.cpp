@@ -1,7 +1,9 @@
 #include "lilToonEnvironmentBindings.h"
 
+#include "GlobalRenderResources.h"
 #include "GlobalShader.h"
 #include "HAL/IConsoleManager.h"
+#include "Misc/EngineVersionComparison.h"
 #include "PrimitiveSceneShaderData.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
@@ -12,6 +14,12 @@
 #include "lilToonLookLUT.h"
 
 IMPLEMENT_GLOBAL_SHADER_PARAMETER_STRUCT(FlilToonEnvironmentShaderParameters, "lilToonEnvironment");
+
+// UE's distant sky light LUT (View.DistantSkyLightLutBufferSRV), read for height
+// fog over a Sky Atmosphere: UE 5.8 views it as a structured buffer, UE 5.9 as a
+// typed float4 buffer. The atlas pass declares the matching type, since binding
+// one kind of view to the other kind of shader resource is undefined.
+#define LIL_FOG_SKY_TYPED_BUFFER (!UE_VERSION_OLDER_THAN(5, 9, 0))
 
 class FlilToonPrepareEnvironmentAtlasCS : public FGlobalShader
 {
@@ -25,8 +33,13 @@ public:
 		SHADER_PARAMETER(FVector4f, SkyColorAndEnabledISR)
 		SHADER_PARAMETER_SRV(StructuredBuffer<float4>, SkySH)
 		SHADER_PARAMETER_SRV(StructuredBuffer<float4>, SkySHISR)
+#if LIL_FOG_SKY_TYPED_BUFFER
+		SHADER_PARAMETER_SRV(Buffer<float4>, FogSky)
+		SHADER_PARAMETER_SRV(Buffer<float4>, FogSkyISR)
+#else
 		SHADER_PARAMETER_SRV(StructuredBuffer<float4>, FogSky)
 		SHADER_PARAMETER_SRV(StructuredBuffer<float4>, FogSkyISR)
+#endif
 		SHADER_PARAMETER(FVector2f, FogSkyEnabled)
 		SHADER_PARAMETER(FIntVector, EyeTextureSize)
 		SHADER_PARAMETER(FIntPoint, EyeAtlasOrigin)
@@ -62,6 +75,12 @@ public:
 	{
 		return !IsMobilePlatform(Parameters.Platform) &&
 			IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters,
+		FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("LIL_FOG_SKY_TYPED_BUFFER"), LIL_FOG_SKY_TYPED_BUFFER ? 1 : 0);
 	}
 };
 IMPLEMENT_GLOBAL_SHADER(FlilToonPrepareEnvironmentAtlasCS,
@@ -399,8 +418,14 @@ TRDGUniformBufferRef<FlilToonEnvironmentShaderParameters> CreatelilToonEnvironme
 		Copy->SkyColorAndEnabledISR = EyeISR.SkyColorAndEnabled;
 		Copy->SkySH = Eye.SkySH;
 		Copy->SkySHISR = EyeISR.SkySH;
-		Copy->FogSky = Eye.FogSky ? Eye.FogSky : GIdentityPrimitiveBuffer.SkyIrradianceEnvironmentMapSRV.GetReference();
-		Copy->FogSkyISR = EyeISR.FogSky ? EyeISR.FogSky : GIdentityPrimitiveBuffer.SkyIrradianceEnvironmentMapSRV.GetReference();
+		// A missing eye binds a view of the declared kind; FogSkyEnabled keeps it unread.
+#if LIL_FOG_SKY_TYPED_BUFFER
+		FRHIShaderResourceView* FogSkyFallback = GUniformBlockDummyBuffer->GetSRV(PF_A32B32G32R32F);
+#else
+		FRHIShaderResourceView* FogSkyFallback = GIdentityPrimitiveBuffer.SkyIrradianceEnvironmentMapSRV.GetReference();
+#endif
+		Copy->FogSky = Eye.FogSky ? Eye.FogSky : FogSkyFallback;
+		Copy->FogSkyISR = EyeISR.FogSky ? EyeISR.FogSky : FogSkyFallback;
 		Copy->FogSkyEnabled = FVector2f(Eye.FogSky ? 1.0f : 0.0f, EyeISR.FogSky ? 1.0f : 0.0f);
 		Copy->EyeTextureSize = Eye.Parameters.HistoryTextureSize;
 		Copy->EyeAtlasOrigin = Eye.Parameters.VolumeAtlasOrigin;
