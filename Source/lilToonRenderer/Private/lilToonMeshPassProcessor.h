@@ -70,8 +70,9 @@ struct FlilToonGemPointLight
 };
 
 /**
- * Depth-only draws into the early scene depth candidate. That target's stencil
- * belongs to the early passes: the material's own stencil and depth test are not applied.
+ * Depth-only draws into the early scene depth candidate, by the Depth processor and, for
+ * outlines, by the Outline processor. That target's stencil belongs to the early passes: the
+ * material's own stencil and depth test are not applied.
  */
 enum class ElilToonEarlySceneDepthDraw : uint8
 {

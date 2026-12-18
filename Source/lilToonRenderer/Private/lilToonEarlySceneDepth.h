@@ -13,7 +13,8 @@ struct FlilToonGraphViewResources;
  *
  * The dedicated renderer composites after UE's opaque stage, so Lumen screen traces, SSR and the
  * other screen-space passes of that stage never see lilToon depth. This writes the depth of
- * opaque lilToon surfaces into scene depth and brings an HZB that was built earlier up to date.
+ * opaque lilToon surfaces, and of the opaque outlines around them, into scene depth and brings an
+ * HZB that was built earlier up to date.
  *
  * It does so right before the UE base pass where the view allows it. The base pass then rejects
  * the background behind the character, the G-buffer there keeps its cleared state, which is

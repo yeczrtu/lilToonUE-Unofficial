@@ -482,9 +482,56 @@ bool FlilToonOutlineMeshProcessor::Process(
 		return false;
 	}
 
-	TMeshProcessorShaders<FlilToonOutlineVS, FlilToonOutlinePS, FlilToonOutlineGS> OutlinePassShaders;
 	const bool bUseTessellation = Descriptor.bUsesTessellation &&
 		lilToon::Platform::SupportsGeometryRendering(GShaderPlatformForFeatureLevel[FeatureLevel]);
+	if (ViewLightParameters.EarlySceneDepthDraw != ElilToonEarlySceneDepthDraw::None)
+	{
+		// The early scene depth candidate. The outline's own vertex stages, cull mode and rasterizer bias cover the
+		// samples the color pass will cover, and the pixel shader keeps that pass's discards. The view's lights are not
+		// prepared yet; none of these shaders reads them.
+		TMeshProcessorShaders<FlilToonOutlineVS, FlilToonOutlinePS, FlilToonOutlineGS> EarlyPassShaders;
+		if (!DrawListContext ||
+			!GetlilToonOutlineEarlySceneDepthPassShaders(
+				Material,
+				VertexFactory->GetType(),
+				Descriptor.ShaderProfile,
+				RenderParameters.Shader.OutlineControls3.X > 0.5f,
+				bUseTessellation,
+				EarlyPassShaders.VertexShader,
+				EarlyPassShaders.GeometryShader,
+				EarlyPassShaders.PixelShader))
+		{
+			return false;
+		}
+		FlilToonMeshShaderElementData EarlyElementData;
+		EarlyElementData.InitializeMeshMaterialData(ViewIfDynamicMeshCommand, PrimitiveSceneProxy, MeshBatch, StaticMeshId, false);
+		InitializelilToonPrimitiveData(EarlyElementData, PrimitiveSceneProxy);
+		EarlyElementData.SetCompiledMaterial(CompiledMaterial);
+		const FMeshDrawingPolicyOverrideSettings EarlyOverrideSettings = ComputeMeshOverrideSettings(MeshBatch);
+		FMeshPassProcessorRenderState EarlyRenderState = PassDrawRenderState;
+		SetlilToonEarlySceneDepthDrawState(EarlyRenderState, ViewLightParameters.EarlySceneDepthDraw);
+		FlilToonRasterizerDrawListContext EarlyRasterizerContext(*DrawListContext,
+			RenderParameters.Shader.RenderStateControls3.Z, RenderParameters.Shader.RenderStateControls3.W, true);
+		TGuardValue<FMeshPassDrawListContext*> EarlyRasterizerGuard(DrawListContext, &EarlyRasterizerContext);
+		BuildMeshDrawCommands(
+			MeshBatch,
+			BatchElementMask,
+			PrimitiveSceneProxy,
+			MaterialRenderProxy,
+			Material,
+			EarlyRenderState,
+			EarlyPassShaders,
+			ComputeMeshFillMode(Material, EarlyOverrideSettings),
+			ApplylilToonReverseCullMode(
+				GetlilToonCullMode(GetlilToonOutlineCullMode(RenderParameters)),
+				EarlyOverrideSettings),
+			CalculateMeshStaticSortKey(EarlyPassShaders.VertexShader, EarlyPassShaders.PixelShader),
+			EMeshPassFeatures::Default,
+			EarlyElementData);
+		return true;
+	}
+
+	TMeshProcessorShaders<FlilToonOutlineVS, FlilToonOutlinePS, FlilToonOutlineGS> OutlinePassShaders;
 	if (!GetlilToonOutlinePassShaders(
 			Material,
 			VertexFactory->GetType(),

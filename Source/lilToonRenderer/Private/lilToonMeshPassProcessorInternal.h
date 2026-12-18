@@ -89,6 +89,17 @@ bool GetlilToonOutlinePassShaders(
 	bool bTemporalSurfaceDepth = true,
 	bool bTemporalVelocity2D = false,
 	int32 TemporalDepthMode = 0);
+// The draw of an Opaque material's outline into the early scene depth candidate: the vertex stages of the color pass,
+// and the pixel shader permutation that only discards.
+bool GetlilToonOutlineEarlySceneDepthPassShaders(
+	const FMaterial& Material,
+	const FVertexFactoryType* VertexFactoryType,
+	ElilToonShaderProfile ShaderProfile,
+	bool bUseDeleteMeshClip,
+	bool bUseTessellation,
+	TShaderRef<FlilToonOutlineVS>& VertexShader,
+	TShaderRef<FlilToonOutlineGS>& GeometryShader,
+	TShaderRef<FlilToonOutlinePS>& PixelShader);
 bool GetlilToonDefaultSurfaceMaterial(
 	ERHIFeatureLevel::Type FeatureLevel,
 	const FMaterialRenderProxy*& OutMaterialRenderProxy,

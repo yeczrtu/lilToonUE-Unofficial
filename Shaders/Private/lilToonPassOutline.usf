@@ -16,6 +16,10 @@
 #ifndef LIL_OUTLINE_DELETE_MESH_CLIP
 #define LIL_OUTLINE_DELETE_MESH_CLIP 0
 #endif
+// Depth only: the pixel shader discards what the color pass discards and outputs nothing (early scene depth).
+#ifndef LIL_OUTLINE_DEPTH_ONLY
+#define LIL_OUTLINE_DEPTH_ONLY 0
+#endif
 
 #if LIL_INLINE_RT_SHADOW
 #include "/Engine/Private/RayTracing/RayTracingCommon.ush"
@@ -1180,13 +1184,15 @@ void MainPS(
 	float4 InlilIDMask : LILTOON_IDMASK_SEMANTIC,
 	in FStereoPSInput StereoInput
 	OPTIONAL_IsFrontFace
-	OPTIONAL_OutDepthConservative,
-	out float4 OutColor : SV_Target0
+	OPTIONAL_OutDepthConservative
+#if !LIL_OUTLINE_DEPTH_ONLY
+	, out float4 OutColor : SV_Target0
+#endif
 #if LIL_TEMPORAL_OUTPUT
 #if !LIL_TEMPORAL_NO_SURFACE_DEPTH
 	, out float TemporalSurfaceDepth : SV_Target1
 #endif
-#elif !LIL_ATTENUATION_EXPORT
+#elif !LIL_ATTENUATION_EXPORT && !LIL_OUTLINE_DEPTH_ONLY
 	, out float2 OutMask : SV_Target1
 #endif
 )
@@ -1244,6 +1250,9 @@ void MainPS(
 	OutColor = Evaluate_lilToon_ExportFragment(SvPosition).xxxx;
 	return;
 	#endif
+	// Depth only ends here, after every discard of this pass. The rest reads the view's lights, which are not
+	// prepared when the early scene depth candidate is drawn, so that variant must not compile it.
+	#if !LIL_OUTLINE_DEPTH_ONLY
 	const FlilToonEnvironmentLighting EnvironmentLighting = Resolve_lilToon_EnvironmentLighting(
 		TranslatedWorldPosition, lilMainLightDirectionAndCutoff.xyz, Get_lilToon_PipelineMainColor(),
 		Get_lilToon_CustomLightDirection(Input), 0.0f.xxx, 0.0f.xxx, GetEyeIndex(StereoInput));
@@ -1277,6 +1286,7 @@ void MainPS(
 	OutColor = float4(
 		Prepare_lilToon_FoggedSourceColor(max(OutlineColor, 0.0f.xxx), Alpha, bTransparent, TranslatedWorldPosition, GetEyeIndex(StereoInput)),
 		saturate(Alpha));
+	#endif // !LIL_OUTLINE_DEPTH_ONLY
 	#else
 	const float3 TranslatedWorldPosition = Get_lilToon_PixelTranslatedWorldPosition(SvPosition);
 	if (ShouldDiscard_lilToon_UDIMPixel(Get_lilToon_UDIMDiscardUV(Input)))
@@ -1357,7 +1367,8 @@ void MainPS(
 	return;
 	#endif
 
-
+	// Depth only ends here, as in the Lite profile above.
+	#if !LIL_OUTLINE_DEPTH_ONLY
 	const float3 NormalWS = normalize(Input.TangentToWorld2.xyz);
 	const FlilToonEnvironmentLighting EnvironmentLighting = Resolve_lilToon_EnvironmentLighting(
 		TranslatedWorldPosition, lilMainLightDirectionAndCutoff.xyz, Get_lilToon_PipelineMainColor(),
@@ -1423,7 +1434,9 @@ void MainPS(
 	OutColor = float4(
 		Prepare_lilToon_FoggedSourceColor(OutlineColor, Alpha, bTransparent, TranslatedWorldPosition, GetEyeIndex(StereoInput)),
 		saturate(Alpha));
+	#endif // !LIL_OUTLINE_DEPTH_ONLY
 	#endif
+	#if !LIL_OUTLINE_DEPTH_ONLY
 	if (lilEnvironmentControls.w > 0.5f)
 		OutColor.rgb = lilEnvironmentControls.w > 1.5f ? Get_lilToon_ReflectionSourceColor(LIL_REFLECTION_SOURCE_OFF, 0.0f)
 			: Get_lilToon_EnvironmentSourceColor(EnvironmentLighting.Source);
@@ -1432,5 +1445,6 @@ void MainPS(
 	#else
 	OutMask = float2(1.0f, bCutout && lilAlphaToCoverage > 0.5f ? 1.0f : 0.0f);
 	#endif
+	#endif // !LIL_OUTLINE_DEPTH_ONLY
 }
 #endif

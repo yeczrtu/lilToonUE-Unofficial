@@ -1122,6 +1122,48 @@ void FlilToonMeshPassPSOCollector::CollectAuxiliaryPassPSOs(
 		}
 	}
 
+	// The outline's draws into the early scene depth candidate: an Opaque material's outline that writes depth, with
+	// its own vertex stages, cull modes and rasterizer bias, in the candidate's states.
+	TMeshProcessorShaders<FlilToonOutlineVS, FlilToonOutlinePS, FlilToonOutlineGS> EarlyPassShaders;
+	if (MaterialState.BlendMode == ElilToonBlendMode::Opaque && MaterialState.Outline.bZWrite != 0u &&
+		lilToon::Platform::AllowsEarlySceneDepth(GShaderPlatformForFeatureLevel[FeatureLevel]) &&
+		GetlilToonOutlineEarlySceneDepthPassShaders(
+			Material,
+			VertexFactoryData.VertexFactoryType,
+			MaterialState.ShaderProfile,
+			MaterialState.bOutlineDeleteMesh != 0u,
+			bUseTessellation,
+			EarlyPassShaders.VertexShader,
+			EarlyPassShaders.GeometryShader,
+			EarlyPassShaders.PixelShader))
+	{
+		for (const ElilToonEarlySceneDepthDraw Draw : {
+			ElilToonEarlySceneDepthDraw::Occluder,
+			ElilToonEarlySceneDepthDraw::MarkingOccluder,
+			ElilToonEarlySceneDepthDraw::UnmarkedOccluder })
+		{
+			FMeshPassProcessorRenderState EarlyRenderState;
+			EarlyRenderState.SetBlendState(TStaticBlendState<CW_NONE>::GetRHI());
+			SetlilToonEarlySceneDepthDrawState(EarlyRenderState, Draw);
+			for (const uint32 NumSamples : GlilToonPrecacheSampleCounts)
+			{
+				AddPSOForCullModes(
+					VertexFactoryData,
+					Material,
+					PreCacheParams,
+					ElilToonCanonicalPass::Outline,
+					EarlyRenderState,
+					Make_lilToonDepthTargets(
+						SceneTexturesConfig,
+						NumSamples,
+						GetlilToonEarlySceneDepthDrawAccess(Draw)),
+					EarlyPassShaders,
+					MeshFillMode,
+					PSOInitializers);
+			}
+		}
+	}
+
 	for (const bool bUseInlineRayTracingSceneShadow : { false, true })
 	{
 		if (bUseInlineRayTracingSceneShadow &&

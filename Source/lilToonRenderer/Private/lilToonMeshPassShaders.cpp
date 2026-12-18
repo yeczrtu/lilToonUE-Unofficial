@@ -698,3 +698,42 @@ bool GetlilToonOutlinePassShaders(
 		(!bUseTessellation || GeometryShader.IsValid()) &&
 		PixelShader.IsValid();
 }
+
+bool GetlilToonOutlineEarlySceneDepthPassShaders(
+	const FMaterial& Material,
+	const FVertexFactoryType* VertexFactoryType,
+	const ElilToonShaderProfile ShaderProfile,
+	const bool bUseDeleteMeshClip,
+	const bool bUseTessellation,
+	TShaderRef<FlilToonOutlineVS>& VertexShader,
+	TShaderRef<FlilToonOutlineGS>& GeometryShader,
+	TShaderRef<FlilToonOutlinePS>& PixelShader)
+{
+	// The vertex stages the color pass draws with, so both rasterize the same samples.
+	FlilToonOutlineVS::FPermutationDomain VertexPermutationVector;
+	VertexPermutationVector.Set<FlilToonOutlineVS::FlilToonDeleteMeshClipPermutation>(bUseDeleteMeshClip);
+	VertexPermutationVector.Set<FlilToonOutlineVS::FlilToonShaderProfilePermutation>(static_cast<int32>(ShaderProfile));
+	VertexPermutationVector.Set<FlilToonOutlineVS::FlilToonTessellationPermutation>(bUseTessellation);
+	FlilToonOutlinePS::FPermutationDomain PixelPermutationVector;
+	PixelPermutationVector.Set<FlilToonOutlinePS::FlilToonShaderProfilePermutation>(static_cast<int32>(ShaderProfile));
+	PixelPermutationVector.Set<FlilToonOutlinePS::FlilToonOpaqueCoveragePermutation>(true);
+	PixelPermutationVector.Set<FlilToonOutlinePS::FDepthOnly>(true);
+
+	VertexShader = Material.GetShader<FlilToonOutlineVS>(
+		const_cast<FVertexFactoryType*>(VertexFactoryType),
+		VertexPermutationVector,
+		false);
+	if (bUseTessellation)
+	{
+		FlilToonOutlineGS::FPermutationDomain GeometryPermutationVector;
+		GeometryPermutationVector.Set<FlilToonOutlineGS::FlilToonDeleteMeshClipPermutation>(bUseDeleteMeshClip);
+		GeometryShader = Material.GetShader<FlilToonOutlineGS>(
+			const_cast<FVertexFactoryType*>(VertexFactoryType),
+			GeometryPermutationVector,
+			false);
+	}
+	PixelShader = Material.GetShader<FlilToonOutlinePS>(const_cast<FVertexFactoryType*>(VertexFactoryType), PixelPermutationVector, false);
+	return VertexShader.IsValid() &&
+		(!bUseTessellation || GeometryShader.IsValid()) &&
+		PixelShader.IsValid();
+}

@@ -6,6 +6,7 @@
 #include "lilToonCompositePass.h"
 #include "lilToonEngineShadow.h"
 #include "lilToonGraphViewResources.h"
+#include "lilToonOutlineShaders.h"
 #include "lilToonPlatformSupport.h"
 #include "lilToonReferenceEnvironment.h"
 #include "lilToonRenderPassBindings.h"
@@ -262,7 +263,10 @@ struct FlilToonEarlySceneDepthPlan
 {
 	/** Parallel to FlilToonViewRenderContext::ResolvedMeshes. */
 	TArray<EEarlySceneDepthClass, TInlineAllocator<8>> Classes;
+	/** Parallel to Classes: the outline of this occluder ends opaque as well and is drawn with it. */
+	TArray<bool, TInlineAllocator<8>> OutlineOccluders;
 	bool bHasOccluders = false;
+	bool bHasOutlineOccluders = false;
 	bool bHasStencilReadingOccluders = false;
 	bool bHasHazards = false;
 	/** An occluder resolves its cutout edge with alpha to coverage when the target is multisampled. */
@@ -380,6 +384,7 @@ const FlilToonEarlySceneDepthPlan* BuildEarlySceneDepthPlan(
 	{
 		int32 Queue = 2000;
 		bool bOccluder = false;
+		bool bOutlineOccluder = false;
 		bool bStencilReader = false;
 		bool bPrepassHazard = false;
 		bool bAlphaHazard = false;
@@ -564,9 +569,31 @@ const FlilToonEarlySceneDepthPlan* BuildEarlySceneDepthPlan(
 				(Parameters.OutlineColorMask & 0x0fu) == 0x0fu &&
 				!Parameters.bOutlineAlphaToMask &&
 				ReplacesAtFullCoverage(Parameters.OutlineBlend);
-			if (GetlilToonOutlineZWrite(Parameters) && !bOpaqueOutline)
+			const bool bOutlineWritesDepth = GetlilToonOutlineZWrite(Parameters);
+			if (bOutlineWritesDepth && !bOpaqueOutline)
 			{
 				MaxOccluderQueue = FMath::Min(MaxOccluderQueue, Fact.Queue);
+			}
+			// The outline reaches past the silhouette of its mesh. Without early depth those pixels pair
+			// lilToon color with the depth of the scene behind, and screen traces reflect a second
+			// image made of outlines alone. An occluder's outline joins it where it ends opaque too:
+			// it writes depth under a near test, and no stencil test of its own can drop it.
+			if (Fact.bOccluder && bOpaqueOutline && bOutlineWritesDepth &&
+				(OutlineZTest == ElilToonZTest::LessEqual || OutlineZTest == ElilToonZTest::Less) &&
+				!IsStencilReader(Parameters.OutlineStencil))
+			{
+				// Fail closed, as for the mesh itself: the candidate draw and the color draw it stands for.
+				const bool bDeleteMesh = Parameters.Shader.OutlineControls3.X > 0.5f;
+				TMeshProcessorShaders<FlilToonOutlineVS, FlilToonOutlinePS, FlilToonOutlineGS> EarlyShaders;
+				TMeshProcessorShaders<FlilToonOutlineVS, FlilToonOutlinePS, FlilToonOutlineGS> ColorShaders;
+				Fact.bOutlineOccluder =
+					GetlilToonOutlineEarlySceneDepthPassShaders(
+						*HostMaterial, VertexFactoryType, Descriptor.ShaderProfile, bDeleteMesh, bTessellation,
+						EarlyShaders.VertexShader, EarlyShaders.GeometryShader, EarlyShaders.PixelShader) &&
+					GetlilToonOutlinePassShaders(
+						*HostMaterial, VertexFactoryType, Descriptor.ShaderProfile, bDeleteMesh, false,
+						CanUselilToonOpaqueCoverageVariant(Descriptor), bTessellation,
+						ColorShaders.VertexShader, ColorShaders.GeometryShader, ColorShaders.PixelShader);
 			}
 		}
 		if (Mode == ElilToonEarlySceneDepthMode::NoRestore &&
@@ -596,6 +623,7 @@ const FlilToonEarlySceneDepthPlan* BuildEarlySceneDepthPlan(
 
 	FlilToonEarlySceneDepthPlan* Plan = GraphBuilder.AllocObject<FlilToonEarlySceneDepthPlan>();
 	Plan->Classes.SetNumZeroed(NumMeshes);
+	Plan->OutlineOccluders.SetNumZeroed(NumMeshes);
 	for (int32 MeshIndex = 0; MeshIndex < NumMeshes; ++MeshIndex)
 	{
 		const FFacts& Fact = Facts[MeshIndex];
@@ -622,10 +650,30 @@ const FlilToonEarlySceneDepthPlan* BuildEarlySceneDepthPlan(
 				Plan->bHasOccluders = true;
 				Plan->bHasAlphaToCoverageOccluders |= Parameters.bAlphaToMask &&
 					Context.ResolvedMeshes[MeshIndex].Mesh.Descriptor->BlendMode == ElilToonBlendMode::Cutout;
+				// The Outline pass of a queue is drawn after that queue's blended passes, so only a
+				// lower queue puts the outline before every non-opaque depth writer.
+				if (Fact.bOutlineOccluder && Fact.Queue < MaxOccluderQueue)
+				{
+					Plan->OutlineOccluders[MeshIndex] = true;
+					Plan->bHasOutlineOccluders = true;
+				}
 			}
 		}
 	}
 	return Plan->bHasOccluders ? Plan : nullptr;
+}
+
+/**
+ * How far the outline's vertex stage moves a vertex off its mesh, in world units. The offset is the
+ * width times a direction it does not normalize: the normal, a vertex color mapped to [-1, 1], or
+ * a normal map sample whose xy were scaled. Masks and the distance fade only shorten it, and the Z
+ * bias moves along the view ray.
+ */
+double GetOutlineReach(const FlilToonMaterialRenderParameters& Parameters, const FPrimitiveSceneProxy& Proxy)
+{
+	const double VectorScale = FMath::Max(FMath::Abs(Parameters.Shader.OutlineControls.W), 1.0f);
+	return FMath::Abs(Parameters.Shader.FeatureControls1.Y) * FMath::Sqrt(2.0 * VectorScale * VectorScale + 1.0) *
+		Proxy.GetLocalToWorld().GetMaximumAxisScale();
 }
 
 /**
@@ -654,12 +702,16 @@ FIntRect GetOccluderSceneRect(
 			return View.ViewRect;
 		}
 		const FBoxSphereBounds& Bounds = Proxy->GetBounds();
+		// The bounds hold the mesh, not the outline around it.
+		const FVector Extent = Bounds.BoxExtent + FVector(Plan.OutlineOccluders[MeshIndex]
+			? GetOutlineReach(*Context.ResolvedMeshes[MeshIndex].Mesh.RenderParameters, *Proxy)
+			: 0.0);
 		for (int32 Corner = 0; Corner < 8; ++Corner)
 		{
 			const FVector Offset(
-				(Corner & 1) ? Bounds.BoxExtent.X : -Bounds.BoxExtent.X,
-				(Corner & 2) ? Bounds.BoxExtent.Y : -Bounds.BoxExtent.Y,
-				(Corner & 4) ? Bounds.BoxExtent.Z : -Bounds.BoxExtent.Z);
+				(Corner & 1) ? Extent.X : -Extent.X,
+				(Corner & 2) ? Extent.Y : -Extent.Y,
+				(Corner & 4) ? Extent.Z : -Extent.Z);
 			const FVector4 Clip = WorldToClip.TransformFVector4(FVector4(Bounds.Origin + Offset, 1.0));
 			if (Clip.W <= UE_KINDA_SMALL_NUMBER)
 			{
@@ -1010,15 +1062,22 @@ void AddlilToonEarlySceneDepthInstall(
 			{
 				FlilToonViewLightParameters Lights;
 				Lights.EarlySceneDepthDraw = Draw;
+				const FScene* Scene = View.Family->Scene ? View.Family->Scene->GetRenderScene() : nullptr;
 				FlilToonDepthMeshProcessor Processor(
-					View.Family->Scene ? View.Family->Scene->GetRenderScene() : nullptr,
-					View.GetFeatureLevel(), &View, DrawState, Lights, false, false, DrawContext);
+					Scene, View.GetFeatureLevel(), &View, DrawState, Lights, false, false, DrawContext);
+				// An outline is drawn with its mesh, in the same state: only occluders have one here.
+				FlilToonOutlineMeshProcessor OutlineProcessor(
+					Scene, View.GetFeatureLevel(), &View, DrawState, Lights, DrawContext);
 				for (int32 MeshIndex = 0; MeshIndex < Context.ResolvedMeshes.Num(); ++MeshIndex)
 				{
 					const EEarlySceneDepthClass Class = Plan->Classes[MeshIndex];
 					if (Class == First || Class == Second)
 					{
 						Processor.AddResolvedMeshBatch(Context.ResolvedMeshes[MeshIndex].Mesh, ~0ull);
+						if (Plan->OutlineOccluders[MeshIndex])
+						{
+							OutlineProcessor.AddResolvedMeshBatch(Context.ResolvedMeshes[MeshIndex].Mesh, ~0ull);
+						}
 					}
 				}
 			});

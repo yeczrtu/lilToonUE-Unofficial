@@ -168,10 +168,16 @@ public:
 	class FTemporalNoSurfaceDepth : SHADER_PERMUTATION_BOOL("LIL_TEMPORAL_NO_SURFACE_DEPTH");
 	class FTemporalVelocity2D : SHADER_PERMUTATION_BOOL("LIL_TEMPORAL_VELOCITY_2D");
 	class FTemporalDepthMode : SHADER_PERMUTATION_INT("LIL_TEMPORAL_DEPTH_MODE", 3);
+	/**
+	 * Discards what the color pass discards and outputs nothing: the draw into the early scene depth candidate.
+	 * Only the outline of an Opaque material joins the candidate, so it is compiled with Opaque Coverage alone.
+	 */
+	class FDepthOnly : SHADER_PERMUTATION_BOOL("LIL_OUTLINE_DEPTH_ONLY");
 	using FPermutationDomain = TShaderPermutationDomain<FTemporal,
 		FlilToonInlineRayTracingSceneShadowPermutation,
 		FlilToonOpaqueCoveragePermutation,
-		FlilToonShaderProfilePermutation, FAttenuationExport, FAttenuationMSAA, FAttenuationSceneMSAA, FTemporalNoSurfaceDepth, FTemporalVelocity2D, FTemporalDepthMode>;
+		FlilToonShaderProfilePermutation, FAttenuationExport, FAttenuationMSAA, FAttenuationSceneMSAA, FTemporalNoSurfaceDepth, FTemporalVelocity2D, FTemporalDepthMode,
+		FDepthOnly>;
 
 	static bool ShouldCompilePermutation(const FMeshMaterialShaderPermutationParameters& Parameters)
 	{
@@ -183,6 +189,10 @@ public:
 		if ((PermutationVector.Get<FAttenuationMSAA>() || PermutationVector.Get<FAttenuationSceneMSAA>()) && !PermutationVector.Get<FAttenuationExport>()) return false;
 		if (PermutationVector.Get<FAttenuationExport>() && IsMobilePlatform(Parameters.Platform)) return false;
 		if (PermutationVector.Get<FAttenuationExport>() && PermutationVector.Get<FlilToonInlineRayTracingSceneShadowPermutation>()) return false;
+		if (PermutationVector.Get<FDepthOnly>() &&
+			(!lilToon::Platform::AllowsEarlySceneDepth(Parameters.Platform) || PermutationVector.Get<FTemporal>() ||
+			 PermutationVector.Get<FAttenuationExport>() || PermutationVector.Get<FlilToonInlineRayTracingSceneShadowPermutation>() ||
+			 !PermutationVector.Get<FlilToonOpaqueCoveragePermutation>())) return false;
 
 		if (PermutationVector.Get<FlilToonInlineRayTracingSceneShadowPermutation>() &&
 			!Is_lilToon_InlineRayTracingSceneShadowPermutationSupported(Parameters.Platform))
