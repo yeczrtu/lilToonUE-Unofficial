@@ -697,90 +697,6 @@ bool TryParseUnityMetaDouble(const FString& TrimmedLine, const TCHAR* Key, doubl
 		LexTryParseString(OutValue, *ValueText);
 }
 
-static void ParseUnityHumanBoneNames(const TArray<FString>& Lines, FUnityModelImportSettings& Settings)
-{
-	int32 DescriptionIndent = INDEX_NONE;
-	int32 HumanIndent = INDEX_NONE;
-	int32 RowIndent = INDEX_NONE;
-	FString HumanName;
-	FString BoneName;
-	bool bHasRow = false;
-	TSet<FString> AssignedBones;
-	auto CommitRow = [&]()
-	{
-		if (bHasRow)
-		{
-			if (HumanName.IsEmpty() || BoneName.IsEmpty() ||
-				Settings.HumanBoneNames.Contains(HumanName) || AssignedBones.Contains(BoneName))
-			{
-				Settings.bInvalidHumanBoneMapping = true;
-			}
-			else
-			{
-				Settings.HumanBoneNames.Add(HumanName, BoneName);
-				AssignedBones.Add(BoneName);
-			}
-		}
-		bHasRow = false;
-		HumanName.Reset();
-		BoneName.Reset();
-	};
-	for (const FString& Line : Lines)
-	{
-		FString Text = Line.TrimStartAndEnd();
-		if (Text.IsEmpty() || Text.StartsWith(TEXT("#"))) { continue; }
-		const int32 Indent = Line.Len() - Line.TrimStart().Len();
-		if (Text == TEXT("humanDescription:"))
-		{
-			CommitRow();
-			DescriptionIndent = Indent;
-			HumanIndent = RowIndent = INDEX_NONE;
-			continue;
-		}
-		if (DescriptionIndent == INDEX_NONE) { continue; }
-		if (Indent <= DescriptionIndent)
-		{
-			CommitRow();
-			DescriptionIndent = HumanIndent = RowIndent = INDEX_NONE;
-			continue;
-		}
-		if (Text.StartsWith(TEXT("human:")))
-		{
-			CommitRow();
-			HumanIndent = Text == TEXT("human:") ? Indent : INDEX_NONE;
-			RowIndent = INDEX_NONE;
-			continue;
-		}
-		if (HumanIndent == INDEX_NONE) { continue; }
-		if (Indent < HumanIndent || (Indent == HumanIndent && !Text.StartsWith(TEXT("- "))))
-		{
-			CommitRow();
-			HumanIndent = RowIndent = INDEX_NONE;
-			continue;
-		}
-		if (Text.StartsWith(TEXT("- ")) && (RowIndent == INDEX_NONE || Indent == RowIndent))
-		{
-			CommitRow();
-			RowIndent = Indent;
-			bHasRow = true;
-			Text.RightChopInline(2);
-		}
-		if (!bHasRow) { continue; }
-		FString Value;
-		if (Text.StartsWith(TEXT("boneName:")) && ExtractInlineValue(Text, TEXT("boneName"), Value))
-		{
-			Settings.bInvalidHumanBoneMapping |= !BoneName.IsEmpty();
-			BoneName = StripUnityYamlScalar(Value).TrimStartAndEnd();
-		}
-		else if (Text.StartsWith(TEXT("humanName:")) && ExtractInlineValue(Text, TEXT("humanName"), Value))
-		{
-			Settings.bInvalidHumanBoneMapping |= !HumanName.IsEmpty();
-			HumanName = StripUnityYamlScalar(Value).TrimStartAndEnd();
-		}
-	}
-	CommitRow();
-}
-
 void ParseUnityModelImportSettings(FlilToonUnityPackageImportContext& Context, const FUnityPackageFileEntry& Entry)
 {
 	if (!Entry.bHasMeta || Entry.MetaText.IsEmpty() || Entry.UnityGuid.IsEmpty())
@@ -926,7 +842,6 @@ void ParseUnityModelImportSettings(FlilToonUnityPackageImportContext& Context, c
 		return;
 	}
 
-	ParseUnityHumanBoneNames(Lines, Settings);
 	Context.ModelImportSettingsByGuid.Add(Entry.UnityGuid, Settings);
 	AddDiagnostic(
 		Context,

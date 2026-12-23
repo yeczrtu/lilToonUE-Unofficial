@@ -1,5 +1,6 @@
 #include "lilToonHostMaterialBuilder.h"
 
+#include "MaterialDomain.h"
 #include "Engine/Texture2D.h"
 #include "MaterialExpressionlilToonOutput.h"
 #include "Materials/Material.h"
@@ -22,9 +23,6 @@
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
 #include "lilToonHostMaterial.h"
-#include "lilToonHostMaterialWriter.h"
-#include "Materials/MaterialInstanceConstant.h"
-#include "Materials/MaterialInstanceConstant.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LoglilToonHostMaterial, Log, All);
 
@@ -97,6 +95,7 @@ TConstArrayView<FSwitch> GetSwitches()
 {
 	static const FSwitch Switches[] = {
 		{UseMainColorAdjust, FGroup::Main, false},
+		{lilToon::Host::OwnStateSwitch, FGroup::State, false},
 		{UseMainGradation, FGroup::Main, false},
 		{UseAlphaMask, FGroup::Alpha, false},
 		{UseShadow, FGroup::Shadow, false},
@@ -242,6 +241,16 @@ TConstArrayView<FParam> GetAlphaParams()
 		S(TEXT("AlphaMaskMode"), FGroup::Alpha, UseAlphaMask, 0),
 		S(TEXT("AlphaMaskScale"), FGroup::Alpha, UseAlphaMask, 1),
 		S(TEXT("AlphaMaskValue"), FGroup::Alpha, UseAlphaMask, 0),
+	};
+	return Params;
+}
+
+TConstArrayView<FParam> GetRayHitParams()
+{
+	static const FParam Params[] = {
+		T(TEXT("MainTex"), FGroup::Main, nullptr),
+		V(TEXT("MainTexST"), FGroup::Main, nullptr, 1, 1, 0, 0),
+		V(TEXT("BaseColor"), FGroup::Main, nullptr, 1, 1, 1, 1),
 	};
 	return Params;
 }
@@ -418,7 +427,7 @@ public:
 		return Node;
 	}
 
-	/** A Custom node whose body is a file under Shaders/Private/Core. */
+	/** A Custom node whose body is a file under Shaders/Private. */
 	UMaterialExpressionCustom* Body(const TCHAR* File, const TCHAR* Return, TConstArrayView<FParam> Inputs, TConstArrayView<const TCHAR*> Switches)
 	{
 		UMaterialExpressionCustom* Node = Add<UMaterialExpressionCustom>(2);
@@ -492,7 +501,12 @@ public:
 			Next->B.Connect(5, Node);
 			Sum = Next;
 		}
-		return Sum;
+		// On in every imported instance. It gives the instance a shader map entry of its own, which is how the renderer
+		// finds the instance's render state when the engine asks for the pipeline states to create ahead.
+		UMaterialExpressionStaticSwitchParameter* Own = Switch(lilToon::Host::OwnStateSwitch, 2);
+		Own->A.Connect(0, Sum);
+		Own->B.Connect(0, Constant(0.0f));
+		return Own;
 	}
 
 	static void SetParameter(UMaterialExpressionParameter* Node, const FParam& Info, int32 SortPriority)
@@ -587,7 +601,14 @@ bool UlilToonHostMaterialLibrary::BuildHostMaterials()
 		Output->StateInput.Connect(0, Builder.StateSum());
 
 		UMaterialEditorOnlyData* Data = Material->GetEditorOnlyData();
-		Data->EmissiveColor.Connect(0, Builder.Constant(0.0f));
+		// Black for the engine's raster passes. A ray that hits the character sees a plain lit surface of its main color.
+		UMaterialExpressionCustom* RayHit = Builder.Body(TEXT("lilToonRayHitNode"), TEXT("lilRayHit"), GetRayHitParams(), {});
+		RayHit->OutputType = CMOT_Float3;
+		Builder.AddUV(RayHit);
+		UMaterialExpressionRayTracingQualitySwitch* Emissive = Builder.Add<UMaterialExpressionRayTracingQualitySwitch>(4);
+		Emissive->Normal.Connect(0, Builder.Constant(0.0f));
+		Emissive->RayTraced.Connect(0, RayHit);
+		Data->EmissiveColor.Connect(0, Emissive);
 		Data->OpacityMask.Connect(0, Mask);
 		Data->Opacity.Connect(0, Opacity);
 		bResult &= SaveHost(Material);
@@ -611,6 +632,17 @@ bool UlilToonHostMaterialLibrary::BuildHostMaterials()
 		Builder.AddUV(Color);
 		Output->SurfaceInput.Connect(0, Color);
 		Output->StateInput.Connect(0, Builder.StateSum());
+		UMaterialEditorOnlyData* Data = Material->GetEditorOnlyData();
+		Data->EmissiveColor.Connect(0, Builder.Constant(0.0f));
+		Data->Opacity.Connect(0, Builder.Constant(0.0f));
+		bResult &= SaveHost(Material);
+	}
+	{
+		UMaterial* Material = OpenHost(lilToon::Host::HiddenMaterialPath);
+		Material->BlendMode = BLEND_Translucent;
+		FHostBuilder Builder(Material);
+		// No pass can be told to skip one section, so it is drawn as nothing. Moving its vertices away instead would
+		// make the engine rebuild the whole mesh for ray tracing.
 		UMaterialEditorOnlyData* Data = Material->GetEditorOnlyData();
 		Data->EmissiveColor.Connect(0, Builder.Constant(0.0f));
 		Data->Opacity.Connect(0, Builder.Constant(0.0f));

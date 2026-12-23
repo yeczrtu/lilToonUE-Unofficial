@@ -29,15 +29,6 @@ void ApplyUnityMaterialColorPolicy(const FlilToonUnityPackageImportContext& Cont
 
 using namespace UE::lilToon::UnityMaterial::Private;
 
-bool IsUnityTransparentLikeBlendMode(ElilToonBlendMode BlendMode)
-{
-	return BlendMode == ElilToonBlendMode::Transparent ||
-		BlendMode == ElilToonBlendMode::Refraction ||
-		BlendMode == ElilToonBlendMode::RefractionBlur ||
-		BlendMode == ElilToonBlendMode::Gem ||
-		BlendMode == ElilToonBlendMode::Fur;
-}
-
 FlilToonMaterialDefinition BuildlilToonMaterialDefinitionFromUnityMaterial(
 	FlilToonUnityPackageImportContext& Context,
 	FUnityMaterialData& UnityMaterial)

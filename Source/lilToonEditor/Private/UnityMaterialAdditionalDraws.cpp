@@ -4,13 +4,13 @@
 #include "UnityFbxAssetImporter.h"
 #include "UnityModelMetaParser.h"
 #include "UnityPackageDiagnostics.h"
-#include "UnityPackageImporterLog.h"
 #include "UnityPackagePathResolver.h"
 #include "UnityPrefabEffectiveState.h"
 #include "UnityPrefabParser.h"
 #include "UnityToLilToonMaterialTranslator.h"
 #include "Algo/Reverse.h"
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "Components/MeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Fbx/InterchangeFbxTranslator.h"
@@ -18,9 +18,6 @@
 #include "MaterialDomain.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceConstant.h"
-#include "MeshDescription.h"
-#include "Rendering/SkeletalMeshModel.h"
-#include "StaticMeshAttributes.h"
 #include "Misc/Paths.h"
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "StaticMeshResources.h"
@@ -696,155 +693,24 @@ TArray<FUnityAdditionalDraw> ResolveStaticAdditionalDraws(
 	return Result;
 }
 
-namespace
+void ApplyAdditionalDraws(FlilToonUnityPackageImportContext& Context, UMeshComponent& Component, const TArray<FUnityAdditionalDraw>& Draws, const FString& ReportLabel)
 {
-/** Repeats the triangles of a polygon group in a new group named SlotName and returns the group. */
-FPolygonGroupID DuplicatePolygonGroup(FMeshDescription& Description, const FPolygonGroupID Source, const FName SlotName)
-{
-	const FPolygonGroupID Group = Description.CreatePolygonGroup();
-	Description.PolygonGroupAttributes().SetAttribute(Group, MeshAttribute::PolygonGroup::ImportedMaterialSlotName, 0, SlotName);
-	const TArray<FTriangleID> Triangles(Description.GetPolygonGroupTriangles(Source));
-	for (const FTriangleID Triangle : Triangles)
-	{
-		const TArray<FVertexInstanceID> Corners(Description.GetTriangleVertexInstances(Triangle));
-		Description.CreateTriangle(Group, Corners);
-	}
-	return Group;
-}
-
-FName MakeAdditionalSlotName(const FName SlotName, const int32 SlotIndex)
-{
-	return FName(*FString::Printf(TEXT("%s_Additional%d"), *SlotName.ToString(), SlotIndex));
-}
-
-void AddSkeletalSections(FlilToonUnityPackageImportContext& Context, USkeletalMesh& Mesh, const TArray<FUnityAdditionalDrawSlot>& Slots)
-{
-	const FSkeletalMeshModel* Model = Mesh.GetImportedModel();
-	TArray<TMap<int32, int32>> SlotByGroupPerLod;
-	{
-		FScopedSkeletalMeshPostEditChange Rebuild(&Mesh);
-		Mesh.PreEditChange(nullptr);
-		TArray<FSkeletalMaterial> Materials = Mesh.GetMaterials();
-		for (const FUnityAdditionalDrawSlot& Slot : Slots)
-		{
-			check(Materials.Num() == Slot.SlotIndex);
-			const FName Name = MakeAdditionalSlotName(Materials[Slot.SourceSlotIndex].MaterialSlotName, Slot.SlotIndex);
-			Materials.Emplace(GetOrCreateInvisibleMaterial(Context), true, false, Name, Name);
-		}
-		SlotByGroupPerLod.SetNum(Model->LODModels.Num());
-		for (int32 LodIndex = 0; LodIndex < Model->LODModels.Num(); ++LodIndex)
-		{
-			FMeshDescription* Description = Mesh.HasMeshDescription(LodIndex) ? Mesh.GetMeshDescription(LodIndex) : nullptr;
-			const FSkeletalMeshLODInfo* Info = Mesh.GetLODInfo(LodIndex);
-			if (!Description || !Info) { continue; }
-			for (const FUnityAdditionalDrawSlot& Slot : Slots)
-			{
-				// A section's material index is the index of its polygon group; the LOD's map gives its slot.
-				TSet<int32> Groups;
-				const TArray<FSkelMeshSection>& Sections = Model->LODModels[LodIndex].Sections;
-				for (int32 SectionIndex = 0; SectionIndex < Sections.Num(); ++SectionIndex)
-				{
-					const int32 Mapped = Info->LODMaterialMap.IsValidIndex(SectionIndex) ? Info->LODMaterialMap[SectionIndex] : INDEX_NONE;
-					if ((Mapped != INDEX_NONE ? Mapped : Sections[SectionIndex].MaterialIndex) == Slot.SourceSlotIndex) { Groups.Add(Sections[SectionIndex].MaterialIndex); }
-				}
-				for (const int32 Group : Groups)
-				{
-					const FPolygonGroupID Added = DuplicatePolygonGroup(*Description, FPolygonGroupID(Group), Materials[Slot.SlotIndex].ImportedMaterialSlotName);
-					SlotByGroupPerLod[LodIndex].Add(Added.GetValue(), Slot.SlotIndex);
-				}
-			}
-			Mesh.CommitMeshDescription(LodIndex);
-		}
-		Mesh.SetMaterials(Materials);
-	}
-	// The new groups follow the old ones, so the old sections keep their place in the LOD's map.
-	for (int32 LodIndex = 0; LodIndex < SlotByGroupPerLod.Num(); ++LodIndex)
-	{
-		FSkeletalMeshLODInfo* Info = Mesh.GetLODInfo(LodIndex);
-		const TArray<FSkelMeshSection>& Sections = Model->LODModels[LodIndex].Sections;
-		for (int32 SectionIndex = 0; Info && SectionIndex < Sections.Num(); ++SectionIndex)
-		{
-			if (const int32* Slot = SlotByGroupPerLod[LodIndex].Find(Sections[SectionIndex].MaterialIndex))
-			{
-				while (Info->LODMaterialMap.Num() <= SectionIndex) { Info->LODMaterialMap.Add(INDEX_NONE); }
-				Info->LODMaterialMap[SectionIndex] = *Slot;
-			}
-		}
-	}
-	Mesh.PostEditChange();
-}
-
-void AddStaticSections(FlilToonUnityPackageImportContext& Context, UStaticMesh& Mesh, const TArray<FUnityAdditionalDrawSlot>& Slots)
-{
-	TArray<FStaticMaterial>& Materials = Mesh.GetStaticMaterials();
-	for (const FUnityAdditionalDrawSlot& Slot : Slots)
-	{
-		check(Materials.Num() == Slot.SlotIndex);
-		const FName Name = MakeAdditionalSlotName(Materials[Slot.SourceSlotIndex].MaterialSlotName, Slot.SlotIndex);
-		Materials.Emplace(GetOrCreateInvisibleMaterial(Context), Name, Name);
-		for (int32 LodIndex = 0; LodIndex < Mesh.GetNumSourceModels(); ++LodIndex)
-		{
-			FMeshDescription* Description = Mesh.IsMeshDescriptionValid(LodIndex) ? Mesh.GetMeshDescription(LodIndex) : nullptr;
-			if (!Description) { continue; }
-			const FStaticMeshLODResources& Resource = Mesh.GetRenderData()->LODResources[LodIndex];
-			int32 SourceSection = INDEX_NONE;
-			for (int32 Index = 0; Index < Resource.Sections.Num(); ++Index)
-			{
-				if (Resource.Sections[Index].MaterialIndex == Slot.SourceSlotIndex) { SourceSection = Index; }
-			}
-			if (SourceSection == INDEX_NONE) { continue; }
-			// Sections follow the polygon groups that have triangles.
-			TArray<FPolygonGroupID> Groups;
-			for (const FPolygonGroupID Group : Description->PolygonGroups().GetElementIDs())
-			{
-				if (Description->GetNumPolygonGroupPolygons(Group) > 0) { Groups.Add(Group); }
-			}
-			if (!Groups.IsValidIndex(SourceSection)) { continue; }
-			DuplicatePolygonGroup(*Description, Groups[SourceSection], Name);
-			Mesh.CommitMeshDescription(LodIndex);
-			FMeshSectionInfo Section = Mesh.GetSectionInfoMap().Get(LodIndex, SourceSection);
-			Section.MaterialIndex = Slot.SlotIndex;
-			Mesh.GetSectionInfoMap().Set(LodIndex, Groups.Num(), Section);
-			Mesh.GetOriginalSectionInfoMap().Set(LodIndex, Groups.Num(), Section);
-		}
-	}
-	Mesh.PostEditChange();
-}
-}
-
-void AppendAdditionalDraws(
-	FlilToonUnityPackageImportContext& Context,
-	UObject& Mesh,
-	const int32 MeshSlotCount,
-	const TArray<FUnityAdditionalDraw>& Draws,
-	TArray<UMaterialInterface*>& InOutMaterials)
-{
-	TArray<FUnityAdditionalDrawSlot>& Slots = Context.AdditionalDrawSlotsByMesh.FindOrAdd(&Mesh);
-	TMap<int32, int32> Used;
 	for (const FUnityAdditionalDraw& Draw : Draws)
 	{
+		// A slot takes one overlay material, which draws its sections once more.
+		int32 Skipped = 0;
+		bool bUsed = false;
 		for (UMaterialInterface* Material : Draw.Materials)
 		{
-			// The n-th repeat of a slot is one mesh section, shared by every component of the mesh.
-			int32 Skip = Used.FindOrAdd(Draw.SlotIndex)++;
-			const FUnityAdditionalDrawSlot* Slot = Slots.FindByPredicate([&](const FUnityAdditionalDrawSlot& Entry) { return Entry.SourceSlotIndex == Draw.SlotIndex && Skip-- == 0; });
-			if (!Slot) { Slot = &Slots.Add_GetRef({Draw.SlotIndex, MeshSlotCount + Slots.Num()}); }
-			while (InOutMaterials.Num() <= Slot->SlotIndex) { InOutMaterials.Add(nullptr); }
-			InOutMaterials[Slot->SlotIndex] = Material && Draw.bVisible ? Material : GetOrCreateInvisibleMaterial(Context);
+			if (!Material || !Draw.bVisible) { continue; }
+			if (bUsed) { ++Skipped; continue; }
+			Component.SetOverlayMaterial(Material, true, Draw.SlotIndex);
+			bUsed = true;
 		}
-	}
-	if (Slots.IsEmpty()) { Context.AdditionalDrawSlotsByMesh.Remove(&Mesh); }
-}
-
-void BuildAdditionalDrawSections(FlilToonUnityPackageImportContext& Context)
-{
-	for (const TPair<UObject*, TArray<FUnityAdditionalDrawSlot>>& Pair : Context.AdditionalDrawSlotsByMesh)
-	{
-		FUnityImportStepTimer Timer(TEXT("Mesh.AdditionalSections"));
-		if (USkeletalMesh* SkeletalMesh = Cast<USkeletalMesh>(Pair.Key)) { AddSkeletalSections(Context, *SkeletalMesh, Pair.Value); }
-		else if (UStaticMesh* StaticMesh = Cast<UStaticMesh>(Pair.Key)) { AddStaticSections(Context, *StaticMesh, Pair.Value); }
-		AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Info, TEXT("AdditionalDrawSections"),
-			FString::Printf(TEXT("%s: added %d section(s) for materials beyond the submesh count, which Unity draws with the last submesh."), *Pair.Key->GetName(), Pair.Value.Num()),
-			FString(), FString(), Pair.Key);
+		if (Skipped > 0)
+		{
+			AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Warning, TEXT("AdditionalMaterialsSkipped"),
+				FString::Printf(TEXT("%s: Unity draws the last submesh %d more time(s) than an overlay material can; those materials are not drawn."), *ReportLabel, Skipped));
+		}
 	}
 }

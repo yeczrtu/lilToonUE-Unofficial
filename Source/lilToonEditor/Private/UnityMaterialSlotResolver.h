@@ -26,15 +26,6 @@ TArray<UMaterialInterface*> ResolveStaticMeshMaterials(
 	const FUnityPrefabRendererData* Renderer,
 	UStaticMesh* StaticMesh);
 
-/**
- * A Scene StaticMesh Renderer's materials by Unity's rules only, never by
- * name. Unresolved slots get the engine default material and a Warning.
- */
-TArray<UMaterialInterface*> ResolveSceneStaticMeshMaterials(
-	FlilToonUnityPackageImportContext& Context,
-	const FUnityPrefabRendererData& Renderer,
-	UStaticMesh* StaticMesh);
-
 // Resolves only model-authoritative defaults. Prefab material/active overrides
 // belong on components because multiple prefabs can share the same mesh asset.
 TArray<UMaterialInterface*> ResolveCanonicalSkeletalMeshAssetMaterials(
@@ -73,16 +64,8 @@ TArray<FUnityAdditionalDraw> ResolveStaticAdditionalDraws(
 	const FUnityPrefabRendererData* Renderer,
 	UStaticMesh* StaticMesh);
 
-/** Reserves mesh slots for the draws and puts their materials there. BuildAdditionalDrawSections adds the sections later. */
-void AppendAdditionalDraws(
-	FlilToonUnityPackageImportContext& Context,
-	UObject& Mesh,
-	int32 MeshSlotCount,
-	const TArray<FUnityAdditionalDraw>& Draws,
-	TArray<UMaterialInterface*>& InOutMaterials);
-
-/** Adds the reserved sections to the meshes. The exact slot provenance of a mesh ends here, so every component is set up before. */
-void BuildAdditionalDrawSections(FlilToonUnityPackageImportContext& Context);
+/** Gives the component's slots the first of these materials as overlay materials. */
+void ApplyAdditionalDraws(FlilToonUnityPackageImportContext& Context, class UMeshComponent& Component, const TArray<FUnityAdditionalDraw>& Draws, const FString& ReportLabel);
 
 /**
  * Restores independently addressable source submesh slots when FBX import

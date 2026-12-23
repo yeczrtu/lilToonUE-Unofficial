@@ -12,9 +12,6 @@ class UBlueprint;
 
 namespace UE::lilToon::UnityPackage::Private
 {
-FString GetEnumValueName(const UEnum* Enum, int64 Value);
-
-
 bool CreateMaterialAssets(
 	FlilToonUnityPackageImportContext& Context,
 	FlilToonImportProgress EnterProgress,

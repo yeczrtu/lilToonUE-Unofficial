@@ -100,14 +100,14 @@ void GatherDraws(const FViewInfo& View, const FScene& Scene, TArray<FDraw>& OutD
 template <typename PassParametersType>
 void AddMeshPass(
 	FRDGBuilder& GraphBuilder, FRDGEventName&& Name, const FViewInfo& View, const FScene& Scene, const TArray<FDraw>& Draws,
-	const EMeshPass Type, const bool bVelocity, PassParametersType* Pass)
+	const FDrawRange& Range, const EMeshPass Type, const bool bVelocity, PassParametersType* Pass)
 {
 	FSimpleMeshDrawCommandPass* MeshPass = GraphBuilder.AllocObject<FSimpleMeshDrawCommandPass>(View, nullptr);
 	{
 		FMeshProcessor Processor(&Scene, View.GetFeatureLevel(), &View, Type, bVelocity, MeshPass->GetDynamicPassMeshDrawListContext());
 		for (const FDraw& Draw : Draws)
 		{
-			Processor.AddDraw(Draw);
+			Processor.AddDraw(Draw, Range);
 		}
 	}
 	MeshPass->BuildRenderingCommands(GraphBuilder, View, Scene, Pass->InstanceCullingDrawParams);
@@ -128,6 +128,34 @@ void AddMeshPass(
 				static_cast<float>(ViewRect.Max.X), static_cast<float>(ViewRect.Max.Y), 1.0f);
 			MeshPass->SubmitDraw(RHICmdList, Pass->InstanceCullingDrawParams);
 		});
+}
+
+/** Adds the screen rectangle of the bounds, with room for the distance a fake shadow is moved. */
+void AddScreenRect(const FViewInfo& View, const FBoxSphereBounds& Bounds, FIntRect& Rect)
+{
+	const FBox Box = Bounds.GetBox().ExpandBy(20.0);
+	FVector2D Min(MAX_flt, MAX_flt), Max(-MAX_flt, -MAX_flt);
+	for (int32 Corner = 0; Corner < 8; ++Corner)
+	{
+		const FVector4 Clip = View.ViewMatrices.GetWorldToClip().TransformFVector4(FVector4(
+			Corner & 1 ? Box.Max.X : Box.Min.X, Corner & 2 ? Box.Max.Y : Box.Min.Y, Corner & 4 ? Box.Max.Z : Box.Min.Z, 1.0));
+		if (Clip.W <= 1.0)
+		{
+			Rect = View.ViewRect;
+			return;
+		}
+		const FVector2D Point(Clip.X / Clip.W, Clip.Y / Clip.W);
+		Min = FVector2D::Min(Min, Point);
+		Max = FVector2D::Max(Max, Point);
+	}
+	const FVector2D Size(View.ViewRect.Size());
+	FIntRect Added(
+		FMath::FloorToInt32((FMath::Max(Min.X, -1.0) * 0.5 + 0.5) * Size.X), FMath::FloorToInt32((0.5 - FMath::Min(Max.Y, 1.0) * 0.5) * Size.Y),
+		FMath::CeilToInt32((FMath::Min(Max.X, 1.0) * 0.5 + 0.5) * Size.X), FMath::CeilToInt32((0.5 - FMath::Max(Min.Y, -1.0) * 0.5) * Size.Y));
+	Added += View.ViewRect.Min;
+	Added.Clip(View.ViewRect);
+	if (Added.IsEmpty()) return;
+	if (Rect.IsEmpty()) Rect = Added; else Rect.Union(Added);
 }
 
 bool UsesVelocity(const FViewInfo& View, const FRDGTextureRef Velocity)
@@ -175,37 +203,81 @@ void RenderPostOpaque(FPostOpaqueRenderParameters& Parameters)
 		}
 	}
 
-	FlilToonCorePassParameters* Pass = GraphBuilder.AllocParameters<FlilToonCorePassParameters>();
-	FLocalLights LocalLights;
-	Pass->lilToonCore = CreateViewUniformBuffer(GraphBuilder, View, Receivers, LocalLights);
-	Pass->VirtualShadowMap = GetlilToonVirtualShadowMapBinding(View);
-	Pass->View.View = View.ViewUniformBuffer;
-	Pass->View.InstancedView = View.GetInstancedViewUniformBuffer();
-	if (!Pass->VirtualShadowMap)
+	const TRDGUniformBufferBinding<FlilToonVirtualShadowMapSlot> VirtualShadowMap = GetlilToonVirtualShadowMapBinding(View);
+	if (!VirtualShadowMap)
 	{
 		return;
 	}
+	FLocalLights LocalLights;
+	const FlilToonCoreViewParameters* ViewParameters = CreateViewParameters(GraphBuilder, View, Receivers, LocalLights);
 	for (FDraw& Draw : Draws)
 	{
 		Draw.LocalLightMask = Draw.Proxy ? LocalLights.GetMask(Draw.Proxy->GetBounds()) : 0u;
 	}
 
 	const bool bVelocity = UsesVelocity(View, Parameters.VelocityTexture);
-	Pass->RenderTargets[0] = FRenderTargetBinding(Parameters.ColorTexture, ERenderTargetLoadAction::ELoad);
-	if (bVelocity)
-	{
-		// The engine leaves the buffer untouched while nothing of its own moves.
-		Pass->RenderTargets[1] = FRenderTargetBinding(Parameters.VelocityTexture,
-			HasBeenProduced(Parameters.VelocityTexture) ? ERenderTargetLoadAction::ELoad : ERenderTargetLoadAction::EClear);
-	}
-	// lilToon owns all stencil bits while it draws; after opaque lighting nothing needs what the engine left there.
-	Pass->RenderTargets.DepthStencil = FDepthStencilBinding(
-		Parameters.DepthTexture, ERenderTargetLoadAction::ELoad,
-		bUsesStencil ? ERenderTargetLoadAction::EClear : ERenderTargetLoadAction::ELoad,
-		FExclusiveDepthStencil::DepthWrite_StencilWrite);
-
 	const bool bVelocityWasProduced = !bVelocity || HasBeenProduced(Parameters.VelocityTexture);
-	AddMeshPass(GraphBuilder, RDG_EVENT_NAME("lilToon.Color %d", Draws.Num()), View, Scene, Draws, EMeshPass::Color, bVelocity, Pass);
+	bool bFirst = true;
+	const auto AddColorPass = [&](const FDrawRange& Range, const TRDGUniformBufferRef<FlilToonCoreViewParameters> ViewBuffer)
+	{
+		FlilToonCorePassParameters* Pass = GraphBuilder.AllocParameters<FlilToonCorePassParameters>();
+		Pass->lilToonCore = ViewBuffer;
+		Pass->VirtualShadowMap = VirtualShadowMap;
+		Pass->View.View = View.ViewUniformBuffer;
+		Pass->View.InstancedView = View.GetInstancedViewUniformBuffer();
+		Pass->RenderTargets[0] = FRenderTargetBinding(Parameters.ColorTexture, ERenderTargetLoadAction::ELoad);
+		if (bVelocity)
+		{
+			// The engine leaves the buffer untouched while nothing of its own moves.
+			Pass->RenderTargets[1] = FRenderTargetBinding(Parameters.VelocityTexture,
+				HasBeenProduced(Parameters.VelocityTexture) ? ERenderTargetLoadAction::ELoad : ERenderTargetLoadAction::EClear);
+		}
+		// lilToon owns all stencil bits while it draws; after opaque lighting nothing needs what the engine left there.
+		Pass->RenderTargets.DepthStencil = FDepthStencilBinding(
+			Parameters.DepthTexture, ERenderTargetLoadAction::ELoad,
+			bUsesStencil && bFirst ? ERenderTargetLoadAction::EClear : ERenderTargetLoadAction::ELoad,
+			FExclusiveDepthStencil::DepthWrite_StencilWrite);
+		AddMeshPass(GraphBuilder, RDG_EVENT_NAME("lilToon.Color"), View, Scene, Draws, Range, EMeshPass::Color, bVelocity, Pass);
+		bFirst = false;
+	};
+	const auto HasDraws = [&Draws](const FDrawRange& Range)
+	{
+		return Draws.ContainsByPredicate([&Range](const FDraw& Draw) { return Range.HasDraws(Draw.State); });
+	};
+
+	// A fake shadow multiplies display colors, which no blend of scene colors can: it reads what it falls on. The
+	// draws are split where one begins.
+	TArray<uint32, TInlineAllocator<4>> FakeShadows;
+	for (const FDraw& Draw : Draws)
+	{
+		if (Draw.State.bFakeShadow) FakeShadows.AddUnique(GetDrawKey(Draw.State, false));
+	}
+	FakeShadows.Sort();
+	const TRDGUniformBufferRef<FlilToonCoreViewParameters> ViewBuffer = GraphBuilder.CreateUniformBuffer(ViewParameters);
+	uint32 Next = 0u;
+	for (const uint32 Key : FakeShadows)
+	{
+		const FDrawRange Before{Next, Key - 1u};
+		if (HasDraws(Before)) AddColorPass(Before, ViewBuffer);
+		FIntRect Rect;
+		for (const FDraw& Draw : Draws)
+		{
+			if (Draw.State.bFakeShadow && Draw.Proxy && GetDrawKey(Draw.State, false) == Key) AddScreenRect(View, Draw.Proxy->GetBounds(), Rect);
+		}
+		if (!Rect.IsEmpty())
+		{
+			FlilToonCoreViewParameters* FakeShadowParameters = GraphBuilder.AllocParameters<FlilToonCoreViewParameters>();
+			*FakeShadowParameters = *ViewParameters;
+			FakeShadowParameters->FakeShadowOrigin = Rect.Min;
+			FakeShadowParameters->FakeShadowScene = GraphBuilder.CreateTexture(
+				FRDGTextureDesc::Create2D(Rect.Size(), Parameters.ColorTexture->Desc.Format, FClearValueBinding::None, TexCreate_ShaderResource), TEXT("lilToon.FakeShadowScene"));
+			AddCopyTexturePass(GraphBuilder, Parameters.ColorTexture, FakeShadowParameters->FakeShadowScene, Rect.Min, FIntPoint::ZeroValue, Rect.Size());
+			AddColorPass({Key, Key}, GraphBuilder.CreateUniformBuffer(FakeShadowParameters));
+		}
+		Next = Key + 1u;
+	}
+	const FDrawRange Rest{Next, MAX_uint32};
+	if (HasDraws(Rest)) AddColorPass(Rest, ViewBuffer);
 	if (bUsesStencil)
 	{
 		// Translucency starts from zero for its responsive anti-aliasing and distortion bits.
@@ -219,6 +291,7 @@ void RenderPostOpaque(FPostOpaqueRenderParameters& Parameters)
 		Parameters.SceneTexturesUniformParams = SceneTextures.UniformBuffer;
 	}
 }
+
 FViewExtension::FViewExtension(const FAutoRegister& AutoRegister) : FSceneViewExtensionBase(AutoRegister) {}
 
 void FViewExtension::PostRenderBasePassDeferred_RenderThread(
@@ -256,6 +329,6 @@ void FViewExtension::PostRenderBasePassDeferred_RenderThread(
 	Pass->RenderTargets[1] = FRenderTargetBinding(Textures->GBufferB, ERenderTargetLoadAction::ELoad);
 	Pass->RenderTargets.DepthStencil = FDepthStencilBinding(
 		Textures->Depth.Target, ERenderTargetLoadAction::ELoad, ERenderTargetLoadAction::ELoad, FExclusiveDepthStencil::DepthRead_StencilNop);
-	AddMeshPass(GraphBuilder, RDG_EVENT_NAME("lilToon.ShadowPages %d", Draws.Num()), View, *Scene, Draws, EMeshPass::ShadowPages, false, Pass);
+	AddMeshPass(GraphBuilder, RDG_EVENT_NAME("lilToon.ShadowPages %d", Draws.Num()), View, *Scene, Draws, FDrawRange(), EMeshPass::ShadowPages, false, Pass);
 }
 }

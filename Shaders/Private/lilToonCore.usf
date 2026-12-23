@@ -13,6 +13,7 @@
 #include "/Engine/Private/Common.ush"
 #include "/Engine/Private/VelocityCommon.ush"
 #include "/Engine/Private/DeferredShadingCommon.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
 #include "/Plugin/lilToonUE/Private/lilToonCoreCommon.ush"
 #include "/Plugin/lilToonUE/Private/lilToonCoreLighting.ush"
 #include "/Engine/Generated/Material.ush"
@@ -126,11 +127,14 @@ void MainPS(
 
 #if LILTOON_CORE_FAKE_SHADOW
 	{
-		// The blend multiplies the scene color with this. The factor is authored for display colors, so it is
-		// taken where the table maps a lit skin tone, and fog fades it to one.
-		const float3 Reference = lilToonCore.FakeShadowReference.rgb;
-		const float3 Factor = LilToSceneColor(Reference * GLilSurface.Color) / max(LilToSceneColor(Reference), 1.0e-6f);
-		OutColor = float4(lerp(1.0f, Factor, LilGetFog(GetEyeIndex(StereoInput)).a), GLilSurface.Alpha);
+		// The factor is authored for display colors: undo fog and film curve of what is behind, multiply, and apply them again.
+		const float4 Fog = LilGetFog(GetEyeIndex(StereoInput));
+		const float3 FogColor = Fog.rgb * ResolvedView.PreExposure;
+		const float3 Behind = lilToonCore.FakeShadowScene.Load(int3(int2(SvPosition.xy) - lilToonCore.FakeShadowOrigin, 0)).rgb;
+		const float3 Lit = max(Behind - FogColor, 0.0f) / max(Fog.a, 1.0e-4f);
+		const float3 Display = LilFilm(Lit / lilToonCore.LookScaleBias.w);
+		const float3 Factor = LilFilmInverse(Display * GLilSurface.Color) / max(LilFilmInverse(Display), 1.0e-6f);
+		OutColor = float4(Lit * Factor * Fog.a + min(Behind, FogColor), 1.0f);
 		return;
 	}
 #endif

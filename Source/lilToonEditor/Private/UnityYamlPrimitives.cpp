@@ -110,24 +110,6 @@ void SplitUnityYamlBlocks(FStringView Text, TArray<FStringView>& OutBlocks)
 	if (Text.Len() > BlockStart) { OutBlocks.Add(Text.Mid(BlockStart)); }
 }
 
-void SplitUnityYamlLines(FStringView Text, TArray<FStringView>& OutLines)
-{
-	OutLines.Reset();
-	int32 LineStart = 0;
-	for (int32 Index = 0; Index < Text.Len();)
-	{
-		if (Text[Index] != TEXT('\r') && Text[Index] != TEXT('\n'))
-		{
-			++Index;
-			continue;
-		}
-		OutLines.Add(Text.Mid(LineStart, Index - LineStart));
-		Index += Text[Index] == TEXT('\r') && Index + 1 < Text.Len() && Text[Index + 1] == TEXT('\n') ? 2 : 1;
-		LineStart = Index;
-	}
-	OutLines.Add(Text.Mid(LineStart));
-}
-
 namespace
 {
 // Unity writes YAML 1.1. A scalar or flow collection may continue on following
@@ -954,22 +936,6 @@ FLinearColor ParseUnityColor(const FString& Line)
 FLinearColor ToST(const FVector2f& Scale, const FVector2f& Offset)
 {
 	return FLinearColor(Scale.X, Scale.Y, Offset.X, Offset.Y);
-}
-
-FString GetUnityScalarKey(const FString& Line)
-{
-	FString Work = Line.TrimStartAndEnd();
-	if (!Work.StartsWith(TEXT("- ")))
-	{
-		return FString();
-	}
-	Work.RightChopInline(2);
-	FString Key;
-	if (Work.Split(TEXT(":"), &Key, nullptr))
-	{
-		return Key.TrimStartAndEnd();
-	}
-	return FString();
 }
 
 FString NormalizeUnityShaderKeywordToken(FString Keyword)

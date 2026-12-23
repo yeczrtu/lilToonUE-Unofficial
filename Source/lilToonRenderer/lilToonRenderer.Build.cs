@@ -13,7 +13,7 @@ public class lilToonRenderer : ModuleRules
 
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 		PublicDependencyModuleNames.Add("Core");
-		PrivateDependencyModuleNames.AddRange(new[] { "CoreUObject", "Engine", "Projects", "RenderCore", "Renderer", "RHI" });
+		PrivateDependencyModuleNames.AddRange(new[] { "CoreUObject", "DeveloperSettings", "Engine", "Projects", "RenderCore", "Renderer", "RHI" });
 		PrivateIncludePaths.AddRange(new[]
 		{
 			Path.Combine(EngineDirectory, "Source/Runtime/Renderer/Internal"),

@@ -834,55 +834,6 @@ ElilToonTransparentPassMode ResolveUnitylilToonTransparentPassMode(const FUnityM
 	return ElilToonTransparentPassMode::Normal;
 }
 
-UTexture2D* LoadBundledOfficialFurNoise(
-	FlilToonUnityPackageImportContext& Context,
-	const FUnityMaterialData& Material)
-{
-	static constexpr const TCHAR* BundledFurNoiseObjectPath =
-		TEXT("/lilToonUE/Textures/lil_noise_fur_2.lil_noise_fur_2");
-	if (UTexture2D* Texture = LoadObject<UTexture2D>(nullptr, BundledFurNoiseObjectPath))
-	{
-		return Texture;
-	}
-
-	AddDiagnostic(
-		Context,
-		ElilToonUnityPackageDiagnosticSeverity::Critical,
-		TEXT("BundledOfficialFurNoiseUnavailable"),
-		FString::Printf(
-			TEXT("The bundled lilToon 2.3.4 Fur noise texture could not be loaded from %s."),
-			BundledFurNoiseObjectPath),
-		MaterialGuid(Material),
-		MaterialPath(Material));
-	return nullptr;
-}
-
-UTexture2D* ResolveFurNoiseMask(
-	FlilToonUnityPackageImportContext& Context,
-	FUnityMaterialData& Material)
-{
-	static constexpr const TCHAR* Key = TEXT("_FurNoiseMask");
-	static constexpr const TCHAR* OfficialFurNoiseGuid = TEXT("8a7dbcb2f4a32ec4297486403aee5f74");
-	if (const FUnityTexEnvLite* TexEnv = Material.Textures.Find(Key))
-	{
-		if (TexEnv->Texture.IsValid())
-		{
-			if (UTexture2D* Texture = FindImportedTextureByGuid(Context, TexEnv->Texture.Guid))
-			{
-				return Texture;
-			}
-			if (!TexEnv->Texture.Guid.Equals(OfficialFurNoiseGuid, ESearchCase::IgnoreCase))
-			{
-				return ResolveTexture(Context, Material, Key);
-			}
-			return LoadBundledOfficialFurNoise(Context, Material);
-		}
-	}
-
-	// An empty slot samples lts_fur's declared "white" default, as an unbound mask does.
-	return nullptr;
-}
-
 void TranslateSourceShaderContract(FUnityMaterialData& UnityMaterial, FlilToonMaterialDefinition& Params)
 {
 	const FUnitylilToonVariant& Variant = GetUnitylilToonVariant(UnityMaterial);

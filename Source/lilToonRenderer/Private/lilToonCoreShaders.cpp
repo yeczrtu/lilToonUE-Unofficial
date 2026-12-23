@@ -1,5 +1,7 @@
 #include "lilToonCoreShaders.h"
 
+#include "ShaderCompilerCore.h"
+#include "MeshDrawShaderBindings.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "MaterialDomain.h"
 #include "lilToonEngineShadow.h"

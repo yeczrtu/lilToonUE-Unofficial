@@ -247,6 +247,20 @@ float3 LilToSceneColor(float3 Color)
 	return U * lilToonCore.LookScaleBias.w;
 }
 
+// The display color that the film curve shows for an input, and the input that shows a display color.
+float3 LilFilm(float3 U)
+{
+	const float Size = lilToonCore.FilmLUTSize;
+	const float3 Encoded = saturate(LinToLog(max(U, 0.0f) + LogToLin(0.0f)));
+	return lilToonCore.FilmLUT.SampleLevel(lilToonCore.LinearClampSampler, Encoded * ((Size - 1.0f) / Size) + 0.5f / Size, 0).rgb;
+}
+
+float3 LilFilmInverse(float3 Display)
+{
+	const float3 UVW = sqrt(saturate(Display)) * lilToonCore.LookScaleBias.x + lilToonCore.LookScaleBias.y;
+	return lilToonCore.FilmInverseLUT.SampleLevel(lilToonCore.LinearClampSampler, UVW, 0).rgb;
+}
+
 #undef PERMUTATION_SUPPORT_FOG_INSCATTERING_TEXTURE
 #define PERMUTATION_SUPPORT_FOG_INSCATTERING_TEXTURE 0
 #undef PERMUTATION_SUPPORT_VOLUMETRIC_FOG

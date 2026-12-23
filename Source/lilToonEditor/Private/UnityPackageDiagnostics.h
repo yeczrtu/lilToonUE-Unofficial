@@ -15,16 +15,6 @@ void AddDiagnostic(
 	const FString& UnityPath = FString(),
 	UObject* Asset = nullptr);
 
-void AddDiagnosticWithActions(
-	FlilToonUnityPackageImportContext& Context,
-	ElilToonUnityPackageDiagnosticSeverity Severity,
-	const FString& Code,
-	const FString& Message,
-	std::initializer_list<const TCHAR*> SuggestedActions,
-	const FString& UnityGuid = FString(),
-	const FString& UnityPath = FString(),
-	UObject* Asset = nullptr);
-
 void AddGeneratedAsset(
 	FlilToonUnityPackageImportContext& Context,
 	const FString& Role,

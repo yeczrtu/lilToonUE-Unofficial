@@ -1,18 +1,13 @@
 // lilToonLookLUT.usf
-// Tables of the Toon Look tonemap compensation (lilToonLookLUT.cpp). Three passes:
+// Tables of the toon look (lilToonCoreLook.cpp). Three passes:
 //
 //   InverseCS  display color T -> film curve input u, with the solver's residual in alpha.
 //              The residual tells which display colors the film curve can show. Depends on
 //              the view's film curve only.
 //   TargetCS   authored display color D -> look target T at the reference exposure.
 //              Depends on the film curve and the look settings.
-//   ComposeCS  per frame: D -> look target T at each exposure the view's materials use,
-//              with the film curve input of T (its largest channel) in alpha. The mesh
-//              shaders read this table with one trilinear fetch (LilTonemapComp_ToonLookTarget
-//              in lilToonTonemapCompensation.ush) and write T, so the lilToon color target
-//              blends display-referred colors; the composite inverts the film curve once,
-//              taking the white level of the view's region from this table
-//              (LilTonemapComp_ToonLookToU).
+//   ComposeInputCS  D -> the film curve input that shows the look target at the view's exposure. A pixel reads this
+//              table once and writes scene color. Rebuilt when the exposure changes.
 //
 // All axes are the square root of the color, so 1 is the last texel.
 //
@@ -47,11 +42,10 @@
 
 #include "/Engine/Private/Common.ush"
 #include "/Engine/Private/TonemapCommon.ush"
-#include "lilToonTonemapCompensation.ush"
 
 // x: scene intensity of authored white, y: punch, z: vibrance.
 float3 LookParameters;
-// Exposure relative to the reference, per region of the composed table.
+// Exposure relative to the reference in x.
 float4 LookExposures;
 uint LookLUTSize;
 float LookLUTInvSizeMinusOne;
@@ -98,6 +92,63 @@ static const float LilLookExposureBlendStops = 0.25f;
 
 static const float LilLookLogMin = -13.815511f; // log(1e-6)
 static const float LilLookLogMax = 4.1588831f;  // log(64)
+
+Texture3D TonemapCompFilmLUT;
+SamplerState TonemapCompFilmLUTSampler;
+float TonemapCompFilmLUTSize;
+
+// Oklab from linear sRGB and back, Bjorn Ottosson (2020), public domain or MIT License.
+float3 LinearSrgbToOklab(float3 c)
+{
+	const float3x3 M1 = float3x3(
+		0.4122214708, 0.5363325363, 0.0514459929,
+		0.2119034982, 0.6806995451, 0.1073969566,
+		0.0883024619, 0.2817188376, 0.6299787005
+	);
+
+	const float3x3 M2 = float3x3(
+		0.2104542553, 0.7936177850, -0.0040720468,
+		1.9779984951, -2.4285922050, 0.4505937099,
+		0.0259040371, 0.7827717662, -0.8086757660
+	);
+
+	float3 lms = mul(M1, c);
+	lms = pow(max(lms, 0.0f), 1.0f / 3.0f);
+
+	return mul(M2, lms);
+}
+
+float3 OklabToLinearSrgb(float3 c)
+{
+	const float3x3 M1_INV = float3x3(
+		4.0767416621, -3.3077115913, 0.2309699292,
+		-1.2684380046, 2.6097574011, -0.3413193965,
+		-0.0041960863, -0.7034186147, 1.7076147010
+	);
+
+	const float3x3 M2_INV = float3x3(
+		1.0, 0.3963377774, 0.2158037573,
+		1.0, -0.1055613458, -0.0638541728,
+		1.0, -0.0894841775, -1.2914855480
+	);
+
+	float3 lms = mul(M2_INV, c);
+	lms = lms * lms * lms;
+
+	return mul(M1_INV, lms);
+}
+
+// The linear display color the tonemapper shows for a film curve input, with neutral color grading. The engine's
+// own CombineLUTs shader fills the volume (lilToonFilmLUT.cpp); this reads it as the tonemapper reads its LUT.
+float3 LilEvalFilmToneMap(float3 UCurveInput)
+{
+	// The LUT holds the response at LogToLin(e) - LogToLin(0) for e in [0, 1] (the
+	// tonemapper's log shaper); texel centers sit at e * (Size - 1) / Size + 0.5 / Size.
+	const float3 Encoded = saturate(LinToLog(max(UCurveInput, 0.0f) + LogToLin(0.0f)));
+	const float Size = max(TonemapCompFilmLUTSize, 2.0f);
+	const float3 UVW = Encoded * ((Size - 1.0f) / Size) + 0.5f / Size;
+	return max(TonemapCompFilmLUT.SampleLevel(TonemapCompFilmLUTSampler, UVW, 0).rgb, 0.0f);
+}
 
 float LilLook_FilmGray(float Value)
 {
@@ -286,17 +337,6 @@ float3 LilLook_Expose(float3 Reference, float Exposure)
 // Inverse of the film curve (InverseCS).
 // ---------------------------------------------------------------------------
 
-// Residual space of the solver. The offset keeps near-black targets from dominating.
-float3 LilLook_Encode(float3 Display)
-{
-	return LinearSrgbToOklab(max(Display, 0.0f) + 1.0e-5f);
-}
-
-float3 LilLook_Forward(float3 LogU)
-{
-	return LilEvalFilmToneMap(exp(LogU));
-}
-
 // Per channel, the gray input whose film response equals the target channel. A seed that
 // holds for any film settings; the engine's approximate inverse assumes the default curve.
 float3 LilLook_GrayInverse(float3 Target)
@@ -314,6 +354,17 @@ float3 LilLook_GrayInverse(float3 Target)
 		High = lerp(Mid, High, Below);
 	}
 	return exp(0.5f * (Low + High));
+}
+
+// Residual space of the solver. The offset keeps near-black targets from dominating.
+float3 LilLook_Encode(float3 Display)
+{
+	return LinearSrgbToOklab(max(Display, 0.0f) + 1.0e-5f);
+}
+
+float3 LilLook_Forward(float3 LogU)
+{
+	return LilEvalFilmToneMap(exp(LogU));
 }
 
 struct FLilLookSolution
@@ -460,31 +511,6 @@ void TargetCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	RWLookLUT[DispatchThreadId] = float4(LilLook_Target(Authored, WhiteLevel), WhiteLevel);
 }
 
-// The composed table stacks one table per exposure region along Z.
-[numthreads(THREADGROUP_SIZE, THREADGROUP_SIZE, THREADGROUP_SIZE)]
-void ComposeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
-{
-	const uint Region = DispatchThreadId.z / LookLUTSize;
-	const uint3 Texel = uint3(DispatchThreadId.xy, DispatchThreadId.z % LookLUTSize);
-	if (any(DispatchThreadId.xy >= LookLUTSize) || Region >= 3u)
-	{
-		return;
-	}
-
-	const float3 Reference = LookTargetLUT.Load(int4(Texel, 0)).rgb;
-	float3 Target = max(LilLook_Expose(Reference, LookExposures[Region]), 0.0f);
-	float3 U = LilLook_SampleInverse(Target).rgb;
-	// Authored black stays exactly black.
-	if (all(Texel == 0u))
-	{
-		Target = 0.0f;
-		U = 0.0f;
-	}
-	RWLookLUT[DispatchThreadId] = float4(Target, max(max3(U.r, U.g, U.b), 0.0f));
-}
-
-// Core renderer: the table holds the film curve input itself, for the one exposure of the view, so that a
-// pixel reads it once and writes scene color.
 [numthreads(THREADGROUP_SIZE, THREADGROUP_SIZE, THREADGROUP_SIZE)]
 void ComposeInputCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 {

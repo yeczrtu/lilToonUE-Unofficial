@@ -1,5 +1,6 @@
 #include "lilToonHostMaterialWriter.h"
 
+#include "Engine/Texture2D.h"
 #include "MaterialEditingLibrary.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceConstant.h"
@@ -110,19 +111,25 @@ void lilToon::Host::WriteMaterialInstance(const FlilToonMaterialDefinition& D, U
 		CollectDropped(D, *OutDropped);
 	}
 
-	UMaterialInterface* Parent = LoadObject<UMaterialInterface>(nullptr, bFakeShadow ? FakeShadowMaterialPath : SurfaceMaterialPath);
+	UMaterialInterface* Parent = LoadObject<UMaterialInterface>(nullptr, Main.bInvisible ? HiddenMaterialPath : bFakeShadow ? FakeShadowMaterialPath : SurfaceMaterialPath);
 	check(Parent);
 	Instance.SetParentEditorOnly(Parent, false);
 	Instance.ClearParameterValuesEditorOnly();
 	FInstanceWriter Writer(Instance);
+	if (Main.bInvisible)
+	{
+		Instance.PostEditChange();
+		Instance.MarkPackageDirty();
+		return;
+	}
 
+	Writer.Switch(OwnStateSwitch, true);
 	Writer.Texture(TEXT("MainTex"), Main.MainTex);
 	Writer.Vector(TEXT("MainTexST"), Main.MainTex_ST);
 	Writer.Vector(TEXT("MainTexScrollRotate"), Main.MainTex_ScrollRotate);
 	Writer.Color(TEXT("BaseColor"), bFakeShadow ? Light.FakeShadowColor : Main.BaseColor);
 
-	// Render state. An invisible material has a blend mode of its own, which the mesh pass skips.
-	const float BlendId = Main.bInvisible ? 3.0f : bBlended ? 2.0f : bCutout ? 1.0f : 0.0f;
+	const float BlendId = bBlended ? 2.0f : bCutout ? 1.0f : 0.0f;
 	const int32 DefaultQueue = bFakeShadow ? 2505 : bOpaque ? 2000 : bCutout ? 2450 : 2460;
 	Writer.Vector(State::Render, FLinearColor(BlendId, D.Import.UnityRenderQueue >= 0 ? D.Import.UnityRenderQueue : DefaultQueue,
 		Render.bZWrite && !bFakeShadow ? 1.0f : 0.0f, ToFloat(Render.ZTest)));
@@ -145,14 +152,14 @@ void lilToon::Host::WriteMaterialInstance(const FlilToonMaterialDefinition& D, U
 	// A surface that is tested against stencil, or whose depth test is not the usual one, cannot be in the engine's
 	// depth: what must show through it would be hidden. A translucent instance keeps it out.
 	const bool bStencilTested = Render.StencilComp != ElilToonStencilCompare::Always && Render.StencilComp != ElilToonStencilCompare::Disabled;
-	const bool bEngineDepth = !bBlended && !Main.bInvisible && !bStencilTested && Render.bZWrite && Render.ZTest == ElilToonZTest::LessEqual &&
+	const bool bEngineDepth = !bBlended && !bStencilTested && Render.bZWrite && Render.ZTest == ElilToonZTest::LessEqual &&
 		(Render.ColorMask & 7) == 7 && !Render.bAsOverlay;
 	Overrides.bOverride_BlendMode = true;
 	Overrides.BlendMode = !bEngineDepth ? BLEND_Translucent : bCutout || Render.CullMode == ElilToonCullMode::Front ? BLEND_Masked : BLEND_Opaque;
 	Overrides.bOverride_CastDynamicShadowAsMasked = true;
-	Overrides.bCastDynamicShadowAsMasked = !bEngineDepth && !Main.bInvisible;
-	// Opaque surfaces have no cutoff; an invisible one cuts everything.
-	Writer.Scalar(TEXT("AlphaCutoff"), Main.bInvisible ? 2.0f : bOpaque ? -1.0f : Main.AlphaCutoff);
+	Overrides.bCastDynamicShadowAsMasked = !bEngineDepth;
+	// Opaque surfaces have no cutoff.
+	Writer.Scalar(TEXT("AlphaCutoff"), bOpaque ? -1.0f : Main.AlphaCutoff);
 
 	Writer.Scalar(TEXT("FlipBackfaceNormal"), Main.bFlipBackfaceNormal);
 	Writer.Scalar(TEXT("ShiftBackfaceUV"), Main.bShiftBackfaceUV);
@@ -324,7 +331,7 @@ void lilToon::Host::WriteMaterialInstance(const FlilToonMaterialDefinition& D, U
 	}
 
 	const auto& Outline = D.Outline;
-	const bool bOutline = Outline.bUseOutline && !Main.bInvisible && Outline.OutlineWidth > UE_SMALL_NUMBER && Outline.OutlineColor.A > UE_SMALL_NUMBER;
+	const bool bOutline = Outline.bUseOutline && Outline.OutlineWidth > UE_SMALL_NUMBER && Outline.OutlineColor.A > UE_SMALL_NUMBER;
 	Writer.Vector(State::Outline, FLinearColor(bOutline ? 1.0f : 0.0f, Outline.bOutlineZWrite ? 1.0f : 0.0f, ToFloat(Outline.OutlineZTest), ToFloat(Outline.OutlineCullMode)));
 	if (bOutline)
 	{

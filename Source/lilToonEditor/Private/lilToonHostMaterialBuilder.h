@@ -11,7 +11,7 @@ class UlilToonHostMaterialLibrary : public UBlueprintFunctionLibrary
 	GENERATED_BODY()
 
 public:
-	/** Rebuilds M_lilToon and M_lilToonFakeShadow in place and saves them. */
+	/** Rebuilds the host materials in place and saves them. */
 	UFUNCTION(BlueprintCallable, Category = "lilToon")
 	static bool BuildHostMaterials();
 };

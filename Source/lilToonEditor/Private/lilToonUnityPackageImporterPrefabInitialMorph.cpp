@@ -1,4 +1,5 @@
 #include "lilToonUnityPackageImporterInternal.h"
+#include "UnityYamlPrimitives.h"
 #include "UnityFbxAssetImporter.h"
 #include "UnityImportedReferencePose.h"
 #include "UnityInitialStateAnimationBuilder.h"

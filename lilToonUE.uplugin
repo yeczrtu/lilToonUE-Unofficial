@@ -1,15 +1,15 @@
 {
 	"FileVersion": 3,
-	"Version": 2,
-	"VersionName": "1.0.1",
+	"Version": 3,
+	"VersionName": "2.0.0-preview",
 	"FriendlyName": "lilToonUE-Unofficial",
-	"Description": "UE5.8/5.9 character-first lilToon port with a dedicated skeletal renderer, schema-backed material assets, a safe Unity package importer, and UE-standard Static/Nanite fallback.",
+	"Description": "lilToon character shading for UE 5.8/5.9, drawn over standard engine meshes in one pass, with a Unity package importer.",
 	"Category": "Rendering",
 	"CreatedBy": "yeczrtu",
 	"DocsURL": "https://liltoonue-docs.pages.dev/",
 	"SupportURL": "https://github.com/yeczrtu/lilToonUE-Unofficial/issues",
 	"CanContainContent": true,
-	"IsBetaVersion": false,
+	"IsBetaVersion": true,
 	"Installed": false,
 	"SupportedTargetPlatforms": [
 		"Win64"

@@ -35,22 +35,6 @@
 
 namespace UE::lilToon::UnityPackage::Private
 {
-FUnityPrefabRendererData* FindBestRenderer(FlilToonUnityPackageImportContext& Context)
-{
-	FUnityPrefabRendererData* BestRenderer = nullptr;
-	for (FUnityPrefabRendererData& Renderer : Context.PrefabRenderers)
-	{
-		if (Renderer.Source && Renderer.Source->Extension == TEXT("unity")) { continue; }
-		if (!BestRenderer ||
-			(Renderer.IsVisible() && !BestRenderer->IsVisible()) ||
-			(Renderer.IsVisible() == BestRenderer->IsVisible() && Renderer.Score > BestRenderer->Score))
-		{
-			BestRenderer = &Renderer;
-		}
-	}
-	return BestRenderer;
-}
-
 struct FUnityMeshSourceIdentity
 {
 	FString ObjectName;

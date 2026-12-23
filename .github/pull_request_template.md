@@ -9,8 +9,7 @@
 ## 確認した環境 / Tested with
 
 - UE バージョン / UE version:
-- 描画 API / Graphics API:
-- Render Path / Composite Mode:
+- 影の方式（CSM / VSM） / Shadow map method:
 
 ## 確認内容 / How it was checked
 

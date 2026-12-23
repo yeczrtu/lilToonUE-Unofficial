@@ -20,26 +20,6 @@
 
 namespace UE::lilToon::UnityMaterial::Private
 {
-int32 GetUnityDefaultRenderQueueForBlendMode(ElilToonBlendMode BlendMode)
-{
-	switch (BlendMode)
-	{
-	case ElilToonBlendMode::Cutout:
-	case ElilToonBlendMode::FurCutout:
-		return 2450;
-	case ElilToonBlendMode::Transparent:
-		return 2460;
-	case ElilToonBlendMode::Refraction:
-	case ElilToonBlendMode::RefractionBlur:
-	case ElilToonBlendMode::Gem:
-		return 2900;
-	case ElilToonBlendMode::Fur:
-		return 3000;
-	default:
-		return 2000;
-	}
-}
-
 void ApplyUnityRenderQueue(FUnityMaterialData& Material, FlilToonMaterialDefinition& Params)
 {
 	// m_CustomRenderQueue -1 takes the shader's SubShader Queue tag.

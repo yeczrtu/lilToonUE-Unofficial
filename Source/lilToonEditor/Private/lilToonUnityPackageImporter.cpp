@@ -42,21 +42,6 @@ DEFINE_LOG_CATEGORY(LoglilToonUnityPackageImporter);
 
 namespace UE::lilToon::UnityPackage::Private
 {
-FString GetEnumValueName(const UEnum* Enum, int64 Value)
-{
-	if (!Enum)
-	{
-		return FString::FromInt(static_cast<int32>(Value));
-	}
-
-	FString Name = Enum->GetNameStringByValue(Value);
-	if (Name.IsEmpty())
-	{
-		Name = FString::FromInt(static_cast<int32>(Value));
-	}
-	return Name;
-}
-
 namespace
 {
 bool ParseUnityYamlSources(
@@ -893,7 +878,6 @@ static UObject* ExecuteImportPlan(
 	PrepareMaterialSlots(Context);
 	const double PreviewStart = FPlatformTime::Seconds();
 	TArray<UBlueprint*> Blueprints = CreatePreviewBlueprints(Context, EnterProgressText, 7.0f, bOutOperationCanceled);
-	if (!bOutOperationCanceled) { BuildAdditionalDrawSections(Context); }
 	UE_LOG(LoglilToonUnityPackageImporter, Display, TEXT("ImportStage PreviewBlueprints seconds=%.6f"),
 		FPlatformTime::Seconds() - PreviewStart);
 	if (bOutOperationCanceled)

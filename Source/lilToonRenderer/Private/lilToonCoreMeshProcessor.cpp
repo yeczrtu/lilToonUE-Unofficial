@@ -1,5 +1,6 @@
 #include "lilToonCoreMeshProcessor.h"
 
+#include "Materials/MaterialInterface.h"
 #include "MaterialShared.h"
 #include "Materials/MaterialRenderProxy.h"
 #include "MeshPassProcessor.inl"
@@ -133,17 +134,6 @@ FRHIBlendState* GetBlendState(const FPassState& Pass, const bool bBlended, const
 	});
 }
 
-struct FStateReader
-{
-	const FMaterialRenderProxy* Proxy;
-	FMaterialRenderContext Context;
-
-	bool Get(const FName Name, FLinearColor& Value) const
-	{
-		return Proxy->GetVectorValue(FHashedMaterialParameterInfo(Name), &Value, Context);
-	}
-};
-
 void ReadStencil(const FLinearColor& Stencil, const FLinearColor& Ops, FPassState& Out)
 {
 	Out.StencilRef = static_cast<uint8>(Stencil.R);
@@ -162,54 +152,64 @@ void ReadBlend(const FLinearColor& Blend, FPassState& Out)
 	Out.BlendOperation = static_cast<ElilToonRenderBlendOperation>(Blend.B);
 	Out.ColorMask = static_cast<uint8>(Blend.A);
 }
-}
 
-bool GetMaterialState(const FMaterialRenderProxy* Proxy, const ERHIFeatureLevel::Type FeatureLevel, FMaterialState& Out)
+/** Reads the state through Get(name, value), which returns false for a parameter the material does not have. */
+template <typename GetType>
+bool ReadMaterialState(const FMaterial& Material, const GetType& Get, FMaterialState& Out)
 {
-	const FMaterial* Material = Proxy ? Proxy->GetMaterialNoFallback(FeatureLevel) : nullptr;
-	if (!Material || !Material->GetShadingModels().IsUnlit())
+	if (!Material.GetShadingModels().IsUnlit())
 	{
 		return false;
 	}
-	const FStateReader Reader{Proxy, FMaterialRenderContext(Proxy, *Material, nullptr)};
 	FLinearColor Render, Value, Ops;
-	if (!Reader.Get(Host::State::Render, Render))
+	if (!Get(Host::State::Render, Render))
 	{
 		return false;
 	}
 
-	if (Render.R > 2.5f)
-	{
-		return false; // Invisible.
-	}
-	const bool bTranslucent = IsTranslucentBlendMode(*Material);
+	const bool bTranslucent = IsTranslucentBlendMode(Material);
 	Out.Class = !bTranslucent ? ElilToonCoreClass::Engine : Render.R < 1.5f ? ElilToonCoreClass::Late : ElilToonCoreClass::Blended;
-	Out.bFakeShadow = bTranslucent && Reader.Get(Host::FakeShadowVector, Value);
+	Out.bFakeShadow = bTranslucent && Get(Host::FakeShadowVector, Value);
 	Out.Queue = static_cast<uint16>(FMath::Clamp(Render.G, 0.0f, 5000.0f));
 	Out.Surface.bEnabled = true;
 	Out.Surface.bDepthWrite = Render.B > 0.5f;
 	Out.Surface.ZTest = static_cast<ElilToonZTest>(Render.A);
-	if (Reader.Get(Host::State::Blend, Value)) ReadBlend(Value, Out.Surface);
-	if (Reader.Get(Host::State::Stencil, Value) && Reader.Get(Host::State::StencilOps, Ops))
+	if (Get(Host::State::Blend, Value)) ReadBlend(Value, Out.Surface);
+	if (Get(Host::State::Stencil, Value) && Get(Host::State::StencilOps, Ops))
 	{
 		ReadStencil(Value, Ops, Out.Surface);
 	}
-	if (Reader.Get(Host::State::Surface, Value))
+	if (Get(Host::State::Surface, Value))
 	{
 		Out.Surface.Cull = static_cast<ElilToonCullMode>(Value.R);
 		Out.bReceivesShadow = Value.G > 0.5f;
 	}
 
-	if (Reader.Get(Host::State::Outline, Value) && Value.R > 0.5f)
+	if (Get(Host::State::Outline, Value) && Value.R > 0.5f)
 	{
 		Out.Outline.bEnabled = true;
 		Out.Outline.bDepthWrite = Value.G > 0.5f;
 		Out.Outline.ZTest = static_cast<ElilToonZTest>(Value.B);
 		Out.Outline.Cull = static_cast<ElilToonCullMode>(Value.A);
-		if (Reader.Get(Host::State::OutlineBlend, Value)) ReadBlend(Value, Out.Outline);
-		if (Reader.Get(Host::State::OutlineStencil, Value) && Reader.Get(Host::State::OutlineStencilOps, Ops)) ReadStencil(Value, Ops, Out.Outline);
+		if (Get(Host::State::OutlineBlend, Value)) ReadBlend(Value, Out.Outline);
+		if (Get(Host::State::OutlineStencil, Value) && Get(Host::State::OutlineStencilOps, Ops)) ReadStencil(Value, Ops, Out.Outline);
 	}
 	return true;
+}
+}
+
+bool GetMaterialState(const FMaterialRenderProxy* Proxy, const ERHIFeatureLevel::Type FeatureLevel, FMaterialState& Out)
+{
+	const FMaterial* Material = Proxy ? Proxy->GetMaterialNoFallback(FeatureLevel) : nullptr;
+	if (!Material)
+	{
+		return false;
+	}
+	const FMaterialRenderContext Context(Proxy, *Material, nullptr);
+	return ReadMaterialState(*Material, [Proxy, &Context](const FName Name, FLinearColor& Value)
+	{
+		return Proxy->GetVectorValue(FHashedMaterialParameterInfo(Name), &Value, Context);
+	}, Out);
 }
 
 FMeshProcessor::FMeshProcessor(
@@ -239,12 +239,12 @@ ERasterizerCullMode FMeshProcessor::GetCullMode(const ERasterizerCullMode MeshCu
 void FMeshProcessor::SetState(const FMaterialState& State, const bool bOutline, FMeshPassProcessorRenderState& Out) const
 {
 	const FPassState& PassState = bOutline ? State.Outline : State.Surface;
-	Out.SetBlendState(GetBlendState(PassState, State.Class == ElilToonCoreClass::Blended, WritesVelocity(State, bOutline)));
+	Out.SetBlendState(GetBlendState(PassState, State.Class == ElilToonCoreClass::Blended && !State.bFakeShadow, WritesVelocity(State, bOutline)));
 	Out.SetDepthStencilState(GetDepthStencilState(PassState, !bOutline && State.Class == ElilToonCoreClass::Engine));
 	Out.SetStencilRef(PassState.StencilRef);
 }
 
-void FMeshProcessor::AddDraw(const FDraw& Draw)
+void FMeshProcessor::AddDraw(const FDraw& Draw, const FDrawRange& Range)
 {
 	const FMaterialRenderProxy* MaterialProxy = Draw.Mesh->MaterialRenderProxy;
 	const FMaterial* Material = MaterialProxy ? MaterialProxy->GetMaterialNoFallback(FeatureLevel) : nullptr;
@@ -257,8 +257,8 @@ void FMeshProcessor::AddDraw(const FDraw& Draw)
 		if (Draw.State.bReceivesShadow && Draw.State.Class == ElilToonCoreClass::Engine) TryDrawShadowPages(Draw, *MaterialProxy, *Material);
 		return;
 	}
-	if (Draw.State.Surface.bEnabled) TryDraw(Draw, *MaterialProxy, *Material, false);
-	if (Draw.State.Outline.bEnabled) TryDraw(Draw, *MaterialProxy, *Material, true);
+	if (Draw.State.Surface.bEnabled && Range.Contains(GetDrawKey(Draw.State, false))) TryDraw(Draw, *MaterialProxy, *Material, false);
+	if (Draw.State.Outline.bEnabled && Range.Contains(GetDrawKey(Draw.State, true))) TryDraw(Draw, *MaterialProxy, *Material, true);
 }
 
 bool FMeshProcessor::TryDrawShadowPages(const FDraw& Draw, const FMaterialRenderProxy& MaterialProxy, const FMaterial& Material)
@@ -318,10 +318,8 @@ bool FMeshProcessor::TryDraw(const FDraw& Draw, const FMaterialRenderProxy& Mate
 	ElementData.InitializeMeshMaterialData(ViewIfDynamicMeshCommand, Draw.Proxy, *Draw.Mesh, Draw.StaticMeshId, false);
 	ElementData.LocalLightMask = Draw.LocalLightMask;
 
-	// Unity's order: the queue, then within it opaque surfaces, fake shadows, blended surfaces and outlines.
-	const uint64 Kind = bOutline ? 3u : Draw.State.bFakeShadow ? 1u : Draw.State.Class == ElilToonCoreClass::Blended ? 2u : 0u;
 	FMeshDrawCommandSortKey SortKey;
-	SortKey.PackedData = (static_cast<uint64>(Draw.State.Queue) << 40) | (Kind << 32) | Draw.Order;
+	SortKey.PackedData = static_cast<uint64>(GetDrawKey(Draw.State, bOutline)) << 32 | Draw.Order;
 
 	BuildMeshDrawCommands(
 		*Draw.Mesh, ~0ull, Draw.Proxy, MaterialProxy, Material, RenderState, PassShaders,
@@ -330,9 +328,42 @@ bool FMeshProcessor::TryDraw(const FDraw& Draw, const FMaterialRenderProxy& Mate
 }
 
 void FMeshProcessor::CollectPSOInitializers(
-	const FMaterial& Material, const FMaterialState& State, const FPSOPrecacheVertexFactoryData& VertexFactory,
-	const FPSOPrecacheParams& Params, const FGraphicsPipelineRenderTargetsInfo& Targets, TArray<FPSOPrecacheData>& OutInitializers)
+	const FSceneTexturesConfig& SceneTexturesConfig, const FMaterial& Material, const FPSOPrecacheVertexFactoryData& VertexFactory,
+	const FPSOPrecacheParams& Params, TArray<FPSOPrecacheData>& OutInitializers)
 {
+	// The host materials' instances have static values of their own, so each has its own shader map and is its owner.
+	const UMaterialInterface* Interface = Material.GetMaterialInterface();
+	FMaterialState State;
+	if (!Interface || Params.bDefaultMaterial || !ReadMaterialState(Material, [Interface](const FName Name, FLinearColor& Value)
+		{
+			return Interface->GetVectorParameterValue(FHashedMaterialParameterInfo(Name), Value);
+		}, State))
+	{
+		return;
+	}
+	// Temporal anti-aliasing and motion blur add the velocity target; a project may turn either on at any time.
+	for (const bool bVelocity : {true, false})
+	{
+		FMeshProcessor(nullptr, FeatureLevel, nullptr, Pass, bVelocity, nullptr)
+			.CollectStates(SceneTexturesConfig, Material, State, VertexFactory, Params, OutInitializers);
+	}
+}
+
+void FMeshProcessor::CollectStates(
+	const FSceneTexturesConfig& SceneTexturesConfig, const FMaterial& Material, const FMaterialState& State,
+	const FPSOPrecacheVertexFactoryData& VertexFactory, const FPSOPrecacheParams& Params, TArray<FPSOPrecacheData>& OutInitializers)
+{
+	FGraphicsPipelineRenderTargetsInfo Targets;
+	Targets.NumSamples = 1;
+	AddRenderTargetInfo(SceneTexturesConfig.ColorFormat, SceneTexturesConfig.ColorCreateFlags, Targets);
+	if (bVelocityTarget)
+	{
+		// The engine does not export its velocity format; a wrong guess costs the precached state only.
+		AddRenderTargetInfo(VelocityEncodeDepth(FStaticShaderPlatform(SceneTexturesConfig.ShaderPlatform)) ? PF_A16B16G16R16 : PF_G16R16,
+			TexCreate_RenderTargetable | TexCreate_UAV | TexCreate_ShaderResource, Targets);
+	}
+	SetupDepthStencilInfo(PF_DepthStencil, SceneTexturesConfig.DepthCreateFlags, ERenderTargetLoadAction::ELoad,
+		ERenderTargetLoadAction::ELoad, FExclusiveDepthStencil::DepthWrite_StencilWrite, Targets);
 	for (const bool bOutline : {false, true})
 	{
 		const FPassState& PassState = bOutline ? State.Outline : State.Surface;
@@ -361,5 +392,15 @@ void FMeshProcessor::CollectPSOInitializers(
 			VertexFactory, Material, RenderState, Targets, PassShaders, FM_Solid, GetCullMode(Winding, PassState.Cull),
 			static_cast<EPrimitiveType>(Params.PrimitiveType), EMeshPassFeatures::Default, true, OutInitializers);
 	}
+}
+
+namespace
+{
+FRegisterPSOCollectorCreateFunction RegisterPSOCollector(
+	[](const ERHIFeatureLevel::Type FeatureLevel) -> IPSOCollector*
+	{
+		return FeatureLevel >= ERHIFeatureLevel::SM6 ? new FMeshProcessor(nullptr, FeatureLevel, nullptr, EMeshPass::Color, true, nullptr) : nullptr;
+	},
+	EShadingPath::Deferred, TEXT("lilToonCore"));
 }
 }

@@ -454,19 +454,6 @@ FName ResolveUnityBoneName(const USkeletalMesh* SkeletalMesh, const TArray<FStri
 	return NAME_None;
 }
 
-FTransform GetUnityReferenceBoneComponentTransform(const USkeletalMesh* SkeletalMesh, FName BoneName)
-{
-	if (!SkeletalMesh)
-	{
-		return FTransform::Identity;
-	}
-	const FReferenceSkeleton& ReferenceSkeleton = SkeletalMesh->GetRefSkeleton();
-	const int32 BoneIndex = ReferenceSkeleton.FindBoneIndex(BoneName);
-	return BoneIndex == INDEX_NONE
-		? FTransform::Identity
-		: FAnimationRuntime::GetComponentSpaceTransformRefPose(ReferenceSkeleton, BoneIndex);
-}
-
 FName ResolveUnityRendererAttachmentBoneNameLegacy(
 	const FlilToonUnityPackageImportContext& Context,
 	const USkeletalMesh* PrimarySkeletalMesh,

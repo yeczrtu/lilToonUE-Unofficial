@@ -109,5 +109,4 @@ struct FUnityMaterialData
 	TMap<FString, FUnityTexEnvLite> Textures;
 	TMap<FString, float> Floats;
 	TMap<FString, FLinearColor> Colors;
-	TSet<FString> UsedProperties;
 };

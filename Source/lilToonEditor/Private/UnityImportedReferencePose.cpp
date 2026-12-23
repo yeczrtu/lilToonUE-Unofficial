@@ -530,32 +530,6 @@ static EBuildUnityImportedReferencePoseResult BuildUnityImportedReferencePose(
 		: EBuildUnityImportedReferencePoseResult::Success;
 }
 
-bool ConvertUnityAnimatedBoneLocalTransform(
-	const FUnityModelSourceTransformData& Source,
-	const FUnityImportedBoneIdentityBinding& Binding,
-	bool bBakeAxisConversion,
-	double ImportedNodeUnitsToCentimeters,
-	const FTransform& UnityLocalPose,
-	FTransform& OutPose)
-{
-	FUnityPrefabObjectAliasData Alias;
-	Alias.bHasSourceLocalTransform = bBakeAxisConversion ? Source.bHasBakedLocalTransform : Source.bHasUnbakedLocalTransform;
-	Alias.SourceLocalPosition = bBakeAxisConversion ? Source.BakedLocalPosition : Source.UnbakedLocalPosition;
-	Alias.SourceLocalRotation = bBakeAxisConversion ? Source.BakedLocalRotation : Source.UnbakedLocalRotation;
-	Alias.SourceLocalScale = bBakeAxisConversion ? Source.BakedLocalScale : Source.UnbakedLocalScale;
-	Alias.SourceToUnrealLocalMapping = bBakeAxisConversion ? Source.BakedToUnrealLocalMapping : Source.UnbakedToUnrealLocalMapping;
-	Alias.TransformOverride.LocalPosition = UnityLocalPose.GetTranslation();
-	const FQuat Rotation = UnityLocalPose.GetRotation();
-	Alias.TransformOverride.LocalRotation = FVector4(Rotation.X, Rotation.Y, Rotation.Z, Rotation.W);
-	Alias.TransformOverride.LocalScale = UnityLocalPose.GetScale3D();
-	Alias.TransformOverride.LocalPositionMask = Alias.PrefabModifiedLocalPositionMask = 7;
-	Alias.TransformOverride.LocalRotationMask = Alias.PrefabModifiedLocalRotationMask = 15;
-	Alias.TransformOverride.LocalScaleMask = Alias.PrefabModifiedLocalScaleMask = 7;
-	const auto Result = BuildUnityImportedReferencePose(Binding.ImportedNodeReferenceSpaceTransform,
-		Binding, Alias, ImportedNodeUnitsToCentimeters, OutPose, false);
-	return Result == EBuildUnityImportedReferencePoseResult::Success || Result == EBuildUnityImportedReferencePoseResult::NoChange;
-}
-
 TArray<FUnitySerializedSkinBoneBinding> ResolveUnitySerializedSkinBones(
 	const FlilToonUnityPackageImportContext& Context,
 	const FUnityPrefabRendererData& Renderer, FString& OutFailure,

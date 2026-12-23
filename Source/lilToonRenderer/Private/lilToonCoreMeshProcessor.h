@@ -62,6 +62,26 @@ struct FDraw
 	FMaterialState State;
 };
 
+/** Unity's order: the queue, then within it opaque surfaces, fake shadows, blended surfaces and outlines. */
+constexpr uint32 OpaqueKind = 0u, FakeShadowKind = 1u, BlendedKind = 2u, OutlineKind = 3u;
+inline uint32 GetDrawKey(const FMaterialState& State, const bool bOutline)
+{
+	const uint32 Kind = bOutline ? OutlineKind : State.bFakeShadow ? FakeShadowKind : State.Class == ElilToonCoreClass::Blended ? BlendedKind : OpaqueKind;
+	return static_cast<uint32>(State.Queue) << 2 | Kind;
+}
+
+/** Draw keys from First up to Last. */
+struct FDrawRange
+{
+	uint32 First = 0u;
+	uint32 Last = MAX_uint32;
+	bool Contains(const uint32 Key) const { return Key >= First && Key <= Last; }
+	bool HasDraws(const FMaterialState& State) const
+	{
+		return (State.Surface.bEnabled && Contains(GetDrawKey(State, false))) || (State.Outline.bEnabled && Contains(GetDrawKey(State, true)));
+	}
+};
+
 enum class EMeshPass : uint8
 {
 	/** Colors, in Unity's queue order. */
@@ -75,15 +95,17 @@ class FMeshProcessor final : public FMeshPassProcessor
 public:
 	FMeshProcessor(const FScene* Scene, ERHIFeatureLevel::Type FeatureLevel, const FSceneView* View, EMeshPass InPass, bool bInVelocityTarget, FMeshPassDrawListContext* DrawListContext);
 
-	void AddDraw(const FDraw& Draw);
+	void AddDraw(const FDraw& Draw, const FDrawRange& Range);
 	virtual void AddMeshBatch(const FMeshBatch&, uint64, const FPrimitiveSceneProxy*, int32) override {}
 
-	/** Pipeline states of a material for one vertex factory, with the targets of the color pass. */
-	void CollectPSOInitializers(
-		const FMaterial& Material, const FMaterialState& State, const FPSOPrecacheVertexFactoryData& VertexFactory,
-		const FPSOPrecacheParams& Params, const FGraphicsPipelineRenderTargetsInfo& Targets, TArray<FPSOPrecacheData>& OutInitializers);
+	virtual void CollectPSOInitializers(
+		const FSceneTexturesConfig& SceneTexturesConfig, const FMaterial& Material, const FPSOPrecacheVertexFactoryData& VertexFactory,
+		const FPSOPrecacheParams& Params, TArray<FPSOPrecacheData>& OutInitializers) override;
 
 private:
+	void CollectStates(
+		const FSceneTexturesConfig& SceneTexturesConfig, const FMaterial& Material, const FMaterialState& State,
+		const FPSOPrecacheVertexFactoryData& VertexFactory, const FPSOPrecacheParams& Params, TArray<FPSOPrecacheData>& OutInitializers);
 	bool TryDrawShadowPages(const FDraw& Draw, const FMaterialRenderProxy& MaterialProxy, const FMaterial& Material);
 	bool TryDraw(const FDraw& Draw, const FMaterialRenderProxy& MaterialProxy, const FMaterial& Material, bool bOutline);
 	void SetState(const FMaterialState& State, bool bOutline, FMeshPassProcessorRenderState& OutState) const;

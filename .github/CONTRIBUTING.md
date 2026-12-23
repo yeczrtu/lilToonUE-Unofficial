@@ -17,7 +17,7 @@ lilToonUE-Unofficial への不具合報告、要望、Pull Request を歓迎し�
 - 大きな変更や挙動を変える変更は、先に Issue で相談してください。相談なしの Pull Request は、方針が合わずマージできないことがあります。
 - 1つの Pull Request には1つの目的だけを含めてください。
 - ソースからのビルド方法は [README](../README.md#ソースからビルドue-58--59) を参照してください。UE 5.8 / 5.9 と Visual Studio 2022 の C++ ツールチェーンが必要です。
-- 確認した UE バージョン、描画 API、Render Path / Composite Mode を書き、見た目が変わる場合は変更前後のスクリーンショットを添えてください。
+- 確認した UE バージョン、影の方式（CSM / VSM）を書き、見た目が変わる場合は変更前後のスクリーンショットを添えてください。
 - このリポジトリには自動テストを置いていません。テストの追加は不要です。確認した手順を説明に書いてください。
 
 ### コードとアセットの決まり
@@ -45,7 +45,7 @@ Bug reports, feature requests and pull requests for lilToonUE-Unofficial are wel
 - Open an issue to discuss large changes or changes in behavior first. A pull request without prior discussion may not be merged if it does not fit the project's direction.
 - Keep each pull request to a single purpose.
 - See the [README](../README.en.md#building-from-source-ue-58--59) for building from source. You need UE 5.8 / 5.9 and the Visual Studio 2022 C++ toolchain.
-- State the UE version, graphics API and Render Path / Composite Mode you tested, and attach before / after screenshots for visual changes.
+- State the UE version and shadow map method (CSM / VSM) you tested, and attach before / after screenshots for visual changes.
 - This repository has no automated tests, so you do not need to add any. Describe how you checked the change instead.
 
 ### Code and asset rules

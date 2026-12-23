@@ -4,7 +4,7 @@
 #include "Engine/DataAsset.h"
 #include "lilToonImportReport.generated.h"
 
-UENUM()
+UENUM(BlueprintType)
 enum class ElilToonUnityPackageDiagnosticSeverity : uint8
 {
 	Info,
@@ -14,95 +14,95 @@ enum class ElilToonUnityPackageDiagnosticSeverity : uint8
 };
 
 /** One message of an import. */
-USTRUCT()
+USTRUCT(BlueprintType)
 struct FlilToonUnityPackageDiagnostic
 {
 	GENERATED_BODY()
 
-	UPROPERTY(VisibleAnywhere, Category = "Diagnostic")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Diagnostic")
 	ElilToonUnityPackageDiagnosticSeverity Severity = ElilToonUnityPackageDiagnosticSeverity::Info;
 
-	UPROPERTY(VisibleAnywhere, Category = "Diagnostic")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Diagnostic")
 	FName Code;
 
-	UPROPERTY(VisibleAnywhere, Category = "Diagnostic")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Diagnostic")
 	FString Message;
 
-	UPROPERTY(VisibleAnywhere, Category = "Diagnostic")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Diagnostic")
 	FString UnityGuid;
 
-	UPROPERTY(VisibleAnywhere, Category = "Diagnostic")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Diagnostic")
 	FString UnityPath;
 
-	UPROPERTY(VisibleAnywhere, Category = "Diagnostic")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Diagnostic")
 	FSoftObjectPath AssetPath;
 
-	UPROPERTY(VisibleAnywhere, Category = "Diagnostic")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Diagnostic")
 	TArray<FString> SuggestedActions;
 };
 
-USTRUCT()
+USTRUCT(BlueprintType)
 struct FlilToonUnityPackageGeneratedAsset
 {
 	GENERATED_BODY()
 
-	UPROPERTY(VisibleAnywhere, Category = "Asset")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Asset")
 	FString Role;
 
-	UPROPERTY(VisibleAnywhere, Category = "Asset")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Asset")
 	FString UnityPath;
 
-	UPROPERTY(VisibleAnywhere, Category = "Asset")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Asset")
 	FSoftObjectPath AssetPath;
 };
 
 /** A converted material and what it uses that the renderer does not draw. */
-USTRUCT()
+USTRUCT(BlueprintType)
 struct FlilToonUnityPackageMaterialSummary
 {
 	GENERATED_BODY()
 
-	UPROPERTY(VisibleAnywhere, Category = "Material")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Material")
 	FString UnityMaterialName;
 
-	UPROPERTY(VisibleAnywhere, Category = "Material")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Material")
 	FString UnityShaderPath;
 
-	UPROPERTY(VisibleAnywhere, Category = "Material")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Material")
 	FSoftObjectPath AssetPath;
 
-	UPROPERTY(VisibleAnywhere, Category = "Material")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Material")
 	TArray<FString> DroppedFeatures;
 };
 
 /** What one .unitypackage import made, and what it could not bring over. */
-UCLASS()
+UCLASS(BlueprintType)
 class UlilToonUnityPackageImportReport : public UDataAsset
 {
 	GENERATED_BODY()
 
 public:
-	UPROPERTY(VisibleAnywhere, Category = "Import")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Import")
 	FString SourcePackage;
 
-	UPROPERTY(VisibleAnywhere, Category = "Import")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Import")
 	FString SourcePackageHash;
 
-	UPROPERTY(VisibleAnywhere, Category = "Import")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Import")
 	FString DestinationRoot;
 
-	UPROPERTY(VisibleAnywhere, Category = "Import")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Import")
 	FDateTime ImportedAtUtc;
 
-	UPROPERTY(VisibleAnywhere, Category = "Import")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Import")
 	TArray<FlilToonUnityPackageMaterialSummary> Materials;
 
-	UPROPERTY(VisibleAnywhere, Category = "Import")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Import")
 	TArray<FlilToonUnityPackageDiagnostic> Diagnostics;
 
-	UPROPERTY(VisibleAnywhere, Category = "Import")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Import")
 	TArray<FString> MissingDependencies;
 
-	UPROPERTY(VisibleAnywhere, Category = "Import")
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Import")
 	TArray<FlilToonUnityPackageGeneratedAsset> GeneratedAssets;
 };

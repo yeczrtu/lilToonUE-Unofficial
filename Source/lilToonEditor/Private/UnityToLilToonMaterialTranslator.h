@@ -10,4 +10,3 @@ FlilToonMaterialDefinition BuildlilToonMaterialDefinitionFromUnityMaterial(
 	FlilToonUnityPackageImportContext& Context,
 	FUnityMaterialData& UnityMaterial);
 
-bool IsUnityTransparentLikeBlendMode(ElilToonBlendMode BlendMode);

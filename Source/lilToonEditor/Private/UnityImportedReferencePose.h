@@ -20,15 +20,6 @@ TArray<FUnitySerializedSkinBoneBinding> ResolveUnitySerializedSkinBones(
 	const FlilToonUnityPackageImportContext& Context, const FUnityPrefabRendererData& Renderer, FString& OutFailure,
 	bool bSkipUnmatchedPaths = false);
 
-/** Transport an authored Unity local pose through the same FBX basis used for Prefab overrides. */
-bool ConvertUnityAnimatedBoneLocalTransform(
-	const FUnityModelSourceTransformData& Source,
-	const FUnityImportedBoneIdentityBinding& Binding,
-	bool bBakeAxisConversion,
-	double ImportedNodeUnitsToCentimeters,
-	const FTransform& UnityLocalPose,
-	FTransform& OutPose);
-
 /**
  * Resolves a canonical ModelImporter joint through the exact mapping captured
  * while UE 5.8's translated Interchange scene graph still exists. No name

@@ -33,13 +33,6 @@ inline FString MakePlannedAssetDestinationKey(const FString& UnityGuid, const FS
 	return UnityGuid.ToLower() + TEXT("|") + ObjectName.ToLower();
 }
 
-/** A mesh section that repeats another slot's triangles for one more material. */
-struct FUnityAdditionalDrawSlot
-{
-	int32 SourceSlotIndex = INDEX_NONE;
-	int32 SlotIndex = INDEX_NONE;
-};
-
 struct FlilToonUnityPackageImportContext : public FGCObject
 {
 	FlilToonUnityPackageImportContext() = default;
@@ -116,7 +109,6 @@ struct FlilToonUnityPackageImportContext : public FGCObject
 	/** Source scene metres-per-unit converted to Unreal centimetres-per-unit. */
 	TMap<FString, double> ModelUnitScaleToCentimetersByGuid;
 	TMap<FString, FUnityModelImportSettings> ModelImportSettingsByGuid;
-	TMap<FString, TArray<FUnityHumanoidSourceJoint>> ModelHumanoidSourceJointsByGuid;
 	TMap<FString, FUnityFbxMaterialMap> FbxMaterialMapsByGuid;
 	TMap<FString, FUnityFbxMorphTargetMap> FbxMorphTargetMapsByGuid;
 	/**
@@ -155,7 +147,6 @@ struct FlilToonUnityPackageImportContext : public FGCObject
 	TMap<USkeletalMesh*, TArray<UMaterialInterface*>> CanonicalSkeletalMeshAssetMaterials;
 	TMap<USkeletalMesh*, TArray<UMaterialInterface*>> AssignedSkeletalMeshAssetMaterials;
 	TMap<UStaticMesh*, TArray<UMaterialInterface*>> AssignedStaticMeshAssetMaterials;
-	TMap<UObject*, TArray<FUnityAdditionalDrawSlot>> AdditionalDrawSlotsByMesh;
 	TObjectPtr<UMaterialInstanceConstant> InvisibleMaterial = nullptr;
 	/** Stands for Unity's built-in default diffuse Material (Material Creation Mode None, built-in references). */
 	TObjectPtr<UMaterialInstanceConstant> UnityDefaultMaterial = nullptr;

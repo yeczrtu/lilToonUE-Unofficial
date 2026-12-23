@@ -57,8 +57,6 @@ bool TryBuildUnityPrefabSkeletalAttachmentTransform(
 	FTransform& OutTransform,
 	FString& OutFailureReason);
 
-FTransform GetUnityReferenceBoneComponentTransform(const USkeletalMesh* SkeletalMesh, FName BoneName);
-
 FName ResolveUnityModelAttachmentBoneNameExact(
 	FlilToonUnityPackageImportContext& Context,
 	const USkeletalMesh* TargetSkeletalMesh,
@@ -76,8 +74,6 @@ FName ResolveUnityRendererAttachmentBoneNameExact(
 	const USkeletalMesh* TargetSkeletalMesh,
 	const FUnityPrefabRendererData* TargetRenderer,
 	const FUnityPrefabRendererData& AttachedRenderer);
-
-FUnityPrefabRendererData* FindBestRenderer(FlilToonUnityPackageImportContext& Context);
 
 FString GetRendererModelGuid(const FUnityPrefabRendererData& Renderer);
 

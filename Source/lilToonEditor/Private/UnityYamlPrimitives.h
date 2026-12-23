@@ -5,8 +5,6 @@
 
 // The same blocks as FString::ParseIntoArray(OutBlocks, TEXT("--- !u!"), true), as views into Text.
 void SplitUnityYamlBlocks(FStringView Text, TArray<FStringView>& OutBlocks);
-// The same lines as FString::ParseIntoArrayLines(OutLines, false), as views into Text.
-void SplitUnityYamlLines(FStringView Text, TArray<FStringView>& OutLines);
 /**
  * Folds YAML 1.1 continuation lines into logical lines: multi-line plain
  * scalars, single- and double-quoted scalars (with YAML line folding and the
@@ -66,7 +64,6 @@ FVector ParseUnityVector3(const FString& Line, const FVector& DefaultValue);
 FVector4 ParseUnityQuaternion(const FString& Line, const FVector4& DefaultValue);
 FLinearColor ParseUnityColor(const FString& Line);
 FLinearColor ToST(const FVector2f& Scale, const FVector2f& Offset);
-FString GetUnityScalarKey(const FString& Line);
 FString NormalizeUnityShaderKeywordToken(FString Keyword);
 void AddUnityShaderKeyword(TSet<FString>& Keywords, const FString& Keyword);
 void ParseUnityShaderKeywordText(TSet<FString>& Keywords, FString Text);

@@ -411,13 +411,6 @@ void AddRawFbxModelImporterObjectNames(
 	RendererSourceIdentities.Reset();
 	MeshUidsBySubassetFileId.Reset();
 	Context.ModelComponentLocalTransformMappingsByGuid.Remove(MeshGuid);
-	TArray<FUnityHumanoidSourceJoint>& HumanoidJoints = Context.ModelHumanoidSourceJointsByGuid.FindOrAdd(MeshGuid);
-	HumanoidJoints.Reset();
-	for (const FUnityRawFbxObjectNode& Node : RawMetadata.ObjectNodes)
-	{
-		// Preserve duplicate names even when the fileID builder rejects their paths.
-		HumanoidJoints.Add({Node.Name, Node.bIsImportedJoint ? Node.ImportedNodeUid : FString()});
-	}
 
 	struct FGeneratedModelObjectIdentity
 	{

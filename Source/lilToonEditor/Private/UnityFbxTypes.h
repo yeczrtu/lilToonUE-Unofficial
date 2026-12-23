@@ -210,37 +210,8 @@ struct FUnityFbxMorphTargetMap
 	TArray<FUnityFbxMorphTargetInfo> Meshes;
 };
 
-struct FUnityHumanLimit
-{
-	bool bUseDefaultValues = true;
-	FVector Min = FVector::ZeroVector;
-	FVector Max = FVector::ZeroVector;
-	FVector Center = FVector::ZeroVector;
-};
-
-struct FUnityHumanSkeletonBone
-{
-	FString Name;
-	FString ParentName;
-	FVector Position = FVector::ZeroVector;
-	FQuat Rotation = FQuat::Identity;
-	FVector Scale = FVector::OneVector;
-};
-
 struct FUnityModelImportSettings
 {
-	/** Exact ModelImporter.humanDescription.human assignments; never inferred from UE names. */
-	TMap<FString, FString> HumanBoneNames;
-	TMap<FString, FUnityHumanLimit> HumanLimits;
-	TArray<FUnityHumanSkeletonBone> HumanSkeleton;
-	FUnityObjectRefLite SourceAvatar;
-	double UpperArmTwist = 0.5;
-	double LowerArmTwist = 0.5;
-	double UpperLegTwist = 0.5;
-	double LowerLegTwist = 0.5;
-	bool bHasTranslationDoF = false;
-	bool bInvalidHumanDescription = false;
-	bool bInvalidHumanBoneMapping = false;
 	bool bHasFileIdsGeneration = false;
 	int32 FileIdsGeneration = 0;
 	/** ModelImporter serializedVersion; sets the default for a missing nodeNameCollisionStrategy. */
@@ -278,13 +249,6 @@ struct FUnityModelImportSettings
 	int32 NormalCalculationMode = 4;
 	int32 AnimationType = 0;
 	int32 AvatarSetup = 0;
-};
-
-/** Raw source names retained before fileID/path filtering, including ambiguous rows. */
-struct FUnityHumanoidSourceJoint
-{
-	FString Name;
-	FString ImportedJointUid;
 };
 
 /** Exact SourceAssetIdentifier(Material, name) remap serialized by ModelImporter. */

@@ -142,7 +142,7 @@ public:
 		FFilmKey Film;
 		FVector3f Look = FVector3f::ZeroVector;
 		float Exposure = 0.0f;
-		TRefCountPtr<IPooledRenderTarget> Inverse, Target, Input;
+		TRefCountPtr<IPooledRenderTarget> Response, Inverse, Target, Input;
 		uint64 LastUsed = 0;
 	};
 	TArray<FEntry> Entries;
@@ -235,11 +235,12 @@ FRDGTextureRef Bake(
 }
 }
 
-FRDGTextureRef lilToon::Core::GetLookLUT(FRDGBuilder& GraphBuilder, const FViewInfo& View, FVector4f& OutScaleBias)
+lilToon::Core::FLook lilToon::Core::GetLook(FRDGBuilder& GraphBuilder, const FViewInfo& View)
 {
 	const FPostProcessSettings& Settings = View.FinalPostProcessSettings;
 	const float CameraExposure = GetCameraExposure(View);
-	OutScaleBias = FVector4f(
+	FLook Out;
+	Out.ScaleBias = FVector4f(
 		(TableSize - 1.0f) / TableSize, 0.5f / TableSize, MaxSceneIntensity,
 		FMath::Clamp(View.PreExposure, 1.0e-8f, 1.0e8f) / CameraExposure);
 
@@ -253,35 +254,38 @@ FRDGTextureRef lilToon::Core::GetLookLUT(FRDGBuilder& GraphBuilder, const FViewI
 	Film.ExpandGamut = FMath::Max(Settings.ExpandGamut, 0.0f);
 	Film.ToneCurveAmount = FMath::Clamp(Settings.ToneCurveAmount, 0.0f, 1.0f);
 	Film.FilmLUTSize = lilToon::Renderer::Private::GetlilToonFilmLUTSize();
-	const FVector3f Look(
+	const FVector3f Parameters(
 		FMath::Clamp(CVarWhiteIntensity.GetValueOnRenderThread(), 1.0f, 16.0f),
 		FMath::Clamp(CVarPunch.GetValueOnRenderThread(), 0.0f, 1.0f),
 		FMath::Clamp(CVarVibrance.GetValueOnRenderThread(), 0.0f, 1.0f));
 	const float Exposure = FMath::Pow(FMath::Clamp(CameraExposure, 1.0e-8f, 1.0e8f), FMath::Clamp(CVarExposureFollow.GetValueOnRenderThread(), 0.0f, 1.0f));
 
 	FLookCache::FEntry& Entry = GLookCache.FindOrAdd(Film);
-	FRDGTextureRef Inverse = nullptr;
 	FRDGTextureRef Target = nullptr;
-	if (Entry.Inverse && Entry.Target && Entry.Look == Look)
+	if (Entry.Response && Entry.Inverse && Entry.Target && Entry.Look == Parameters)
 	{
+		Out.Film = GraphBuilder.RegisterExternalTexture(Entry.Response, TEXT("lilToon.FilmLUT"));
+		Out.Inverse = GraphBuilder.RegisterExternalTexture(Entry.Inverse, TEXT("lilToon.LookInverse"));
 		if (Entry.Input && FMath::IsNearlyEqual(Entry.Exposure, Exposure, Exposure * 1.0e-3f))
 		{
-			return GraphBuilder.RegisterExternalTexture(Entry.Input, TEXT("lilToon.Look"));
+			Out.Input = GraphBuilder.RegisterExternalTexture(Entry.Input, TEXT("lilToon.Look"));
+			return Out;
 		}
-		Inverse = GraphBuilder.RegisterExternalTexture(Entry.Inverse, TEXT("lilToon.LookInverse"));
 		Target = GraphBuilder.RegisterExternalTexture(Entry.Target, TEXT("lilToon.LookTarget"));
 	}
 	else
 	{
-		Inverse = Bake<FlilToonCoreLookInverseCS>(GraphBuilder, View, TEXT("lilToon.LookInverse"), Look, Exposure, nullptr, nullptr);
-		Target = Bake<FlilToonCoreLookTargetCS>(GraphBuilder, View, TEXT("lilToon.LookTarget"), Look, Exposure, Inverse, nullptr);
+		Out.Film = lilToon::Renderer::Private::GetlilToonFilmLUT(GraphBuilder, View);
+		Out.Inverse = Bake<FlilToonCoreLookInverseCS>(GraphBuilder, View, TEXT("lilToon.LookInverse"), Parameters, Exposure, nullptr, nullptr);
+		Target = Bake<FlilToonCoreLookTargetCS>(GraphBuilder, View, TEXT("lilToon.LookTarget"), Parameters, Exposure, Out.Inverse, nullptr);
 		// Pooled now, not when the graph ends: a second view of this graph may ask for the same curve.
-		Entry.Inverse = GraphBuilder.ConvertToExternalTexture(Inverse);
+		Entry.Response = GraphBuilder.ConvertToExternalTexture(Out.Film);
+		Entry.Inverse = GraphBuilder.ConvertToExternalTexture(Out.Inverse);
 		Entry.Target = GraphBuilder.ConvertToExternalTexture(Target);
-		Entry.Look = Look;
+		Entry.Look = Parameters;
 	}
-	FRDGTextureRef Input = Bake<FlilToonCoreLookInputCS>(GraphBuilder, View, TEXT("lilToon.Look"), Look, Exposure, Inverse, Target);
-	Entry.Input = GraphBuilder.ConvertToExternalTexture(Input);
+	Out.Input = Bake<FlilToonCoreLookInputCS>(GraphBuilder, View, TEXT("lilToon.Look"), Parameters, Exposure, Out.Inverse, Target);
+	Entry.Input = GraphBuilder.ConvertToExternalTexture(Out.Input);
 	Entry.Exposure = Exposure;
-	return Input;
+	return Out;
 }

@@ -183,12 +183,11 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 					PrimaryRenderer,
 					PrimarySkeletalMesh,
 					&bHasCompleteDirectRendererInventory);
-			TArray<UMaterialInterface*> Materials = ResolveSkeletalMeshMaterialsForPrefab(
+			const TArray<UMaterialInterface*> Materials = ResolveSkeletalMeshMaterialsForPrefab(
 				Context,
 				PrimaryInstanceRenderers,
 				PrimarySkeletalMesh,
 				bHasCompleteDirectRendererInventory);
-			AppendAdditionalDraws(Context, *PrimarySkeletalMesh, PrimarySkeletalMesh->GetMaterials().Num(), ResolveSkeletalAdditionalDraws(Context, PrimaryInstanceRenderers, PrimarySkeletalMesh, bHasCompleteDirectRendererInventory), Materials);
 			FPendingInitialState& InitialState = PendingInitialStates.AddDefaulted_GetRef();
 			InitialState.Component = Component;
 			ConfigurePreviewComponent(
@@ -208,6 +207,7 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 				HasSourceTypedStaticMeshProduct(
 					Context,
 					PrimaryRenderer->Mesh.Guid));
+			ApplyAdditionalDraws(Context, *Component, ResolveSkeletalAdditionalDraws(Context, PrimaryInstanceRenderers, PrimarySkeletalMesh, bHasCompleteDirectRendererInventory), AvatarName + TEXT("/Primary"));
 			InitialState.State.MorphWeights = ResolveInitialMorphDefaults(
 				Context,
 				PrimarySkeletalMesh,
@@ -395,7 +395,6 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 						InstanceRenderers,
 						RendererSkeletalMesh,
 						bHasCompleteDirectRendererInventory);
-				AppendAdditionalDraws(Context, *RendererSkeletalMesh, RendererSkeletalMesh->GetMaterials().Num(), ResolveSkeletalAdditionalDraws(Context, InstanceRenderers, RendererSkeletalMesh, bHasCompleteDirectRendererInventory), Materials);
 				const FString ComponentReportLabel = AvatarName + TEXT("/") +
 					RendererLabel + TEXT("/") + RendererSkeletalMesh->GetName();
 				FPendingInitialState& InitialState = PendingInitialStates.AddDefaulted_GetRef();
@@ -416,6 +415,7 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 					Renderer,
 					true,
 					PrimaryRenderer);
+				ApplyAdditionalDraws(Context, *ComponentTemplate, ResolveSkeletalAdditionalDraws(Context, InstanceRenderers, RendererSkeletalMesh, bHasCompleteDirectRendererInventory), ComponentReportLabel);
 				InitialState.State.MorphWeights = ResolveInitialMorphDefaults(
 					Context,
 					RendererSkeletalMesh,
@@ -487,8 +487,7 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 
 			const TArray<FUnityPrefabRendererData*> InstanceRenderers =
 				GatherPreviewRenderersForInstance(Renderers, RendererInstanceIdentities, Renderer);
-			TArray<UMaterialInterface*> Materials = ResolveStaticMeshMaterials(Context, Renderer, RendererStaticMesh);
-			AppendAdditionalDraws(Context, *RendererStaticMesh, RendererStaticMesh->GetStaticMaterials().Num(), ResolveStaticAdditionalDraws(Context, InstanceRenderers, Renderer, RendererStaticMesh), Materials);
+			const TArray<UMaterialInterface*> Materials = ResolveStaticMeshMaterials(Context, Renderer, RendererStaticMesh);
 			ConfigurePreviewStaticComponent(
 				Context,
 				ComponentTemplate,
@@ -503,6 +502,7 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 				Renderer,
 				true,
 				PrimaryRenderer);
+			ApplyAdditionalDraws(Context, *ComponentTemplate, ResolveStaticAdditionalDraws(Context, InstanceRenderers, Renderer, RendererStaticMesh), AvatarName + TEXT("/") + Renderer->RendererPath);
 			if (Renderer->bHasPrefabAttachmentTransform)
 			{
 				PendingRendererAttachments.Add(

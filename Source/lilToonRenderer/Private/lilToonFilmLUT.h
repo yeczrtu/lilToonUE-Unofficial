@@ -5,8 +5,7 @@
 
 class FViewInfo;
 
-// The film LUT, bound under the names
-// lilToonTonemapCompensation.ush declares for them.
+// The film LUT, bound under the names lilToonLookLUT.usf declares for it.
 BEGIN_SHADER_PARAMETER_STRUCT(FlilToonFilmLUTParameters, )
 	SHADER_PARAMETER_RDG_TEXTURE(Texture3D, TonemapCompFilmLUT)
 	SHADER_PARAMETER_SAMPLER(SamplerState, TonemapCompFilmLUTSampler)

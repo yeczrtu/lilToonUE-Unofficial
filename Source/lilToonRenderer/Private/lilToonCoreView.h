@@ -59,8 +59,13 @@ BEGIN_GLOBAL_SHADER_PARAMETER_STRUCT(FlilToonCoreViewParameters, )
 	SHADER_PARAMETER_RDG_TEXTURE(Texture3D, FogVolume)
 	// Tone. LookScaleBias: UVW scale and bias, intensity limit, film curve input to scene color.
 	SHADER_PARAMETER(FVector4f, LookScaleBias)
-	SHADER_PARAMETER(FVector4f, FakeShadowReference)
 	SHADER_PARAMETER_RDG_TEXTURE(Texture3D, LookLUT)
+	SHADER_PARAMETER_RDG_TEXTURE(Texture3D, FilmLUT)
+	SHADER_PARAMETER_RDG_TEXTURE(Texture3D, FilmInverseLUT)
+	SHADER_PARAMETER(float, FilmLUTSize)
+	// The scene color a fake shadow falls on, copied from the pixel FakeShadowOrigin on.
+	SHADER_PARAMETER(FIntPoint, FakeShadowOrigin)
+	SHADER_PARAMETER_RDG_TEXTURE(Texture2D, FakeShadowScene)
 END_GLOBAL_SHADER_PARAMETER_STRUCT()
 
 namespace lilToon::Core
@@ -74,12 +79,22 @@ struct FLocalLights
 };
 
 /** Receivers: the bounds of the lilToon meshes in the view. Local lights that reach none are left out. */
-TRDGUniformBufferRef<FlilToonCoreViewParameters> CreateViewUniformBuffer(
+FlilToonCoreViewParameters* CreateViewParameters(
 	FRDGBuilder& GraphBuilder, const FViewInfo& View, TConstArrayView<FBoxSphereBounds> Receivers, FLocalLights& OutLocalLights);
 
 /** Bound where a pass runs lilToon's vertex shader before the lights are known. */
 TRDGUniformBufferRef<FlilToonCoreViewParameters> CreateEmptyViewUniformBuffer(FRDGBuilder& GraphBuilder);
 
-/** lilToonCoreLook.cpp: authored display color to the film curve input that shows its look at the view's exposure. */
-FRDGTextureRef GetLookLUT(FRDGBuilder& GraphBuilder, const FViewInfo& View, FVector4f& OutScaleBias);
+/** Tables of the toon look at the view's film curve and exposure (lilToonCoreLook.cpp). */
+struct FLook
+{
+	/** Authored display color to the film curve input that shows its look. */
+	FRDGTextureRef Input = nullptr;
+	/** Film curve input to the display color it shows, and back. */
+	FRDGTextureRef Film = nullptr;
+	FRDGTextureRef Inverse = nullptr;
+	/** UVW scale and bias of Input and Inverse, intensity limit, film curve input to scene color. */
+	FVector4f ScaleBias = FVector4f(ForceInitToZero);
+};
+FLook GetLook(FRDGBuilder& GraphBuilder, const FViewInfo& View);
 }

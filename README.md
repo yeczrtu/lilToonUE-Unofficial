@@ -6,82 +6,82 @@ Unity 向けトゥーンシェーダー [lilToon](https://github.com/lilxyzw/lil
 
 [![Unreal Engine 5.8 | 5.9](https://img.shields.io/badge/Unreal%20Engine-5.8%20%7C%205.9-313131?logo=unrealengine&logoColor=white)](#動作環境)
 [![lilToon 2.3.4](https://img.shields.io/badge/lilToon-2.3.4-EC6A9B)](https://github.com/lilxyzw/lilToon)
-[![Version 1.0.1](https://img.shields.io/badge/version-1.0.1-blue)](https://github.com/yeczrtu/lilToonUE-Unofficial/releases)
+[![Version 2.0.0-preview](https://img.shields.io/badge/version-2.0.0--preview-blue)](https://github.com/yeczrtu/lilToonUE-Unofficial/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [**ドキュメント**](https://liltoonue-docs.pages.dev/) · [**ダウンロード**](https://github.com/yeczrtu/lilToonUE-Unofficial/releases) · [**不具合報告**](https://github.com/yeczrtu/lilToonUE-Unofficial/issues) · [**English**](README.en.md)
 
 </div>
 
-lilToon 2.3.4（Unity 2022.3）のシェーダー表現を、専用レンダラーで Unreal Engine 5 上に再現します。
+lilToon 2.3.4（Unity 2022.3）のキャラクター向けの基本機能だけを、できるだけ軽く Unreal Engine 5 で描きます。
 
 > [!IMPORTANT]
 > - lilToon の作者（lilxyzw 氏）とは無関係の非公式プロジェクトです。本家へ問い合わせないでください。
-> - バージョン間の互換性や移行処理はありません。更新時は元データから再インポートしてください。
+> - 1.x のアセットとは互換性がありません。更新時は元データから再インポートしてください。
 > - インポートするモデルやアセットの利用可否は、各データの利用規約に従ってください。
 
-## 主な機能
+## 仕組み
 
-- **専用レンダラー** — 影、リムライト、MatCap、輪郭線、ファー、宝石、屈折などを再現（Built-in / URP / HDRP 切替対応）。
-- **UE5 との統合** — TAA / TSR、モーションブラー、Lumen、シャドウマップ（CSM / VSM）、レイトレース影、MegaLights に対応。Static Mesh / Nanite / モバイル向けには UE 標準マテリアルへフォールバック。
-- **専用ポストプロセス・トーンマッパー** — `lilToon Post Process Volume`（基準照度調整、カラーグレーディング、パラ、グロー、ライトラップ、ディフュージョン、ボケ、AO / キャビティ）とシーン全体の SDR トーンマッパー（Win64）。
-- **`.unitypackage` / `.pmx` の直接インポート** — Unity なしでメッシュ・テクスチャ・マテリアル・Prefab・Scene・アニメーション・揺れ物などを変換。他トゥーンシェーダーからの近似変換や専用マテリアルエディター（日 / 英）も同梱。
+キャラクターは標準の Skeletal Mesh / Static Mesh コンポーネントのままです。UE には「黒い Unlit のメッシュ」として深度・速度・影を描かせ、その上からプラグインが色だけを 1 パスで塗ります。専用の全画面バッファは使いません。Lumen・SSR・被写界深度・モーションブラー・TSR からは、最初から普通のメッシュとして見えます。
+
+## 描けるもの
+
+- メインカラー（色調補正・グラデーション）、1〜3 影、影の色テクスチャとマスク
+- 輪郭線（幅マスク・ベクター・頂点カラー）、リムライト、MatCap、発光、ノーマルマップ（いずれも 1 枚目）
+- 不透明・カットアウト・半透明、アルファマスク
+- FakeShadow（前髪の影）と、ステンシルによる髪越しの目
+- UE のディレクショナルライト（CSM / VSM の影を受ける）、ポイント・スポット・レクトライト（ビューごとに最大 8 個。影は VSM のみ）、Sky Light、Lumen GI、フォグ
+- シーンの露出への追従と、UE のトーンマッパーで色がくすまないようにする補正
+
+## 描かないもの
+
+2nd / 3rd レイヤー、2 枚目のノーマル・MatCap・発光、反射・スペキュラ、逆光ライト、リムシェード、ファー、宝石、屈折、AudioLink、ラメ、ディゾルブ、視差、ID マスク、UDIM Discard、テッセレーション、距離フェード。使っているマテリアルは、その効果を除いて取り込み、Import Report に一覧を残します。
 
 ## 動作環境
 
-- **Unreal Engine**: 5.8 / 5.9（5.8.2〜5.8.4、5.9.0 で確認）
-- **OS**: Windows 64-bit（Android arm64 / Vulkan は実験対応）
-- **描画 API**: DirectX 12（SM6）または DirectX 11（SM5）。レイトレース影・AO は DX12 + ハードウェア RT が必要
+- **Unreal Engine**: 5.8 / 5.9
+- **OS / 描画 API**: Windows 64-bit、DirectX 12（SM6）
 - **ソースからビルドする場合**: Visual Studio 2022 C++ ツールチェーン
 
 ## インストール
 
-### ビルド済みパッケージ（UE 5.8 / 5.9、Win64）
-
-1. [Releases](https://github.com/yeczrtu/lilToonUE-Unofficial/releases) から、使う UE のバージョンに合った ZIP（`-UE5.8-Win64.zip` または `-UE5.9-Win64.zip`）をダウンロードします。
-2. `<プロジェクト>\Plugins\lilToonUE\lilToonUE.uplugin` となるように展開します。
-3. エディターを起動し、**Edit > Plugins** で有効になっていることを確認します。
-
-### ソースからビルド（UE 5.8 / 5.9）
-
 ```powershell
 cd <プロジェクト>\Plugins
-git clone https://github.com/yeczrtu/lilToonUE-Unofficial.git lilToonUE
+git clone -b Overhaul https://github.com/yeczrtu/lilToonUE-Unofficial.git lilToonUE
 ```
 
 C++ プロジェクトでは `<プロジェクト名>Editor` をビルドし、Blueprint プロジェクトでは起動時の確認で **はい** を選びます。
 
-## クイックスタート
+## 使い方
 
-### マテリアルを設定する
+### `.unitypackage` を取り込む
 
-1. Content Browser で **lilToon > lilToon Material Instance** を作成します。
-2. **lilToon Skeletal Mesh Actor**（または `lilToonSkeletalMeshComponent` / `lilToonStaticMeshComponent`）のスロットへ割り当てます。
-3. レベルに Directional Light を置いて確認します。
+Content Browser へファイルをドラッグ＆ドロップすると、メッシュ・テクスチャ・マテリアル・Prefab ごとの Blueprint を生成します。`BP_<Prefab名>` をレベルに配置して確認してください。初期ポーズとブレンドシェイプは、Blueprint に割り当てた Animation Blueprint が再現します。
 
-> [!WARNING]
-> スロットには `lilToon Material Instance` 自体を割り当ててください。子 Material Instance や Dynamic Material Instance を割り当てると UE 標準マテリアルで描画されます。Actor ごとに上書きするには **Create Dynamic Material Override** を使います。
+取り込みの対象はキャラクターだけです。アニメーション、Animator、揺れ物、パーティクル、シーン、lilToon 以外のシェーダーの機能は変換しません（lilToon 以外のマテリアルは基本の色とテクスチャだけになります）。
 
-### `.unitypackage` / `.pmx` を取り込む
+マテリアルが参照するシェーダーがパッケージにないときは、**Project Settings > Plugins > lilToon Import** で Unity プロジェクトのフォルダーを指定してください。
 
-Content Browser へファイルをドラッグ＆ドロップするとアセットを生成します。生成された `BP_<Prefab名>` をレベルに配置して確認してください。
+### マテリアルを調整する
+
+生成されるのは普通の Material Instance です（親は `M_lilToon`）。値はそのまま編集でき、子の Material Instance、Dynamic Material Instance、Sequencer からも動かせます。機能のオン・オフは `Use…` のスイッチで、オフの機能はシェーダーに含まれません。
+
+### 見え方を調整する
+
+**Project Settings > Plugins > lilToon** に、白の明るさ、コントラスト、彩度、露出への追従、基準の照度（既定は 3.14 lux。物理単位の明るさで照らすシーンでは上げてください）があります。
 
 ## 既知の制限
 
-- UE 5.8 / 5.9 以外のバージョンでは動作しません。
-- 本家 lilToon との完全一致は保証しません（半透明、屈折、宝石、ファー、AudioLink、複雑な輪郭線などは比較継続中）。
-- TAA / TSR・モーションブラー対応は、Scene Integrated の Opaque / Cutout のみです。
-- Lumen Scene への遮蔽物・反射光源登録、デカール統合には対応していません。
-- SingleLayerWater には対応していません。
-- Android は実験対応です（Vulkan Mobile は UE 標準マテリアル描画、レイトレース影・ファー・テッセレーション・トーンマッパー切替は非対応、UE 5.9 は未確認）。
-
-## ドキュメント
-
-- **使い方・設定ガイド**: [ドキュメントサイト](https://liltoonue-docs.pages.dev/)
+- MSAA とモバイル、DirectX 11 では描きません（黒いままになります）。
+- 半透明はシーンの明るさのまま混ざるので、Unity とは濃さが少し変わります。
+- 輪郭線と、ステンシルで抜く髪は、Lumen や SSR が読む深度に入りません。
+- MatCap とリムライトは、主光源にだけ反応します。
+- ハードウェアレイトレースの反射には、メインカラーだけの簡易表示で映ります。
+- Unity で最後のサブメッシュに重ねる追加マテリアルは、1 枚目だけを Overlay Material として描きます。
 
 ## 不具合の報告
 
-[GitHub Issues](https://github.com/yeczrtu/lilToonUE-Unofficial/issues) へ報告してください（本家 lilToon へは報告しないでください）。UE とプラグインのバージョン、描画 API、Render Path / Composite Mode、再現手順を添えてください。
+[GitHub Issues](https://github.com/yeczrtu/lilToonUE-Unofficial/issues) へ報告してください（本家 lilToon へは報告しないでください）。UE とプラグインのバージョン、影の方式（CSM / VSM）、再現手順を添えてください。
 
 > [!CAUTION]
 > 有償のモデルやアセットなど、再配布できないデータは添付しないでください。

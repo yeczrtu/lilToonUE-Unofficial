@@ -31,8 +31,6 @@ bool HasUnitylilToonPropertySet(
 	TFunctionRef<bool(const TCHAR*)> HasFloat,
 	TFunctionRef<bool(const TCHAR*)> HasColor,
 	TFunctionRef<bool(const TCHAR*)> HasTexture);
-int32 GetUnityDefaultRenderQueueForBlendMode(ElilToonBlendMode BlendMode);
-
 bool HasUnityMaterialTextureRefNoMark(const FUnityMaterialData& Material, const FString& Key);
 
 UTexture2D* FindImportedTextureByGuid(const FlilToonUnityPackageImportContext& Context, const FString& Guid);

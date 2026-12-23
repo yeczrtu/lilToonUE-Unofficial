@@ -6,82 +6,82 @@ An unofficial Unreal Engine 5 plugin that reproduces [lilToon](https://github.co
 
 [![Unreal Engine 5.8 | 5.9](https://img.shields.io/badge/Unreal%20Engine-5.8%20%7C%205.9-313131?logo=unrealengine&logoColor=white)](#requirements)
 [![lilToon 2.3.4](https://img.shields.io/badge/lilToon-2.3.4-EC6A9B)](https://github.com/lilxyzw/lilToon)
-[![Version 1.0.1](https://img.shields.io/badge/version-1.0.1-blue)](https://github.com/yeczrtu/lilToonUE-Unofficial/releases)
+[![Version 2.0.0-preview](https://img.shields.io/badge/version-2.0.0--preview-blue)](https://github.com/yeczrtu/lilToonUE-Unofficial/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [**Documentation (Japanese)**](https://liltoonue-docs.pages.dev/) · [**Download**](https://github.com/yeczrtu/lilToonUE-Unofficial/releases) · [**Report an issue**](https://github.com/yeczrtu/lilToonUE-Unofficial/issues) · [**日本語**](README.md)
 
 </div>
 
-Reproduces lilToon 2.3.4 (Unity 2022.3) shading in Unreal Engine 5 using a dedicated renderer.
+Draws the core character features of lilToon 2.3.4 (Unity 2022.3) in Unreal Engine 5, as cheaply as possible.
 
 > [!IMPORTANT]
-> - This is an unofficial project with no affiliation to lilToon's author (lilxyzw). Do not contact the lilToon project about it.
-> - There is no compatibility or migration between versions. Reimport from your source data after updating.
-> - Whether imported models or assets may be used in UE depends on each asset's terms of use.
+> - This is an unofficial project, unrelated to lilToon's author (lilxyzw). Do not send questions about it upstream.
+> - Assets of 1.x are not compatible. Re-import from the original data when you update.
+> - Follow the terms of the models and assets you import.
 
-## Features
+## How it works
 
-- **Dedicated renderer** — Reproduces shadows, rim light, MatCap, outlines, fur, gem, refraction and more (Built-in / URP / HDRP profiles).
-- **UE5 integration** — Supports TAA / TSR, motion blur, Lumen, shadow maps (CSM / VSM), ray-traced shadows and MegaLights. Falls back to UE standard materials for Static Mesh, Nanite and mobile.
-- **Post process & tonemapper** — Includes `lilToon Post Process Volume` (reference illuminance offset, color grading, para, glow, light wrap, diffusion, bokeh, AO / cavity) and a scene-wide SDR tonemapper (Win64).
-- **Direct `.unitypackage` / `.pmx` import** — Converts meshes, textures, materials, prefabs, scenes, animations and secondary motion without Unity, plus conversion from other toon shaders and a dedicated material editor (JA / EN).
+Characters stay on the standard Skeletal Mesh and Static Mesh components. UE draws them as black Unlit meshes, with its own depth, velocity and shadow passes, and the plugin then paints only their colors in one pass. There are no full-screen buffers of its own. Lumen, SSR, depth of field, motion blur and TSR see ordinary meshes from the start.
+
+## What it draws
+
+- Main color (color correction, gradation), shadows 1 to 3, shadow color textures and masks
+- Outline (width mask, vector map, vertex colors), rim light, MatCap, emission and normal map (the first of each)
+- Opaque, cutout and transparent materials, alpha mask
+- FakeShadow (the shadow of the fringe) and stencil, for eyes that show through hair
+- UE's directional light (receiving CSM or VSM shadows), point, spot and rect lights (up to 8 per view, shadows with VSM only), sky light, Lumen GI and fog
+- It follows the exposure of the scene, and compensates UE's tonemapper so that colors do not turn dull
+
+## What it does not draw
+
+2nd and 3rd layers, the second normal map, MatCap and emission, reflection and specular, backlight, rim shade, fur, gem, refraction, AudioLink, glitter, dissolve, parallax, ID mask, UDIM discard, tessellation and distance fade. A material that uses them is imported without the effect, and the Import Report lists what was left out.
 
 ## Requirements
 
-- **Unreal Engine**: 5.8 / 5.9 (tested on 5.8.2–5.8.4 and 5.9.0)
-- **OS**: Windows 64-bit (Android arm64 / Vulkan is experimental)
-- **Graphics API**: DirectX 12 (SM6) or DirectX 11 (SM5). Ray-traced shadows and AO require DX12 + hardware ray tracing
-- **Building from source**: Visual Studio 2022 C++ toolchain
+- **Unreal Engine**: 5.8 / 5.9
+- **OS / graphics API**: Windows 64-bit, DirectX 12 (SM6)
+- **To build from source**: the Visual Studio 2022 C++ toolchain
 
 ## Installation
 
-### Prebuilt package (UE 5.8 / 5.9, Win64)
-
-1. Download the ZIP for your UE version (`-UE5.8-Win64.zip` or `-UE5.9-Win64.zip`) from [Releases](https://github.com/yeczrtu/lilToonUE-Unofficial/releases).
-2. Extract it to `<Project>\Plugins\lilToonUE\lilToonUE.uplugin`.
-3. Launch the editor and verify it is enabled under **Edit > Plugins**.
-
-### Building from source (UE 5.8 / 5.9)
-
 ```powershell
 cd <Project>\Plugins
-git clone https://github.com/yeczrtu/lilToonUE-Unofficial.git lilToonUE
+git clone -b Overhaul https://github.com/yeczrtu/lilToonUE-Unofficial.git lilToonUE
 ```
 
-Build `<ProjectName>Editor` for C++ projects, or select **Yes** when prompted at startup for Blueprint projects.
+Build `<ProjectName>Editor` in a C++ project, or choose **Yes** in the prompt at startup in a Blueprint project.
 
-## Quick start
+## Usage
 
-### Setting up materials
+### Import a `.unitypackage`
 
-1. Create a **lilToon > lilToon Material Instance** in the Content Browser.
-2. Assign it to a **lilToon Skeletal Mesh Actor** (or `lilToonSkeletalMeshComponent` / `lilToonStaticMeshComponent`).
-3. Add a Directional Light to the level to preview.
+Drop the file on the Content Browser. It creates meshes, textures, materials and a Blueprint for each prefab. Place `BP_<prefab name>` in a level to check the result. The Animation Blueprint assigned in it reproduces the prefab's pose and blend shapes.
 
-> [!WARNING]
-> Assign the `lilToon Material Instance` itself to each slot. Assigning a child Material Instance or Dynamic Material Instance falls back to UE standard materials. Use **Create Dynamic Material Override** for per-Actor changes.
+Only characters are imported. Animations, Animators, physics bones, particles, scenes and the features of shaders other than lilToon are not converted; a material of another shader keeps its base color and texture.
 
-### Importing `.unitypackage` / `.pmx`
+When a package does not contain the shader a material uses, set the folder of the Unity project in **Project Settings > Plugins > lilToon Import**.
 
-Drag and drop a file into the Content Browser to generate assets, then place the generated `BP_<PrefabName>` in a level.
+### Adjust materials
+
+Imported materials are ordinary Material Instances of `M_lilToon`. Edit the values directly, or drive them from child instances, Dynamic Material Instances and Sequencer. The `Use...` switches turn features on and off; a feature that is off is not part of the shader.
+
+### Adjust the look
+
+**Project Settings > Plugins > lilToon** has the level of white, contrast, saturation, how much characters follow the exposure, and the reference illuminance (3.14 lux by default; raise it in scenes lit in physical units).
 
 ## Known limitations
 
-- UE 5.8 and 5.9 only; other versions are not supported.
-- An exact match with upstream lilToon is not guaranteed (comparison is ongoing for transparency, refraction, gem, fur, AudioLink and complex outlines).
-- TAA / TSR and motion blur support only Opaque / Cutout surfaces in Scene Integrated.
-- Lumen Scene registration (occluders / bounce light) and decals are not supported.
-- SingleLayerWater is not supported.
-- Android is experimental (Vulkan Mobile uses UE standard materials; ray-traced shadows, fur, tessellation and tonemapper selection are unavailable; UE 5.9 is untested).
-
-## Documentation
-
-- **Guides & settings**: [Documentation site](https://liltoonue-docs.pages.dev/) (Japanese)
+- MSAA, mobile and DirectX 11 are not supported: characters stay black.
+- Transparent surfaces blend in the scene's brightness, so their strength differs slightly from Unity.
+- Outlines, and hair tested against stencil, are not in the depth that Lumen and SSR read.
+- MatCap and rim light respond to the main light only.
+- Hardware ray traced reflections show characters in their main color only.
+- Of the extra materials that Unity draws over the last submesh, only the first is drawn, as an overlay material.
 
 ## Reporting issues
 
-Report bugs and requests on [GitHub Issues](https://github.com/yeczrtu/lilToonUE-Unofficial/issues) (not to the lilToon project). Include UE and plugin versions, graphics API, Render Path / Composite Mode and reproduction steps.
+Report bugs and requests on [GitHub Issues](https://github.com/yeczrtu/lilToonUE-Unofficial/issues) (not to the lilToon project). Include UE and plugin versions, the shadow map method (CSM / VSM) and reproduction steps.
 
 > [!CAUTION]
 > Do not attach data that may not be redistributed, such as paid models or assets.

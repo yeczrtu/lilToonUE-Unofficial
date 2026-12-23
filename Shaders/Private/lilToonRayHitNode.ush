@@ -1,0 +1,4 @@
+// Body of the host material's "Ray Hit" node: the main color in the light a white surface would reflect. Only ray
+// tracing shaders evaluate it, for reflections and global illumination that see the character.
+float3 lilRayHit = MainTex.SampleLevel(MainTexSampler, LilTransformUV(UV, MainTexST), 2.0f).rgb * BaseColor.rgb *
+	(ResolvedView.DirectionalLightColor.rgb * 0.7f + ResolvedView.SkyLightColor.rgb * 0.3f);

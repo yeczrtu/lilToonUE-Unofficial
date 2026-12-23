@@ -468,54 +468,6 @@ void GatherTextureUsage(const FlilToonUnityPackageImportContext& Context, TMap<F
 	}
 }
 
-bool ResolveUnityTextureSRGB(
-	const FlilToonUnityPackageImportContext& Context,
-	const FUnityMaterialData& Material,
-	const FString& Key,
-	bool& bOutSRGB)
-{
-	const FUnityTexEnvLite* TexEnv = Material.Textures.Find(Key);
-	if (!TexEnv || !TexEnv->Texture.IsValid())
-	{
-		return false;
-	}
-
-	// The imported texture samples in the color space Unity's importer gives it (including the
-	// formats Unity always samples linearly).
-	if (const UTexture2D* Texture = Context.TexturesByGuid.FindRef(TexEnv->Texture.Guid))
-	{
-		bOutSRGB = Texture->SRGB;
-		return true;
-	}
-
-	FUnityPackageFileEntry* const* SourceEntry = Context.EntriesByGuid.Find(TexEnv->Texture.Guid);
-	if (!SourceEntry || !*SourceEntry)
-	{
-		return false;
-	}
-	bOutSRGB = lilToon::UnityTextureImport::ResolveTextureRules(
-		lilToon::UnityTextureImport::ParseImporterSettings((*SourceEntry)->MetaText)).bSRGB;
-	return true;
-}
-
-bool GetUnityTextureNormalDecoding(
-	const FlilToonUnityPackageImportContext& Context,
-	const FString& TextureGuid,
-	bool& bOutNormalMap,
-	bool& bOutUnityFlipGreenChannel)
-{
-	FUnityPackageFileEntry* const* SourceEntry = Context.EntriesByGuid.Find(TextureGuid);
-	if (!SourceEntry || !*SourceEntry)
-	{
-		return false;
-	}
-	const lilToon::UnityTextureImport::FTextureRules Rules = lilToon::UnityTextureImport::ResolveTextureRules(
-		lilToon::UnityTextureImport::ParseImporterSettings((*SourceEntry)->MetaText));
-	bOutNormalMap = Rules.bNormalMap;
-	bOutUnityFlipGreenChannel = Rules.bUnityFlipGreenChannel;
-	return true;
-}
-
 FString GetTextureSourceFormatName(ETextureSourceFormat Format)
 {
 	switch (Format)

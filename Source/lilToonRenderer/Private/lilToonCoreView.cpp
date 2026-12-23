@@ -96,7 +96,7 @@ void SetFog(const FViewInfo& View, FlilToonFogParameters& Fog)
 	Fog.VolumetricFogPhaseG = View.VolumetricFogPhaseG;
 }
 
-void SetEnvironment(FRDGBuilder& GraphBuilder, const FViewInfo& View, FlilToonCoreViewParameters& Out)
+void SetEnvironment(const FViewInfo& View, FlilToonCoreViewParameters& Out)
 {
 	Out.VolumeTranslatedWorldToClip = FMatrix44f::Identity;
 	const FEngineShowFlags& Show = View.Family->EngineShowFlags;
@@ -128,7 +128,7 @@ void SetEnvironment(FRDGBuilder& GraphBuilder, const FViewInfo& View, FlilToonCo
 	Out.VolumeUVScaleAndMax = FVector4f(Volume.ScreenToResourceUV.X, Volume.ScreenToResourceUV.Y, Volume.ScreenToResourceMaxUV.X, Volume.ScreenToResourceMaxUV.Y);
 }
 
-void SetFogVolume(FRDGBuilder& GraphBuilder, const FViewInfo& View, FlilToonCoreViewParameters& Out)
+void SetFogVolume(const FViewInfo& View, FlilToonCoreViewParameters& Out)
 {
 	SetFog(View, Out.Shared.Fog);
 	Out.Shared.FogISR = Out.Shared.Fog;
@@ -149,7 +149,7 @@ void SetFogVolume(FRDGBuilder& GraphBuilder, const FViewInfo& View, FlilToonCore
 	}
 }
 
-void SetMainLight(FRDGBuilder& GraphBuilder, const FViewInfo& View, const FScene& Scene, const float InvReference, FlilToonCoreViewParameters& Out)
+void SetMainLight(const FViewInfo& View, const FScene& Scene, const float InvReference, FlilToonCoreViewParameters& Out)
 {
 	const FLightSceneProxy* Light = View.Family->EngineShowFlags.Lighting ? FindMainLight(View, Scene) : nullptr;
 	if (!Light)
@@ -295,6 +295,9 @@ FlilToonCoreViewParameters* AllocateParameters(FRDGBuilder& GraphBuilder)
 	Parameters->Volume1 = SystemTextures.VolumetricBlack;
 	Parameters->FogVolume = SystemTextures.VolumetricBlack;
 	Parameters->LookLUT = SystemTextures.VolumetricBlack;
+	Parameters->FilmLUT = SystemTextures.VolumetricBlack;
+	Parameters->FilmInverseLUT = SystemTextures.VolumetricBlack;
+	Parameters->FakeShadowScene = SystemTextures.Black;
 	Parameters->VirtualShadowMapId = INDEX_NONE;
 	return Parameters;
 }
@@ -305,20 +308,23 @@ TRDGUniformBufferRef<FlilToonCoreViewParameters> CreateEmptyViewUniformBuffer(FR
 	return GraphBuilder.CreateUniformBuffer(AllocateParameters(GraphBuilder));
 }
 
-TRDGUniformBufferRef<FlilToonCoreViewParameters> CreateViewUniformBuffer(
+FlilToonCoreViewParameters* CreateViewParameters(
 	FRDGBuilder& GraphBuilder, const FViewInfo& View, TConstArrayView<FBoxSphereBounds> Receivers, FLocalLights& OutLocalLights)
 {
 	const FScene& Scene = *View.Family->Scene->GetRenderScene();
 	FlilToonCoreViewParameters* Parameters = AllocateParameters(GraphBuilder);
 	Parameters->InvReferenceIlluminance = 1.0f / FMath::Max(CVarReferenceIlluminance.GetValueOnRenderThread(), 1.0e-4f);
 	Parameters->ResetHistory = View.bCameraCut || View.bPrevTransformsReset || !View.State ? 1u : 0u;
-	SetMainLight(GraphBuilder, View, Scene, Parameters->InvReferenceIlluminance, *Parameters);
+	SetMainLight(View, Scene, Parameters->InvReferenceIlluminance, *Parameters);
 	SetLocalLights(View, Scene, Receivers, Parameters->InvReferenceIlluminance, *Parameters, OutLocalLights);
-	SetEnvironment(GraphBuilder, View, *Parameters);
-	SetFogVolume(GraphBuilder, View, *Parameters);
-	// A lit skin tone: what a fake shadow usually falls on.
-	Parameters->FakeShadowReference = FVector4f(0.85f, 0.68f, 0.58f, 0.0f);
-	Parameters->LookLUT = GetLookLUT(GraphBuilder, View, Parameters->LookScaleBias);
-	return GraphBuilder.CreateUniformBuffer(Parameters);
+	SetEnvironment(View, *Parameters);
+	SetFogVolume(View, *Parameters);
+	const FLook Look = GetLook(GraphBuilder, View);
+	Parameters->LookLUT = Look.Input;
+	Parameters->LookScaleBias = Look.ScaleBias;
+	Parameters->FilmLUT = Look.Film;
+	Parameters->FilmInverseLUT = Look.Inverse;
+	Parameters->FilmLUTSize = Look.Film->Desc.Depth;
+	return Parameters;
 }
 }

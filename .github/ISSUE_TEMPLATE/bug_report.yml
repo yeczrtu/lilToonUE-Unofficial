@@ -35,35 +35,13 @@ body:
     validations:
       required: true
   - type: dropdown
-    id: graphics-api
+    id: shadow-method
     attributes:
-      label: 描画 API / Graphics API
+      label: 影の方式 / Shadow map method
+      description: Project Settings > Engine > Rendering > Shadow Map Method
       options:
-        - DirectX 12 (SM6)
-        - DirectX 11 (SM5)
-        - Vulkan (Android)
-        - その他 / Other
-    validations:
-      required: true
-  - type: dropdown
-    id: render-path
-    attributes:
-      label: Render Path
-      description: "`lilToonSkeletalMeshComponent` の Render Path / Render Path on `lilToonSkeletalMeshComponent`"
-      options:
-        - Dedicated Reference Color
-        - UE Standard Fallback
-        - わからない / Not sure
-    validations:
-      required: true
-  - type: dropdown
-    id: composite-mode
-    attributes:
-      label: Composite Mode
-      description: Project Settings > Plugins > lilToon Renderer > Composite Mode
-      options:
-        - Scene Integrated
-        - Reference Color
+        - Virtual Shadow Maps
+        - Shadow Maps (CSM)
         - わからない / Not sure
     validations:
       required: true
