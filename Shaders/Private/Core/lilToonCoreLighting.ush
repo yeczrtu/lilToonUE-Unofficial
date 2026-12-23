@@ -1,0 +1,295 @@
+// The scene as a lilToon surface sees it: main light, engine shadow maps, local lights, environment, fog and
+// the conversion of a toon color to scene color. Included before the material, whose nodes call these.
+#ifndef LILTOON_CORE_LIGHTING_INCLUDED
+#define LILTOON_CORE_LIGHTING_INCLUDED
+
+#include "/Engine/Private/VirtualShadowMaps/VirtualShadowMapProjectionCommon.ush"
+
+struct FLilLight
+{
+	float3 TranslatedWorldPosition;
+	float ViewDepth;
+	float3 VertexNormal;
+	// Main light and environment as one direction, not normalized (lilGetLightDirection).
+	float3 RawDirection;
+	// In lilToon's units: 1 is a white surface under the reference illuminance.
+	float3 MainColor;
+	float3 DirectSH;
+	float3 IndirectSH;
+};
+static FLilLight GLilLight;
+
+struct FLilSurface
+{
+	float3 Color;
+	float3 Normal;
+	float Alpha;
+	float Cutoff;
+};
+static FLilSurface GLilSurface;
+
+struct FLilOutline
+{
+	float3 Direction;
+	float Width;
+	float FixWidth;
+	float ZBias;
+	bool bDeleteEmpty;
+};
+static FLilOutline GLilOutline;
+
+// Bit per entry of the view's local lights that reaches the primitive.
+uint lilDrawLocalLightMask;
+
+// ---------------------------------------------------------------------------
+// Shadows of the main light, from the maps the engine rendered.
+// ---------------------------------------------------------------------------
+
+float3 LilVirtualShadowPosition(float3 TranslatedWorldPosition)
+{
+	// The lookup takes positions in the primary view's translated world.
+	return TranslatedWorldPosition + DFFastLocalSubtractDemote(ResolvedView.PreViewTranslation, PrimaryView.PreViewTranslation);
+}
+
+#if PIXELSHADER
+float LilCascadeShadow(float3 Normal)
+{
+	uint Cascade = 0u;
+	UNROLL
+	for (uint Index = 0u; Index < 3u; ++Index)
+	{
+		Cascade += GLilLight.ViewDepth > lilToonCore.CascadeEnds[Index] ? 1u : 0u;
+	}
+	if (Cascade >= lilToonCore.CascadeCount) return 1.0f;
+	// x: world size of a texel, y: atlas depth per cm.
+	const float4 Scale = lilToonCore.CascadeScales[Cascade];
+	const float NoL = saturate(dot(Normal, lilToonCore.MainLightDirection.xyz));
+	const float3 Position = GLilLight.TranslatedWorldPosition + Normal * (Scale.x * (1.5f - NoL));
+	const float3 Face = mul(float4(Position, 1.0f), lilToonCore.CascadeMatrices[Cascade]).xyz;
+	if (any(abs(Face.xy) > 1.0f)) return 1.0f;
+	const float4 Tile = lilToonCore.CascadeTiles[Cascade];
+	const float2 UV = (Face.xy * float2(0.5f, -0.5f) + 0.5f) * Tile.xy + Tile.zw;
+	const float Depth = Face.z - Scale.x * Scale.y * lilToonCore.CascadeBias;
+	const float2 Texel = lilToonCore.CascadeAtlasInvSize * 0.75f;
+	return 0.25f * (
+		lilToonCore.CascadeAtlas.SampleCmpLevelZero(lilToonCore.CascadeSampler, UV + Texel * float2(-0.5f, -1.0f), Depth) +
+		lilToonCore.CascadeAtlas.SampleCmpLevelZero(lilToonCore.CascadeSampler, UV + Texel * float2(1.0f, -0.5f), Depth) +
+		lilToonCore.CascadeAtlas.SampleCmpLevelZero(lilToonCore.CascadeSampler, UV + Texel * float2(0.5f, 1.0f), Depth) +
+		lilToonCore.CascadeAtlas.SampleCmpLevelZero(lilToonCore.CascadeSampler, UV + Texel * float2(-1.0f, 0.5f), Depth));
+}
+
+// 1 lit, 0 shadowed.
+float LilMainShadow(float3 Normal)
+{
+	BRANCH
+	if (lilToonCore.ShadowSource == 2u)
+	{
+		const FVirtualShadowMapSampleResult Result = SampleVirtualShadowMapDirectional(
+			lilToonCore.VirtualShadowMapId, LilVirtualShadowPosition(GLilLight.TranslatedWorldPosition), 0.0f, Normal);
+		return Result.bValid ? Result.ShadowFactor : 1.0f;
+	}
+	BRANCH
+	if (lilToonCore.ShadowSource == 1u)
+	{
+		return LilCascadeShadow(Normal);
+	}
+	return 1.0f;
+}
+
+// ---------------------------------------------------------------------------
+// Local lights. The brightest one wins, as with lilToon's BlendOp Max.
+// ---------------------------------------------------------------------------
+
+float3 LilLocalLights(float3 Normal, float Border, float Blur, float LightMax, float Monochrome)
+{
+	float3 Result = 0.0f;
+	uint Mask = lilDrawLocalLightMask;
+	LOOP
+	while (Mask != 0u)
+	{
+		const uint Index = firstbitlow(Mask);
+		Mask &= Mask - 1u;
+		const float4 PositionAndInvRadius = lilToonCore.LocalPositionAndInvRadius[Index];
+		const float4 ColorAndFalloff = lilToonCore.LocalColorAndFalloff[Index];
+		const float4 DirectionAndConeScale = lilToonCore.LocalDirectionAndConeScale[Index];
+		const float4 Extra = lilToonCore.LocalExtra[Index];
+
+		const float3 ToLight = PositionAndInvRadius.xyz - GLilLight.TranslatedWorldPosition;
+		const float DistanceSquared = max(dot(ToLight, ToLight), 1.0e-4f);
+		const float3 L = ToLight * rsqrt(DistanceSquared);
+		const float Relative = DistanceSquared * Square(PositionAndInvRadius.w);
+		// Inverse square with the engine's window, or an authored exponent (w >= 0).
+		float Attenuation = ColorAndFalloff.w < 0.0f
+			? Square(saturate(1.0f - Relative * Relative)) / (DistanceSquared * 0.0001f + 0.0001f)
+			: pow(saturate(1.0f - Relative), ColorAndFalloff.w);
+		Attenuation *= Square(saturate((dot(DirectionAndConeScale.xyz, L) - Extra.x) * DirectionAndConeScale.w));
+		const float NoL = dot(Normal, L) * 0.5f + 0.5f;
+		Attenuation *= smoothstep(Border - Blur, Border + Blur, NoL);
+		BRANCH
+		if (Attenuation > 0.0f && Extra.y >= 0.0f)
+		{
+			const FVirtualShadowMapSampleResult Shadow = SampleVirtualShadowMapLocal(
+				(int)Extra.y, LilVirtualShadowPosition(GLilLight.TranslatedWorldPosition), 0.0f, Normal);
+			Attenuation *= Shadow.bValid ? Shadow.ShadowFactor : 1.0f;
+		}
+		const float3 Color = min(ColorAndFalloff.rgb * Attenuation, LightMax);
+		Result = max(Result, lerp(Color, dot(Color, 1.0f / 3.0f), Monochrome));
+	}
+	return Result;
+}
+#endif // PIXELSHADER
+
+// ---------------------------------------------------------------------------
+// Environment: second-order SH of the sky light, or of Lumen's lighting volume where the view has it.
+// Coefficients are irradiance / PI, as polynomials of a world direction.
+// ---------------------------------------------------------------------------
+
+struct FLilSH
+{
+	float4 R, G, B;
+	float4 R2, G2, B2;
+	float3 C;
+};
+
+float3 LilEvaluateSHEven(FLilSH SH, float3 N)
+{
+	const float4 Q = N.xyzz * N.yzzx;
+	return float3(SH.R.w, SH.G.w, SH.B.w) + float3(dot(SH.R2, Q), dot(SH.G2, Q), dot(SH.B2, Q)) + SH.C * (N.x * N.x - N.y * N.y);
+}
+
+float3 LilEvaluateSHOdd(FLilSH SH, float3 N)
+{
+	return float3(dot(SH.R.xyz, N), dot(SH.G.xyz, N), dot(SH.B.xyz, N));
+}
+
+float4 LilPackSH2(float4 Raw)
+{
+	// The engine's raw order is (L0, -Y, +Z, -X); matches its cosine convolution divided by PI.
+	return float4(float3(-Raw.w, -Raw.y, Raw.z) * (0.488603f * (2.0f / 3.0f)), Raw.x * 0.282095f);
+}
+
+bool LilSampleVolumeSH(float3 TranslatedWorldPosition, inout FLilSH SH)
+{
+	const float4 Clip = mul(float4(TranslatedWorldPosition, 1.0f), lilToonCore.VolumeTranslatedWorldToClip);
+	const float Slice = Clip.w * lilToonCore.VolumeGridZParams.x + lilToonCore.VolumeGridZParams.y;
+	if (Clip.w <= 0.0f || Slice <= 0.0f) return false;
+	const float2 Viewport = Clip.xy / Clip.w * float2(0.5f, -0.5f) + 0.5f;
+	const float Depth = log2(Slice) * lilToonCore.VolumeGridZParams.z * lilToonCore.VolumeGridZParams.w;
+	if (any(Viewport < 0.0f) || any(Viewport > 1.0f) || Depth < 0.0f || Depth >= 1.0f) return false;
+	const float3 UVW = float3(min(Viewport * lilToonCore.VolumeUVScaleAndMax.xy, lilToonCore.VolumeUVScaleAndMax.zw), Depth);
+	// L0 color, and one luminance set of L1 coefficients that takes the chromaticity of L0.
+	const float3 L0 = lilToonCore.Volume0.SampleLevel(lilToonCore.LinearClampSampler, UVW, 0).rgb;
+	const float3 L1 = lilToonCore.Volume1.SampleLevel(lilToonCore.LinearClampSampler, UVW, 0).rgb;
+	const float3 Share = L0 / (Luminance(L0) + 0.00001f);
+	SH = (FLilSH)0;
+	SH.R = LilPackSH2(float4(L0.r, L1 * Share.r));
+	SH.G = LilPackSH2(float4(L0.g, L1 * Share.g));
+	SH.B = LilPackSH2(float4(L0.b, L1 * Share.b));
+	return all(isfinite(L0)) && all(isfinite(L1));
+}
+
+FLilSH LilGetEnvironmentSH(float3 TranslatedWorldPosition, out bool bVolume)
+{
+	FLilSH SH = (FLilSH)0;
+	bVolume = false;
+	BRANCH
+	if (lilToonCore.VolumeEnabled != 0u)
+	{
+		bVolume = LilSampleVolumeSH(TranslatedWorldPosition, SH);
+	}
+	BRANCH
+	if (!bVolume && lilToonCore.SkyEnabled != 0u)
+	{
+		const float3 Color = max(View.SkyLightColor.rgb, 0.0f);
+		SH.R = View.SkyIrradianceEnvironmentMap[0] * Color.r;
+		SH.G = View.SkyIrradianceEnvironmentMap[1] * Color.g;
+		SH.B = View.SkyIrradianceEnvironmentMap[2] * Color.b;
+		SH.R2 = View.SkyIrradianceEnvironmentMap[3] * Color.r;
+		SH.G2 = View.SkyIrradianceEnvironmentMap[4] * Color.g;
+		SH.B2 = View.SkyIrradianceEnvironmentMap[5] * Color.b;
+		SH.C = View.SkyIrradianceEnvironmentMap[6].xyz * Color;
+	}
+	return SH;
+}
+
+// OpenLit's light direction and colors, which lilToon evaluates per vertex: the main light plus the dominant
+// direction of the environment, and the environment seen from that direction and from the opposite one.
+void LilEvaluateEnvironment(float3 TranslatedWorldPosition, out float3 RawDirection, out float3 DirectSH, out float3 IndirectSH)
+{
+	bool bVolume = false;
+	FLilSH SH = LilGetEnvironmentSH(TranslatedWorldPosition, bVolume);
+	const float Scale = PI * lilToonCore.InvReferenceIlluminance;
+	const float3 Dominant = (SH.R.xyz + SH.G.xyz + SH.B.xyz) * (Scale / 3.0f);
+	const float MainLuminance = dot(lilToonCore.MainLightColor.rgb, float3(0.0396819152f, 0.458021790f, 0.00609653955f));
+	RawDirection = lilToonCore.MainLightDirection.xyz * MainLuminance + float3(Dominant.xy, abs(Dominant.z));
+	const float3 L = LilSafeNormalize(RawDirection + float3(0.001f, 0.001f, 0.002f), float3(0.0f, 0.0f, 1.0f));
+	const float3 N = bVolume ? normalize(ResolvedView.TranslatedWorldCameraOrigin - TranslatedWorldPosition) : L;
+	const float3 Even = LilEvaluateSHEven(SH, N);
+	DirectSH = max((Even + LilEvaluateSHOdd(SH, N)) * Scale, 0.0f);
+	// The volume's indirect side is left out: it only lifts shadow colors, which the volume already lights.
+	IndirectSH = bVolume ? 0.0f : max((Even + LilEvaluateSHOdd(SH, LilSafeNormalize(Dominant, 0.0f))) * Scale, 0.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Output.
+// ---------------------------------------------------------------------------
+
+#if PIXELSHADER
+// A toon color to scene color: the look, the exposure it follows and the inverse of the view's tone curve are
+// all baked into one table (lilToonCoreLook.cpp). Axes are sqrt(color).
+float3 LilToSceneColor(float3 Color)
+{
+	Color = max(Color, 0.0f);
+	const float Over = max(max3(Color.r, Color.g, Color.b), 1.0f);
+	const float3 UVW = sqrt(Color / Over) * lilToonCore.LookScaleBias.x + lilToonCore.LookScaleBias.y;
+	float3 U = lilToonCore.LookLUT.SampleLevel(lilToonCore.LinearClampSampler, UVW, 0).rgb * Over;
+	U *= min(1.0f, lilToonCore.LookScaleBias.z / max(max3(U.r, U.g, U.b), 1.0e-8f));
+	return U * lilToonCore.LookScaleBias.w;
+}
+
+#undef PERMUTATION_SUPPORT_FOG_INSCATTERING_TEXTURE
+#define PERMUTATION_SUPPORT_FOG_INSCATTERING_TEXTURE 0
+#undef PERMUTATION_SUPPORT_VOLUMETRIC_FOG
+#define PERMUTATION_SUPPORT_VOLUMETRIC_FOG 0
+#undef SUPPORTS_SKYLIGHTCAPTURE_AFFECTS_HEIGHTFOGINSCATTERING
+#define SUPPORTS_SKYLIGHTCAPTURE_AFFECTS_HEIGHTFOGINSCATTERING 0
+#define FogStruct lilToonCore.Shared.Fog
+#define OpaqueBasePass lilToonCore
+#define TranslucentBasePass lilToonCore
+#include "/Engine/Private/HeightFogCommon.ush"
+#undef TranslucentBasePass
+#undef OpaqueBasePass
+#undef FogStruct
+#ifdef FogStructISR
+#undef FogStructISR
+#endif
+
+// Fog between the camera and the surface: inscattered light, transmittance in a.
+float4 LilGetFog(uint EyeIndex)
+{
+	if (lilToonCore.FogEnabled == 0u) return float4(0.0f, 0.0f, 0.0f, 1.0f);
+	const float3 CameraRay = GLilLight.TranslatedWorldPosition - ResolvedView.TranslatedWorldCameraOrigin;
+	float GridLength = 0.0f;
+	float4 Grid = float4(0.0f, 0.0f, 0.0f, 1.0f);
+	BRANCH
+	if (lilToonCore.FogEnabled > 1u)
+	{
+		// The volumetric grid covers the ray up to a view depth; the height fog takes over behind it.
+		const float4 Clip = mul(float4(GLilLight.TranslatedWorldPosition, 1.0f), lilToonCore.FogTranslatedWorldToClip);
+		const float Cosine = dot(normalize(CameraRay), ResolvedView.ViewForward);
+		GridLength = Cosine > 1.0e-4f ? lilToonCore.FogGridControls.x / Cosine : 0.0f;
+		const float Slice = Clip.w * lilToonCore.FogGridZParams.x + lilToonCore.FogGridZParams.y;
+		if (Clip.w > lilToonCore.FogGridControls.y && Slice > 0.0f)
+		{
+			const float2 UV = min((Clip.xy / Clip.w * float2(0.5f, -0.5f) + 0.5f) * lilToonCore.FogUVScaleAndMax.xy, lilToonCore.FogUVScaleAndMax.zw);
+			const float W = min(log2(Slice) * lilToonCore.FogGridZParams.z * lilToonCore.FogGridZParams.w, 1.0f);
+			Grid = lilToonCore.FogVolume.SampleLevel(lilToonCore.LinearClampSampler, float3(UV, W), 0);
+			Grid.rgb *= lilToonCore.FogGridControls.z;
+		}
+	}
+	const float4 Height = GetExponentialHeightFog(CameraRay, GridLength, EyeIndex, ResolvedView);
+	return float4(Grid.rgb + Grid.a * Height.rgb, Grid.a * Height.a);
+}
+#endif // PIXELSHADER
+
+#endif // LILTOON_CORE_LIGHTING_INCLUDED

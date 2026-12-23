@@ -1,0 +1,124 @@
+// Pure functions of the lilToon shading model that every node of the host material may call, in the
+// engine's passes as well as in lilToon's own. Ported from lilToon (Assets/lilToon/Shader/Includes, MIT).
+#ifndef LILTOON_CORE_COMMON_INCLUDED
+#define LILTOON_CORE_COMMON_INCLUDED
+
+// 1 in lilToon's own mesh pass, where the lights and the view's tables are bound (lilToonCore.usf).
+#ifndef LILTOON_CORE_PASS
+#define LILTOON_CORE_PASS 0
+#endif
+
+#define LIL_ON(Switch) ((Switch) > 0.5f)
+
+// ---------------------------------------------------------------------------
+// UV. Mesh UVs arrive V-flipped (v = 1 - v_unity) while images keep their rows, so each lilToon UV
+// operation is applied through that flip. Identity ST and zero scroll leave the UV unchanged.
+// ---------------------------------------------------------------------------
+
+float2 LilFlipV(float2 UV)
+{
+	return float2(UV.x, 1.0f - UV.y);
+}
+
+float2 LilTransformUV(float2 UV, float4 ST)
+{
+	return UV * ST.xy + float2(ST.z, 1.0f - ST.y - ST.w);
+}
+
+float2 LilTransformUVAnimated(float2 UV, float4 ST, float4 ScrollRotate, float Time)
+{
+	float2 Result = LilTransformUV(UV, ST);
+	const float Angle = -(ScrollRotate.z + ScrollRotate.w * Time);
+	float S, C;
+	sincos(Angle, S, C);
+	Result -= 0.5f;
+	Result = float2(Result.x * C - Result.y * S, Result.x * S + Result.y * C) + 0.5f;
+	const float2 Scroll = frac(ScrollRotate.xy * Time);
+	return Result + float2(Scroll.x, -Scroll.y);
+}
+
+// ---------------------------------------------------------------------------
+// Alpha.
+// ---------------------------------------------------------------------------
+
+float LilApplyAlphaMask(float Alpha, float Mask, float Mode, float Scale, float Value)
+{
+	const float M = saturate(Mask * Scale + Value);
+	return Mode < 0.5f ? Alpha : (Mode < 1.5f ? M : (Mode < 2.5f ? Alpha * M : (Mode < 3.5f ? saturate(Alpha + M) : saturate(Alpha - M))));
+}
+
+// ---------------------------------------------------------------------------
+// Color.
+// ---------------------------------------------------------------------------
+
+// lilToneCorrection: gamma, then hue, saturation and value.
+float3 LilToneCorrect(float3 Color, float4 HSVG)
+{
+	Color = pow(abs(Color), HSVG.w);
+	const float4 P = (Color.b > Color.g) ? float4(Color.bg, -1.0f, 2.0f / 3.0f) : float4(Color.gb, 0.0f, -1.0f / 3.0f);
+	const float4 Q = (P.x > Color.r) ? float4(P.xyw, Color.r) : float4(Color.r, P.yzx);
+	const float D = Q.x - min(Q.w, Q.y);
+	const float E = 1.0e-10f;
+	float3 HSV = float3(abs(Q.z + (Q.w - Q.y) / (6.0f * D + E)), D / (Q.x + E), Q.x);
+	HSV = float3(HSV.x + HSVG.x, saturate(HSV.y * HSVG.y), saturate(HSV.z * HSVG.z));
+	return HSV.z - HSV.z * HSV.y + HSV.z * HSV.y * saturate(abs(frac(HSV.x + float3(1.0f, 2.0f / 3.0f, 1.0f / 3.0f)) * 6.0f - 3.0f) - 1.0f);
+}
+
+float3 LilLinearToSRGB(float3 Color)
+{
+	return saturate(1.055f * pow(abs(Color), 0.416666667f) - 0.055f);
+}
+
+float3 LilSRGBToLinear(float3 Color)
+{
+	return Color * (Color * (Color * 0.305306011f + 0.682171111f) + 0.012522878f);
+}
+
+// 0 normal, 1 add, 2 screen, 3 multiply.
+float3 LilBlendColor(float3 Dst, float3 Src, float3 SrcAlpha, float Mode)
+{
+	const float3 Add = Dst + Src;
+	const float3 Multiply = Dst * Src;
+	const float3 Out = Mode < 0.5f ? Src : (Mode < 1.5f ? Add : (Mode < 2.5f ? max(Add - Multiply, Dst) : Multiply));
+	return lerp(Dst, Out, SrcAlpha);
+}
+
+float3 LilUnpackNormal(float4 Sample, float Scale)
+{
+	float3 Normal;
+	Normal.xy = (Sample.xy * 2.0f - 1.0f) * Scale;
+	Normal.z = sqrt(saturate(1.0f - dot(Normal.xy, Normal.xy)));
+	return Normal;
+}
+
+float3 LilSafeNormalize(float3 Value, float3 Fallback)
+{
+	const float LengthSquared = dot(Value, Value);
+	return LengthSquared > 1.0e-8f ? Value * rsqrt(LengthSquared) : Fallback;
+}
+
+// Unity object space of an FBX model is (-x, z, y) of the imported mesh's local space.
+float3 LilUnityObjectToLocal(float3 Direction)
+{
+	return float3(-Direction.x, Direction.z, Direction.y);
+}
+
+// ---------------------------------------------------------------------------
+// Toon steps (lilTooning).
+// ---------------------------------------------------------------------------
+
+#if PIXELSHADER
+float LilToonStepNoSaturate(float Value, float Border, float Blur, float Range, float AAStrength)
+{
+	const float BorderMin = saturate(Border - Blur * 0.5f - Range);
+	const float BorderMax = saturate(Border + Blur * 0.5f);
+	return (Value - BorderMin) / max(saturate(BorderMax - BorderMin + fwidth(Value) * AAStrength), 1.0e-4f);
+}
+
+float LilToonStep(float Value, float Border, float Blur, float AAStrength)
+{
+	return saturate(LilToonStepNoSaturate(Value, Border, Blur, 0.0f, AAStrength));
+}
+#endif
+
+#endif // LILTOON_CORE_COMMON_INCLUDED

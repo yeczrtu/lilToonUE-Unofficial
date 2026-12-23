@@ -1,5 +1,4 @@
 #include "lilToonUnityPackageImporterInternal.h"
-#include "UnityAnimationSequenceBuilder.h"
 #include "UnityExternalReferences.h"
 #include "UnityFbxAssetImporter.h"
 #include "UnityImportedReferencePose.h"
@@ -26,8 +25,6 @@
 #include "Materials/MaterialInterface.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
-#include "NiagaraComponent.h"
-#include "NiagaraSystem.h"
 #include "ObjectTools.h"
 #include "PhysicsAssetUtils.h"
 #include "PhysicsEngine/PhysicsAsset.h"
@@ -410,13 +407,6 @@ void AssignCanonicalSkeletalMeshAssetMaterials(FlilToonUnityPackageImportContext
 			}
 		}
 	}
-	for (const TPair<FString, USkeletalMesh*>& Pair : Context.SerializedMeshesByRenderer)
-	{
-		if (Pair.Value)
-		{
-			SkeletalMeshes.AddUnique(Pair.Value);
-		}
-	}
 	SkeletalMeshes.Sort([](const USkeletalMesh& A, const USkeletalMesh& B)
 	{
 		return A.GetPathName() < B.GetPathName();
@@ -694,79 +684,6 @@ static void ReportlilToonIDMaskInputAvailability(
 
 namespace
 {
-// The physics asset for Options.bCreateQueryCollision: the mesh's own one when it has one, else one
-// generated once per mesh with the engine's default body parameters and saved beside the mesh. A
-// generated one is not set on the mesh, so other components of the mesh keep no physics asset.
-UPhysicsAsset* ResolveQueryCollisionPhysicsAsset(FlilToonUnityPackageImportContext& Context, USkeletalMesh* SkeletalMesh)
-{
-	if (UPhysicsAsset* Existing = SkeletalMesh->GetPhysicsAsset())
-	{
-		return Existing;
-	}
-	if (UPhysicsAsset* const* Cached = Context.QueryCollisionPhysicsAssets.Find(SkeletalMesh))
-	{
-		return *Cached;
-	}
-	const FString PackagePath = MakeUniqueGeneratedPackagePath(
-		FPackageName::GetLongPackagePath(SkeletalMesh->GetOutermost()->GetName()),
-		FString(),
-		FString(),
-		SkeletalMesh->GetName() + TEXT("_PhysicsAsset"));
-	UPhysicsAsset* PhysicsAsset = NewObject<UPhysicsAsset>(
-		CreatePackage(*PackagePath),
-		*GetPackageObjectName(PackagePath),
-		RF_Public | RF_Standalone | RF_Transactional);
-	FText Error;
-	const bool bCreated = FPhysicsAssetUtils::CreateFromSkeletalMesh(
-		PhysicsAsset, SkeletalMesh, FPhysAssetCreateParams(), Error, false, false);
-	if (!bCreated || PhysicsAsset->SkeletalBodySetups.IsEmpty())
-	{
-		ObjectTools::DeleteObjectsUnchecked({ PhysicsAsset });
-		Context.QueryCollisionPhysicsAssets.Add(SkeletalMesh, nullptr);
-		AddDiagnostic(
-			Context,
-			ElilToonUnityPackageDiagnosticSeverity::Warning,
-			TEXT("QueryCollisionPhysicsAssetFailed"),
-			FString::Printf(TEXT("%s: no physics asset could be generated, so its components keep no collision. %s"),
-				*SkeletalMesh->GetName(), *Error.ToString()),
-			FString(),
-			FString(),
-			SkeletalMesh);
-		return nullptr;
-	}
-	PhysicsAsset->SetPreviewMesh(SkeletalMesh);
-	FAssetRegistryModule::AssetCreated(PhysicsAsset);
-	PhysicsAsset->MarkPackageDirty();
-	AddGeneratedAsset(Context, TEXT("QueryCollisionPhysicsAsset"), FString(), FString(), PhysicsAsset);
-	Context.QueryCollisionPhysicsAssets.Add(SkeletalMesh, PhysicsAsset);
-	return PhysicsAsset;
-}
-
-void ApplyQueryCollision(FlilToonUnityPackageImportContext& Context, UlilToonSkeletalMeshComponent* Component, USkeletalMesh* SkeletalMesh)
-{
-	if (!Context.Options.bCreateQueryCollision)
-	{
-		return;
-	}
-	UPhysicsAsset* PhysicsAsset = ResolveQueryCollisionPhysicsAsset(Context, SkeletalMesh);
-	if (!PhysicsAsset)
-	{
-		return;
-	}
-	if (PhysicsAsset != SkeletalMesh->GetPhysicsAsset())
-	{
-		Component->SetPhysicsAsset(PhysicsAsset);
-	}
-	// Object-type queries find the bodies; every channel ignores them, so visibility, camera and
-	// pawn traces, overlaps and movement are unchanged.
-	Component->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
-	Component->SetCollisionObjectType(ECC_WorldDynamic);
-	Component->SetCollisionResponseToAllChannels(ECR_Ignore);
-	// Keep the bounds the component has without a physics asset: the mesh bounds moved by the root
-	// bone, the same expression CalcMeshBound uses for fixed bounds. Physics asset bounds would follow
-	// the coarse capsules and leave hair and skirts outside.
-	Component->bComponentUseFixedSkelBounds = true;
-}
 }
 
 void ConfigurePreviewComponent(
@@ -788,19 +705,11 @@ void ConfigurePreviewComponent(
 	}
 
 	Component->SetSkeletalMesh(SkeletalMesh, false);
-	if (const auto* InitialPose = Context.SerializedMeshInitialPoses.Find(SkeletalMesh))
-	{
-		OutInitialBonePoses = *InitialPose;
-		bApplyPrefabTransform = true;
-	}
-	else
-	{
-		OutInitialBonePoses = ResolveUnityImportedReferencePoseOverrides(
-			Context,
-			SkeletalMesh,
-			RendererData,
-			ReportLabel);
-	}
+	OutInitialBonePoses = ResolveUnityImportedReferencePoseOverrides(
+		Context,
+		SkeletalMesh,
+		RendererData,
+		ReportLabel);
 
 	Component->SetRenderPath(ElilToonRenderPath::DedicatedReference);
 	ApplyUnityPrefabTransformToPreviewComponent(
@@ -810,7 +719,6 @@ void ConfigurePreviewComponent(
 		TransformOriginRenderer);
 	Component->SetVisibility(bVisible, true);
 	Component->SetHiddenInGame(!bVisible);
-	ApplyQueryCollision(Context, Component, SkeletalMesh);
 
 	for (int32 SlotIndex = 0; SlotIndex < Materials.Num(); ++SlotIndex)
 	{
@@ -950,47 +858,6 @@ void ConfigurePreviewStaticComponent(
 		FString(),
 		FString(),
 		StaticMesh);
-}
-
-UNiagaraSystem* FindNiagaraSystemForUnityParticle(
-	FlilToonUnityPackageImportContext& Context,
-	const FUnityParticleSystemData& ParticleSystem)
-{
-	const FString ParticleKey = MakeUnityParticleSystemKey(ParticleSystem);
-	return ParticleKey.IsEmpty() ? nullptr : Context.NiagaraSystemsByParticleKey.FindRef(ParticleKey);
-}
-
-void ConfigurePreviewNiagaraComponent(
-	FlilToonUnityPackageImportContext& Context,
-	UNiagaraComponent* Component,
-	UNiagaraSystem* NiagaraSystem,
-	const FUnityParticleSystemData& ParticleSystem,
-	const FString& ReportLabel)
-{
-	if (!Component || !NiagaraSystem)
-	{
-		return;
-	}
-
-	const bool bVisible = ParticleSystem.bActive && ParticleSystem.bRendererEnabled;
-	const bool bAutoActivate = ParticleSystem.bPlayOnAwake && bVisible;
-	Component->SetAsset(NiagaraSystem);
-	Component->SetAutoActivate(bAutoActivate);
-	Component->SetActiveFlag(bAutoActivate);
-	Component->SetComponentTickEnabled(bAutoActivate);
-	Component->SetForceSolo(true);
-	Component->SetPreviewLODDistance(true, 0.0f, 100000.0f);
-	Component->SetVisibility(bVisible, true);
-	Component->SetHiddenInGame(!bVisible);
-
-	AddDiagnostic(
-		Context,
-		ElilToonUnityPackageDiagnosticSeverity::Info,
-		TEXT("NiagaraParticleComponentBound"),
-		FString::Printf(TEXT("%s: %s"), *ReportLabel, *NiagaraSystem->GetName()),
-		ParticleSystem.Source ? ParticleSystem.Source->UnityGuid : FString(),
-		ParticleSystem.Source ? ParticleSystem.Source->UnityPath : FString(),
-		NiagaraSystem);
 }
 
 }

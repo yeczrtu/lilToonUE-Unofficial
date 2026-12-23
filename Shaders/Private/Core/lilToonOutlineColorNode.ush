@@ -1,0 +1,31 @@
+// Body of the host material's "Outline Color" node (the outline branch of lil_common_frag.hlsl).
+#if LILTOON_CORE_PASS && PIXELSHADER
+{
+	const float2 OutlineUV = LilTransformUVAnimated(Parameters.TexCoords[0].xy, OutlineColorTexST, OutlineColorTexScrollRotate, ResolvedView.GameTime);
+	float4 Tex = OutlineColorTex.Sample(GetMaterialSharedSampler(OutlineColorTexSampler, View.MaterialTextureBilinearWrapedSampler), OutlineUV);
+	if (LIL_ON(UseOutlineTexHSVG)) Tex.rgb = LilToneCorrect(Tex.rgb, OutlineTexHSVG);
+	float3 LightColor = clamp(GLilLight.MainColor + GLilLight.DirectSH, LightMinLimit, LightMaxLimit);
+	LightColor = lerp(LightColor, dot(LightColor, 1.0f / 3.0f), MonochromeLighting);
+	LightColor = lerp(LightColor, 1.0f, AsUnlit);
+
+	float3 Color = Tex.rgb * OutlineColor.rgb;
+	// The lit color grows where the outline faces up on the screen: the outline has no light direction upstream.
+	const float2 NormalVS = mul(float4(normalize(GLilLight.VertexNormal), 0.0f), ResolvedView.TranslatedWorldToView).xy;
+	const float2 UpVS = mul(float4(0.0f, 0.0f, 1.0f, 0.0f), ResolvedView.TranslatedWorldToView).xy;
+	const float NoU = dot(normalize(NormalVS + 1.0e-6f), normalize(UpVS + 1.0e-6f)) * 0.5f + 0.5f;
+	const float3 Lit = OutlineLitApplyTex > 0.5f ? Tex.rgb * OutlineLitColor.rgb : OutlineLitColor.rgb;
+	Color = lerp(Color, Lit, saturate(NoU * OutlineLitScale + OutlineLitOffset) * saturate(OutlineLitColor.a));
+	Color = lerp(Color, Color * LightColor, OutlineEnableLighting);
+
+	GLilSurface.Cutoff = AlphaCutoff;
+	float Alpha = Tex.a * OutlineColor.a;
+	if (LIL_ON(UseAlphaMask))
+	{
+		const float Mask = AlphaMask.Sample(GetMaterialSharedSampler(AlphaMaskSampler, View.MaterialTextureBilinearWrapedSampler), LilTransformUV(OutlineUV, AlphaMaskST)).r;
+		Alpha = LilApplyAlphaMask(Alpha, Mask, AlphaMaskMode, AlphaMaskScale, AlphaMaskValue);
+	}
+	GLilSurface.Alpha = Alpha;
+	GLilSurface.Color = LILTOON_CORE_TRANSPARENT ? Color * GLilSurface.Alpha : Color;
+	GLilSurface.Normal = GLilLight.VertexNormal;
+}
+#endif

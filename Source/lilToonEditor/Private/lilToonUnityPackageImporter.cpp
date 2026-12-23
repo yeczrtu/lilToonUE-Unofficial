@@ -2,17 +2,13 @@
 #include "lilToonUEStandardMaterial.h"
 #include "Materials/Material.h"
 #include "UnityShaderConversion.h"
-#include "UnitySceneSaveCoordinator.h"
-#include "UnitySceneImport.h"
+#include "UnityMaterialSlotResolver.h"
+#include "lilToonUnityPackageImporterPrefabInternal.h"
 #include "Engine/World.h"
-#include "UnityAnimatorParser.h"
-#include "UnityAnimatorAssetBuilder.h"
-#include "UnityStateTargetBuilder.h"
 #include "Engine/Blueprint.h"
 #include "lilToonUnityPackageImporterInternal.h"
 
 #include "UnityPackageArchiveReader.h"
-#include "UnitySerializedMesh.h"
 #include "UnityAssetImportUtilities.h"
 #include "UnityExternalReferences.h"
 #include "UnityPackageDiagnostics.h"
@@ -20,16 +16,11 @@
 #include "UnityPackageImportContext.h"
 #include "UnityPackagePathResolver.h"
 #include "UnityYamlPrimitives.h"
-#include "UnityAnimationParser.h"
 #include "UnityFbxAssetImporter.h"
 #include "UnityTextureAssetImporter.h"
 #include "UnityMaterialParser.h"
 #include "UnityModelMaterialDefaults.h"
 #include "UnityModelMetaParser.h"
-#include "UnityHumanoidRetargetBuilder.h"
-#include "UnityHumanoidControlRigBuilder.h"
-#include "lilToonSecondaryMotionConversionCommon.h"
-#include "UnitySecondaryMotionAssetBuilder.h"
 #include "UnityPrefabParser.h"
 #include "UnityProjectSettingsParser.h"
 #include "Dom/JsonObject.h"
@@ -106,23 +97,16 @@ bool ParseUnityYamlSources(
 	float WorkBudget)
 {
 	int32 SourceCount = 0;
-	int32 PrefabSourceCount = 0;
 	for (const FUnityPackageFileEntry& Entry : Context.Entries)
 	{
 		if ((Entry.bHasAsset &&
 			(UnityAssetContainsMaterialDocument(Entry) ||
-			 Entry.Extension == TEXT("anim") ||
 			 Entry.Extension == TEXT("prefab") ||
-			 Entry.Extension == TEXT("unity") ||
 			 Entry.Extension == TEXT("mesh") ||
 			 IsUnityProjectSettingsEntry(Entry))) ||
 			IsUnityModelEntry(Entry))
 		{
 			++SourceCount;
-			if (Entry.Extension == TEXT("prefab"))
-			{
-				++PrefabSourceCount;
-			}
 		}
 	}
 
@@ -141,9 +125,7 @@ bool ParseUnityYamlSources(
 	{
 		return !((!Entry.bHasAsset && !IsUnityModelEntry(Entry)) ||
 			(!UnityAssetContainsMaterialDocument(Entry) &&
-			 Entry.Extension != TEXT("anim") &&
 			 Entry.Extension != TEXT("prefab") &&
-			 Entry.Extension != TEXT("unity") &&
 			 Entry.Extension != TEXT("mesh") &&
 			 !IsUnityModelEntry(Entry) &&
 			 !IsUnityProjectSettingsEntry(Entry)));
@@ -165,18 +147,6 @@ bool ParseUnityYamlSources(
 			OrderedSources.Add(&Entry);
 		}
 	}
-
-	// AnimationClips depend only on their own entry, so parse them in parallel here; the loop
-	// below appends each result in source order, which keeps the clip list unchanged.
-	const TArray<FUnityPackageFileEntry*> ClipSources = OrderedSources.FilterByPredicate(
-		[](const FUnityPackageFileEntry* Entry) { return Entry->Extension == TEXT("anim"); });
-	TArray<TArray<FUnityAnimationClipData>> ParsedClips;
-	ParsedClips.SetNum(ClipSources.Num());
-	ParallelFor(ClipSources.Num(), [&ClipSources, &ParsedClips](int32 Index)
-	{
-		ParsedClips[Index] = ParseUnityAnimationClips(*ClipSources[Index]);
-	}, EParallelForFlags::Unbalanced);
-	int32 NextParsedClips = 0;
 
 	for (FUnityPackageFileEntry* EntryPtr : OrderedSources)
 	{
@@ -201,19 +171,9 @@ bool ParseUnityYamlSources(
 		{
 			ParseUnityMaterial(Context, Entry);
 		}
-		if (Entry.Extension == TEXT("anim"))
-		{
-			check(ClipSources[NextParsedClips] == &Entry);
-			Context.UnityAnimationClips.Append(MoveTemp(ParsedClips[NextParsedClips++]));
-		}
-		else if (Entry.Extension == TEXT("prefab"))
+		if (Entry.Extension == TEXT("prefab"))
 		{
 			ParseUnityPrefab(Context, Entry);
-		}
-		else if (IsUnitySceneEntry(Entry))
-		{
-			ParseUnitySceneRenderSettings(Context, Entry);
-			ParseUnityScene(Context, Entry);
 		}
 		else if (IsUnityModelEntry(Entry))
 		{
@@ -227,7 +187,7 @@ bool ParseUnityYamlSources(
 			PopulateUnityFbxModelObjectNames(Context, Entry);
 			ParseUnityModelMaterialRemaps(Context, Entry);
 		}
-		else if (Entry.Extension == TEXT("mesh") && GetUnitySerializedAssetClass(Entry) != 43)
+		else if (Entry.Extension == TEXT("mesh"))
 		{
 			AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Warning, TEXT("UnityMeshUnsupported"), TEXT("Unity 内部 .mesh は MVP では変換しません。FBX を package に含めてください。"), Entry.UnityGuid, Entry.UnityPath);
 		}
@@ -242,32 +202,6 @@ bool ParseUnityYamlSources(
 	ResolveUnityPipelineSettings(Context);
 	SynthesizeUnityModelPrefabRenderers(Context);
 	ExpandPrefabVariants(Context);
-	ResolveUnitySceneHierarchies(Context);
-	if (Context.Report && Context.Report->LightingSummaries.Num() == 0)
-	{
-		AddDiagnostic(
-			Context,
-			ElilToonUnityPackageDiagnosticSeverity::Info,
-			TEXT("UnityLightingReferenceMissing"),
-			TEXT("No Unity scene RenderSettings were included in the package. Lighting parity uses lilToonUE fallback Unity-style SH/ambient settings."),
-			FString(),
-			FString());
-	}
-	if (Context.Options.bImportUnityParticleSystems)
-	{
-		const FString Message = FString::Printf(
-			TEXT("Unity ParticleSystem parse summary: prefabSources=%d, particleSystems=%d."),
-			PrefabSourceCount,
-			Context.ParticleSystems.Num());
-		UE_LOG(LoglilToonUnityPackageImporter, Display, TEXT("%s"), *Message);
-		AddDiagnostic(
-			Context,
-			ElilToonUnityPackageDiagnosticSeverity::Info,
-			TEXT("UnityParticleSystemParseSummary"),
-			Message,
-			FString(),
-			FString());
-	}
 	return true;
 }
 
@@ -309,20 +243,6 @@ void InitializeDataAssets(FlilToonUnityPackageImportContext& Context)
 	Context.Session->DestinationRoot = Context.DestinationRoot;
 	Context.Session->LastReport = Context.Report;
 	Context.Session->ImportedAtUtc = Context.Report->ImportedAtUtc;
-	Context.Session->ImportOptionsJson = FString::Printf(
-		TEXT("{\"bImportMorphTargets\":%s,\"bTranslateMaterials\":%s,\"bCreatePreviewBlueprint\":%s,\"bCreateHumanoidRetargetAssets\":%s,\"bCreateHumanoidControlRig\":%s,\"bCreateSecondaryMotionControlRig\":%s,\"SecondaryMotionConverter\":\"%s\",\"bImportUnityAnimationClips\":%s,\"bImportUnityAnimatorGraphs\":%s,\"bCreateUnityAnimatorBlueprints\":%s,\"bImportUnityParticleSystems\":%s,\"bCreateQueryCollision\":%s}"),
-		Context.Options.bImportMorphTargets ? TEXT("true") : TEXT("false"),
-		Context.Options.bTranslateMaterials ? TEXT("true") : TEXT("false"),
-		Context.Options.bCreatePreviewBlueprint ? TEXT("true") : TEXT("false"),
-		Context.Options.bCreateHumanoidRetargetAssets ? TEXT("true") : TEXT("false"),
-		Context.Options.bCreateHumanoidControlRig ? TEXT("true") : TEXT("false"),
-		Context.Options.bCreateSecondaryMotionControlRig ? TEXT("true") : TEXT("false"),
-		GetSecondaryMotionConverterName(Context.Options.SecondaryMotionConverter),
-		Context.Options.bImportUnityAnimationClips ? TEXT("true") : TEXT("false"),
-		Context.Options.bImportUnityAnimatorGraphs ? TEXT("true") : TEXT("false"),
-		Context.Options.bCreateUnityAnimatorBlueprints ? TEXT("true") : TEXT("false"),
-		Context.Options.bImportUnityParticleSystems ? TEXT("true") : TEXT("false"),
-		Context.Options.bCreateQueryCollision ? TEXT("true") : TEXT("false"));
 }
 
 bool ValidateImportPlan(const FlilToonUnityPackageImportContext& Context, FString& OutError)
@@ -559,15 +479,8 @@ void ReleaseCommittedObjectReferences(
 	Context.TextureCubesByGuid.Reset();
 	Context.ImportedSkeletalMeshSourceGraphsBySkeletalMesh.Reset();
 	Context.SkeletalMeshesByGuid.Reset();
-	Context.SerializedMeshesByRenderer.Reset();
-	Context.SerializedMeshMorphChannels.Reset();
-	Context.SerializedMeshInitialPoses.Reset();
 	Context.InitialStateAnimationsByMesh.Reset();
 	Context.StaticMeshesByGuid.Reset();
-	Context.SerializedStaticMeshesByReference.Reset();
-	Context.AnimationSequencesByGuid.Reset();
-	Context.AnimatorImportData.Reset();
-	Context.AnimationReferenceResolver.Reset();
 	Context.MaterialsByGuid.Reset();
 	Context.MaterialsByName.Reset();
 	Context.MaterialsByObjectKey.Reset();
@@ -579,7 +492,6 @@ void ReleaseCommittedObjectReferences(
 	Context.FinalizedRenderMaterials.Reset();
 	Context.InvisibleMaterial = nullptr;
 	Context.UnityDefaultMaterial = nullptr;
-	Context.NiagaraSystemsByParticleKey.Reset();
 	Context.ExternalReferences.Reset();
 	Context.ResetCreatedAssets(PreservedReport);
 }
@@ -838,6 +750,23 @@ static bool PrepareImportPlan(
 	return true;
 }
 
+/** Fixes the slot topology of every skeletal mesh, then writes the default materials to the mesh assets. */
+static void PrepareMaterialSlots(FlilToonUnityPackageImportContext& Context)
+{
+	TMap<FString, TArray<FUnityPrefabRendererData*>> RenderersByPrefab;
+	for (FUnityPrefabRendererData& Renderer : Context.PrefabRenderers)
+	{
+		if (Renderer.Source) { RenderersByPrefab.FindOrAdd(Renderer.Source->UnityGuid).Add(&Renderer); }
+	}
+	TArray<FString> PrefabGuids;
+	RenderersByPrefab.GetKeys(PrefabGuids);
+	PrefabGuids.Sort();
+	TArray<FUnitySkeletalPrefabMaterialSlotRequest> Requests;
+	for (const FString& Guid : PrefabGuids) { AppendPreviewSkeletalMaterialSlotRequests(Context, RenderersByPrefab[Guid], Requests); }
+	PrepareSkeletalMeshMaterialSlotsForPrefabs(Context, Requests);
+	AssignCanonicalSkeletalMeshAssetMaterials(Context);
+}
+
 /** Validates the prepared plan against the project as it is now, then creates the assets. */
 static UObject* ExecuteImportPlan(
 	UE::lilToon::UnityPackage::FImportPlan& Plan,
@@ -855,18 +784,6 @@ static UObject* ExecuteImportPlan(
 		return EnterProgressText(Work, FText::FromString(Message));
 	};
 
-	// Only the stages that create assets read the Animator inventory, and it depends on the
-	// package entries alone, so it is built here from the options the import finally runs with.
-	if (Context.Options.bImportUnityAnimationClips && Context.Options.bImportUnityAnimatorGraphs)
-	{
-		if (!EnterProgressText(0, NSLOCTEXT("lilToonUE", "ReadUnityAnimatorSources", "Reading Unity Animator graphs")))
-		{
-			OutError = TEXT("unitypackage import was canceled while reading Unity Animator graphs.");
-			return nullptr;
-		}
-		Context.UnityAnimatorSources = MakeShared<FUnityAnimatorSourceInventory>(ParseUnityAnimatorSources(Context));
-		LogPrepareStep(Plan, TEXT("AnimatorSources"));
-	}
 	const FString SafeDestinationRoot = ResolveCollisionFreeSafeDestinationRoot(
 		Plan.RequestedDestinationRoot,
 		Context.SourcePackagePath,
@@ -950,7 +867,7 @@ static UObject* ExecuteImportPlan(
 			ElilToonUnityPackageDiagnosticSeverity::Info,
 			TEXT("ImportedAssetDestinationPlan"),
 			FString::Printf(
-				TEXT("Preflight fixed %d AssetImportTask destinations (%s), renamed=%d, collision action=CreateNew. Generated materials/textures/Niagara/Blueprint/report assets use unique destinations."),
+				TEXT("Preflight fixed %d AssetImportTask destinations (%s), renamed=%d, collision action=CreateNew. Generated materials/textures/Blueprint/report assets use unique destinations."),
 				Plan.PlannedImportedAssetDestinations.Num(),
 				*FString::Join(RoleCounts, TEXT(", ")),
 				RenamedDestinations.Num()));
@@ -1037,39 +954,21 @@ static UObject* ExecuteImportPlan(
 	}
 	if (Context.Session)
 	{
-		Context.Session->ImportOptionsJson = FString::Printf(
-			TEXT("{\"bImportMorphTargets\":%s,\"bTranslateMaterials\":%s,\"bCreatePreviewBlueprint\":%s,\"bCreateHumanoidRetargetAssets\":%s,\"bCreateHumanoidControlRig\":%s,\"bCreateSecondaryMotionControlRig\":%s,\"SecondaryMotionConverter\":\"%s\",\"bImportUnityAnimationClips\":%s,\"bImportUnityAnimatorGraphs\":%s,\"bCreateUnityAnimatorBlueprints\":%s,\"bImportUnityParticleSystems\":%s,\"bCreateQueryCollision\":%s,\"bAssignImportedAnimationToBlueprint\":false,\"SourceUnityColorSpace\":\"%s\",\"bPreferGammaFallbackWhenProjectSettingsMissing\":%s,\"bSourceUnityColorSpaceDetectedFromProjectSettings\":%s}"),
-			Context.Options.bImportMorphTargets ? TEXT("true") : TEXT("false"),
-			Context.Options.bTranslateMaterials ? TEXT("true") : TEXT("false"),
-			Context.Options.bCreatePreviewBlueprint ? TEXT("true") : TEXT("false"),
-				Context.Options.bCreateHumanoidRetargetAssets ? TEXT("true") : TEXT("false"),
-			Context.Options.bCreateHumanoidControlRig ? TEXT("true") : TEXT("false"),
-			Context.Options.bCreateSecondaryMotionControlRig ? TEXT("true") : TEXT("false"),
-			GetSecondaryMotionConverterName(Context.Options.SecondaryMotionConverter),
-			Context.Options.bImportUnityAnimationClips ? TEXT("true") : TEXT("false"),
-			Context.Options.bImportUnityAnimatorGraphs ? TEXT("true") : TEXT("false"),
-			Context.Options.bCreateUnityAnimatorBlueprints ? TEXT("true") : TEXT("false"),
-			Context.Options.bImportUnityParticleSystems ? TEXT("true") : TEXT("false"),
-			Context.Options.bCreateQueryCollision ? TEXT("true") : TEXT("false"),
-			Context.SourceUnityColorSpace == ElilToonSourceUnityColorSpace::Gamma ? TEXT("Gamma") : TEXT("Linear"),
-			Context.bPreferGammaFallbackWhenProjectSettingsMissing ? TEXT("true") : TEXT("false"),
-			Context.bSourceUnityColorSpaceDetectedFromProjectSettings ? TEXT("true") : TEXT("false"));
-		TSharedPtr<FJsonObject> ImportJson;
-		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Context.Session->ImportOptionsJson);
-		if (FJsonSerializer::Deserialize(Reader, ImportJson) && ImportJson.IsValid())
-		{
-			ImportJson->SetStringField(TEXT("SourceRenderPipeline"), GetEnumValueName(StaticEnum<ElilToonMaterialRenderPipeline>(), static_cast<int64>(Context.SourceRenderPipeline)));
-			ImportJson->SetStringField(TEXT("SourceRenderPipelineAssetGuid"), Context.SourceRenderPipelineAssetGuid);
-			ImportJson->SetStringField(TEXT("SourceRenderPipelineDetection"), Context.SourceRenderPipelineDetection);
-			ImportJson->SetBoolField(TEXT("bSourceLightsUseLinearIntensity"), Context.bSourceLightsUseLinearIntensity);
-			ImportJson->SetBoolField(TEXT("bSourceLightsUseLinearIntensityDetected"), Context.bSourceLightsUseLinearIntensityDetected);
-			ImportJson->SetNumberField(TEXT("ReferenceIlluminanceLux"), Context.ReferenceIlluminanceLux);
-			ImportJson->SetBoolField(TEXT("bResolveReferencesAcrossImports"), Context.Options.bResolveReferencesAcrossImports);
-			ImportJson->SetStringField(TEXT("UnityReferenceRoot"), Context.Options.UnityReferenceRoot);
-			Context.Session->ImportOptionsJson.Reset();
-			const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Context.Session->ImportOptionsJson);
-			FJsonSerializer::Serialize(ImportJson.ToSharedRef(), Writer);
-		}
+		const TSharedRef<FJsonObject> ImportJson = MakeShared<FJsonObject>();
+		ImportJson->SetBoolField(TEXT("bImportMorphTargets"), Context.Options.bImportMorphTargets);
+		ImportJson->SetBoolField(TEXT("bTranslateMaterials"), Context.Options.bTranslateMaterials);
+		ImportJson->SetBoolField(TEXT("bCreatePreviewBlueprint"), Context.Options.bCreatePreviewBlueprint);
+		ImportJson->SetStringField(TEXT("SourceUnityColorSpace"), Context.SourceUnityColorSpace == ElilToonSourceUnityColorSpace::Gamma ? TEXT("Gamma") : TEXT("Linear"));
+		ImportJson->SetBoolField(TEXT("bSourceUnityColorSpaceDetectedFromProjectSettings"), Context.bSourceUnityColorSpaceDetectedFromProjectSettings);
+		ImportJson->SetStringField(TEXT("SourceRenderPipeline"), GetEnumValueName(StaticEnum<ElilToonMaterialRenderPipeline>(), static_cast<int64>(Context.SourceRenderPipeline)));
+		ImportJson->SetStringField(TEXT("SourceRenderPipelineAssetGuid"), Context.SourceRenderPipelineAssetGuid);
+		ImportJson->SetStringField(TEXT("SourceRenderPipelineDetection"), Context.SourceRenderPipelineDetection);
+		ImportJson->SetNumberField(TEXT("ReferenceIlluminanceLux"), Context.ReferenceIlluminanceLux);
+		ImportJson->SetBoolField(TEXT("bResolveReferencesAcrossImports"), Context.Options.bResolveReferencesAcrossImports);
+		ImportJson->SetStringField(TEXT("UnityReferenceRoot"), Context.Options.UnityReferenceRoot);
+		Context.Session->ImportOptionsJson.Reset();
+		const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Context.Session->ImportOptionsJson);
+		FJsonSerializer::Serialize(ImportJson, Writer);
 		Context.Session->MarkPackageDirty();
 	}
 
@@ -1079,9 +978,8 @@ static UObject* ExecuteImportPlan(
 	{
 		const double Start = FPlatformTime::Seconds();
 		const bool bSucceeded = Work();
-		UE_LOG(LoglilToonUnityPackageImporter, Display, TEXT("ImportStage %s seconds=%.6f succeeded=%d animatorGraphs=%d"),
-			Stage, FPlatformTime::Seconds() - Start, bSucceeded,
-			Context.Options.bImportUnityAnimationClips && Context.Options.bImportUnityAnimatorGraphs);
+		UE_LOG(LoglilToonUnityPackageImporter, Display, TEXT("ImportStage %s seconds=%.6f succeeded=%d"),
+			Stage, FPlatformTime::Seconds() - Start, bSucceeded);
 		if (!bSucceeded && !bOutOperationCanceled)
 		{
 			AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Error, TEXT("ImportStageIncomplete"),
@@ -1089,46 +987,17 @@ static UObject* ExecuteImportPlan(
 		}
 		return !bOutOperationCanceled;
 	};
-	PrepareUnityShaderConversions(Context);
 	if (!RunTimedStage(TEXT("Textures"), [&] { return ImportTextureAssets(Context, EnterProgressText, 20.0f); }))
 	{
 		return AbortCommittedImport(TEXT("Texture import did not complete."));
-	}
-	if (!RunTimedStage(TEXT("Niagara"), [&] { return CreateNiagaraAssets(Context, EnterProgressText, 4.0f); }))
-	{
-		return AbortCommittedImport(TEXT("Niagara asset creation did not complete."));
 	}
 	if (!RunTimedStage(TEXT("FBX"), [&] { return ImportFbxAssets(Context, EnterProgressText, 18.0f); }))
 	{
 		return AbortCommittedImport(TEXT("FBX import did not complete."));
 	}
-	if (!RunTimedStage(TEXT("SerializedMeshes"), [&] { return ImportUnitySerializedMeshes(Context, EnterProgressText, 0.0f); }))
-	{
-		return AbortCommittedImport(TEXT("Import was canceled while creating serialized meshes."));
-	}
-	if (!RunTimedStage(TEXT("Retarget"), [&] { return CreateUnityHumanoidRetargetAssets(Context, EnterProgressText, 0.0f); }))
-	{
-		return AbortCommittedImport(TEXT("Humanoid retarget asset creation did not complete."));
-	}
-	if (!RunTimedStage(TEXT("ControlRig"), [&] { return CreateUnityHumanoidControlRigAssets(Context, EnterProgressText); }))
-	{
-		return AbortCommittedImport(TEXT("Humanoid Control Rig creation did not complete."));
-	}
 	if (!RunTimedStage(TEXT("Materials"), [&] { return CreateMaterialAssets(Context, EnterProgressText, 8.0f); }))
 	{
 		return AbortCommittedImport(TEXT("Material creation did not complete."));
-	}
-	if (!RunTimedStage(TEXT("AnimationClips"), [&] { return ImportUnityAnimationClipAssets(Context, EnterProgressText, 7.0f); }))
-	{
-		return AbortCommittedImport(TEXT("Unity animation import did not complete."));
-	}
-	if (!RunTimedStage(TEXT("AnimatorGraphs"), [&] { return ImportUnityAnimatorAssets(Context, EnterProgressText, 1.0f); }))
-	{
-		return AbortCommittedImport(TEXT("Unity Animator graph generation did not complete."));
-	}
-	if (!RunTimedStage(TEXT("SecondaryMotion"), [&] { return ImportUnitySecondaryMotionAssets(Context, EnterProgressText); }))
-	{
-		return AbortCommittedImport(TEXT("Secondary motion import did not complete."));
 	}
 	if (!EnterProgress(2.0f, TEXT("Writing import report")))
 	{
@@ -1136,18 +1005,14 @@ static UObject* ExecuteImportPlan(
 	}
 	FinalizeDescriptor(Context);
 
-	PrepareUnityHierarchyMaterialSlots(Context);
+	PrepareMaterialSlots(Context);
 	const double PreviewStart = FPlatformTime::Seconds();
 	TArray<UBlueprint*> Blueprints = CreatePreviewBlueprints(Context, EnterProgressText, 7.0f, bOutOperationCanceled);
-	FinalizeUnityStatePresetBindings(Context, Blueprints);
-	TArray<UWorld*> Worlds;
-	if (!bOutOperationCanceled) { Worlds = CreateUnitySceneLevels(Context, EnterProgressText, 0.0f, bOutOperationCanceled); }
-	UE_LOG(LoglilToonUnityPackageImporter, Display, TEXT("ImportStage PreviewBlueprints seconds=%.6f animatorGraphs=%d"),
-		FPlatformTime::Seconds() - PreviewStart,
-		Context.Options.bImportUnityAnimationClips && Context.Options.bImportUnityAnimatorGraphs);
+	UE_LOG(LoglilToonUnityPackageImporter, Display, TEXT("ImportStage PreviewBlueprints seconds=%.6f"),
+		FPlatformTime::Seconds() - PreviewStart);
 	if (bOutOperationCanceled)
 	{
-		return AbortCommittedImport(TEXT("Import was canceled while creating preview Blueprints or Scene Levels."));
+		return AbortCommittedImport(TEXT("Import was canceled while creating preview Blueprints."));
 	}
 
 	AddDiagnostic(
@@ -1155,16 +1020,14 @@ static UObject* ExecuteImportPlan(
 		ElilToonUnityPackageDiagnosticSeverity::Info,
 		TEXT("ImportSummary"),
 		FString::Printf(
-			TEXT("unitypackage import complete: entries=%d, textures=%d, skeletalMeshes=%d, staticMeshGroups=%d, lilToonMaterials=%d, ueStandardMaterials=%d, prefabRenderers=%d, particleSystems=%d, niagaraSystems=%d"),
+			TEXT("unitypackage import complete: entries=%d, textures=%d, skeletalMeshes=%d, staticMeshGroups=%d, lilToonMaterials=%d, ueStandardMaterials=%d, prefabRenderers=%d"),
 			Context.Entries.Num(),
 			Context.TexturesByGuid.Num(),
 			Context.SkeletalMeshesByGuid.Num(),
 			Context.StaticMeshesByGuid.Num(),
 			Context.MaterialsByGuid.Num(),
 			Context.UEStandardMaterialsByGuid.Num(),
-			Context.PrefabRenderers.Num(),
-			Context.ParticleSystems.Num(),
-			Context.NiagaraSystemsByParticleKey.Num()));
+			Context.PrefabRenderers.Num()));
 
 	{
 		const int32 GuessedSlots = Context.ReportedGuessedMaterialSlots.Num();
@@ -1180,15 +1043,6 @@ static UObject* ExecuteImportPlan(
 			Message);
 		UE_LOG(LoglilToonUnityPackageImporter, Display, TEXT("MaterialSlotResolution: %s"), *Message);
 	}
-
-	AddDiagnostic(
-		Context,
-		ElilToonUnityPackageDiagnosticSeverity::Info,
-		TEXT("AnimationImportSummary"),
-		FString::Printf(
-			TEXT("animation import complete: unityClips=%d, animationAssetGroups=%d"),
-			Context.UnityAnimationClips.Num(),
-			Context.AnimationSequencesByGuid.Num()));
 
 	if (!EnterProgress(1.0f, TEXT("Finishing import")))
 	{
@@ -1211,10 +1065,6 @@ static UObject* ExecuteImportPlan(
 	FinalizeExternalUnityReferences(Context, OutModifiedReferencePackages);
 	// Placeholders are saved with the reference packages, outside AssetTools' selection.
 	OutCreatedAssets.RemoveAll([](UObject* Asset) { return IsUnityReferenceStub(Asset); });
-	TArray<UObject*> NewAssets;
-	CreatedAssetJournal.AppendNewRegistryAssets(NewAssets);
-	RegisterUnitySceneSaveDependencies(NewAssets, Context.Report);
-	if (!Worlds.IsEmpty()) { return Worlds[0]; }
 	return Blueprints.Num() > 0 ? static_cast<UObject*>(Blueprints[0]) : static_cast<UObject*>(Context.Report);
 }
 
@@ -1253,65 +1103,6 @@ static UObject* ImportUnityPackageInternal(
 		OutModifiedReferencePackages);
 }
 
-/** What the import dialog shows, read from the importer's own parse of the package. */
-static void BuildImportPreview(
-	const UE::lilToon::UnityPackage::FImportPlan& Plan,
-	UE::lilToon::UnityPackage::FImportPreview& OutPreview)
-{
-	const FlilToonUnityPackageImportContext& Context = *Plan.Context;
-	OutPreview = UE::lilToon::UnityPackage::FImportPreview();
-	OutPreview.SourceFileName = FPaths::GetCleanFilename(Context.SourcePackagePath);
-
-	// The query ExecuteImportPlan makes. It reserves nothing, so the import repeats it.
-	OutPreview.DestinationRoot = ResolveCollisionFreeSafeDestinationRoot(
-		Plan.RequestedDestinationRoot,
-		Context.SourcePackagePath,
-		Context.PackageHash,
-		[](const FString& Candidate) { return IsImportDestinationRootOccupied(Candidate); });
-	OutPreview.bDestinationIsolated = !OutPreview.DestinationRoot.IsEmpty() &&
-		!OutPreview.DestinationRoot.Equals(Plan.RequestedDestinationRoot, ESearchCase::CaseSensitive);
-
-	for (const FUnityPackageFileEntry& Entry : Context.Entries)
-	{
-		if (!Entry.AssetTempFilename.IsEmpty())
-		{
-			// The files BuildImportedAssetDestinationPlan gives a destination.
-			if (IsTextureExtension(Entry.Extension)) { ++OutPreview.Textures; }
-			else if (Entry.Extension == TEXT("fbx")) { ++OutPreview.Models; }
-		}
-		if (!Entry.bHasAsset) { continue; }
-		if (Entry.Extension == TEXT("prefab")) { ++OutPreview.Prefabs; }
-		else if (IsUnitySceneEntry(Entry)) { ++OutPreview.Scenes; }
-		else if (Entry.Extension == TEXT("controller") || Entry.Extension == TEXT("overridecontroller")) { ++OutPreview.AnimatorControllers; }
-	}
-	OutPreview.AnimationClips = Context.UnityAnimationClips.Num();
-
-	for (const FUnityMaterialData& Material : Context.UnityMaterials)
-	{
-		if (Material.bGeneratedByModelImporter) { continue; }
-		++OutPreview.Materials;
-		// A search directory can only supply a shader asset: not a missing reference, not a built-in shader.
-		if (!Material.ShaderGuid.IsEmpty() && !IsUnityBuiltinGuid(Material.ShaderGuid) && IsUnityMaterialShaderMissing(Material))
-		{
-			++OutPreview.MissingShaderMaterials;
-		}
-	}
-
-	// The condition the Humanoid Control Rig and retarget builders start from.
-	for (const TPair<FString, FUnityModelImportSettings>& Pair : Context.ModelImportSettingsByGuid)
-	{
-		if (Pair.Value.bHasAnimationType && Pair.Value.AnimationType == 3) { ++OutPreview.HumanoidModels; }
-	}
-
-	// The Prefabs and Scenes ImportUnitySecondaryMotionAssets finds components in.
-	TSet<FString> SecondaryMotionSources;
-	for (const FUnityPrefabObjectAliasData& Alias : Context.PrefabObjectAliases)
-	{
-		if (Alias.SecondaryMotion.bPresent && !Alias.bRemoved) { SecondaryMotionSources.Add(Alias.AssetGuid.ToLower()); }
-	}
-	OutPreview.SecondaryMotionSources = SecondaryMotionSources.Num();
-}
-
 namespace
 {
 void FinishImportResult(
@@ -1344,88 +1135,6 @@ UE::lilToon::UnityPackage::FImportResult FlilToonUnityPackageImporter::ImportUni
 		Result.Report,
 		Result.bMayHaveModifiedExistingAssets,
 		Result.ModifiedReferencePackages);
-	FinishImportResult(Result, ImportStart, bOperationCanceled, CandidatePrimaryAsset);
-	return Result;
-}
-
-UE::lilToon::UnityPackage::FPreparedImport::FPreparedImport() = default;
-UE::lilToon::UnityPackage::FPreparedImport::~FPreparedImport() = default;
-UE::lilToon::UnityPackage::FPreparedImport::FPreparedImport(FPreparedImport&& Other) = default;
-UE::lilToon::UnityPackage::FPreparedImport& UE::lilToon::UnityPackage::FPreparedImport::operator=(FPreparedImport&& Other) = default;
-
-UE::lilToon::UnityPackage::FPreparedImport FlilToonUnityPackageImporter::PrepareImport(
-	const UE::lilToon::UnityPackage::FImportRequest& Request,
-	UE::lilToon::UnityPackage::FImportResult& OutResult)
-{
-	using namespace UE::lilToon::UnityPackage;
-	OutResult = FImportResult();
-	const double ImportStart = FPlatformTime::Seconds();
-	FPreparedImport Prepared;
-	TUniquePtr<FImportPlan> Plan = MakeUnique<FImportPlan>();
-	Plan->Request = Request;
-	bool bOperationCanceled = false;
-	bool bPrepared = false;
-	{
-		// The progress window closes with this scope, before the caller opens a dialog.
-		FImportProgressScope Progress(PrepareProgressWork, Request.SourcePackagePath, bOperationCanceled);
-		bPrepared = PrepareImportPlan(
-			*Plan,
-			[&Progress](float Work, const FText& Message) { return Progress.Enter(Work, Message); },
-			bOperationCanceled,
-			OutResult.Error);
-	}
-	if (!bPrepared)
-	{
-		Plan.Reset();
-		FinishImportResult(OutResult, ImportStart, bOperationCanceled, nullptr);
-		return Prepared;
-	}
-	BuildImportPreview(*Plan, Prepared.Preview);
-	Plan->PausedAt = FPlatformTime::Seconds();
-	Prepared.Plan = MoveTemp(Plan);
-	return Prepared;
-}
-
-UE::lilToon::UnityPackage::FImportResult FlilToonUnityPackageImporter::ExecuteImport(
-	UE::lilToon::UnityPackage::FPreparedImport&& Prepared,
-	const FlilToonUnityPackageImportOptions& Options)
-{
-	using namespace UE::lilToon::UnityPackage;
-	FImportResult Result;
-	TUniquePtr<FImportPlan> Plan = MoveTemp(Prepared.Plan);
-	if (!Plan)
-	{
-		Result.Error = TEXT("No prepared unitypackage import to execute.");
-		return Result;
-	}
-	for (bool FlilToonUnityPackageImportOptions::* const Option : DeferredImportOptions)
-	{
-		Plan->Request.Options.*Option = Options.*Option;
-		Plan->Context->Options.*Option = Options.*Option;
-	}
-
-	// The timing lines measure the importer, not how long the caller's dialog was open.
-	const double PausedSeconds = FPlatformTime::Seconds() - Plan->PausedAt;
-	Plan->PrepareStart += PausedSeconds;
-	Plan->PrepareStepStart += PausedSeconds;
-	const double ImportStart = Plan->PrepareStart;
-
-	bool bOperationCanceled = false;
-	UObject* CandidatePrimaryAsset = nullptr;
-	{
-		FImportProgressScope Progress(ExecuteProgressWork, Plan->Request.SourcePackagePath, bOperationCanceled);
-		CandidatePrimaryAsset = ExecuteImportPlan(
-			*Plan,
-			[&Progress](float Work, const FText& Message) { return Progress.Enter(Work, Message); },
-			bOperationCanceled,
-			Result.CreatedAssets,
-			Result.Error,
-			Result.Report,
-			Result.bMayHaveModifiedExistingAssets,
-			Result.ModifiedReferencePackages);
-	}
-	// As in a single-call import: staged files go after the progress window, before the total is logged.
-	Plan.Reset();
 	FinishImportResult(Result, ImportStart, bOperationCanceled, CandidatePrimaryAsset);
 	return Result;
 }

@@ -1,5 +1,4 @@
 #include "UnityModelMetaParser.h"
-#include "UnityHumanDescriptionParser.h"
 
 #include "UnityPackageDiagnostics.h"
 #include "UnityPackagePathResolver.h"
@@ -928,7 +927,6 @@ void ParseUnityModelImportSettings(FlilToonUnityPackageImportContext& Context, c
 	}
 
 	ParseUnityHumanBoneNames(Lines, Settings);
-	ParseUnityHumanDescription(Lines, Settings);
 	Context.ModelImportSettingsByGuid.Add(Entry.UnityGuid, Settings);
 	AddDiagnostic(
 		Context,

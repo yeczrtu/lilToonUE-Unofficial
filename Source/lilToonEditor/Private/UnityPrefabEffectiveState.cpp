@@ -210,7 +210,7 @@ bool AreEquivalentCombinedModelPlacementCarriers(
 bool HasUnityPrefabAliasEffectiveState(
 	const FUnityPrefabObjectAliasData& Alias)
 {
-	return !Alias.LightProperties.IsEmpty() || Alias.bRemoved || Alias.bHasMeshReference || Alias.bHasBoneReferences || Alias.bHasRootBoneReference || Alias.bHasActiveOverride ||
+	return Alias.bRemoved || Alias.bHasMeshReference || Alias.bHasBoneReferences || Alias.bHasRootBoneReference || Alias.bHasActiveOverride ||
 		Alias.bHasPrefabActiveOverride ||
 		Alias.bHasRendererEnabledOverride ||
 		Alias.bHasPrefabRendererEnabledOverride ||
@@ -221,16 +221,13 @@ bool HasUnityPrefabAliasEffectiveState(
 		Alias.bHasBlendShapeArraySizeOverride ||
 		Alias.TransformOverride.HasAnyOverride() ||
 		Alias.HasPrefabTransformModification() ||
-		Alias.bHasAnimatorAvatarOverride || Alias.bHasAnimatorControllerOverride ||
-		Alias.SecondaryMotion.bPresent;
+		Alias.bHasAnimatorAvatarOverride;
 }
 
 bool AreUnityPrefabAliasEffectiveStatesEquivalent(
 	const FUnityPrefabObjectAliasData& Left,
 	const FUnityPrefabObjectAliasData& Right)
 {
-	if (!Left.LightProperties.OrderIndependentCompareEqual(Right.LightProperties)) { return false; }
-	if (!Left.SecondaryMotion.Equals(Right.SecondaryMotion)) { return false; }
 	if (Left.bRemoved != Right.bRemoved || Left.bHasMeshReference != Right.bHasMeshReference ||
 		Left.bHasBoneReferences != Right.bHasBoneReferences || Left.bHasRootBoneReference != Right.bHasRootBoneReference ||
 		!AreSameUnityObjectRefs(Left.MeshReference, Right.MeshReference) ||
@@ -274,8 +271,6 @@ bool AreUnityPrefabAliasEffectiveStatesEquivalent(
 			Right.PrefabModifiedLocalRotationMask &&
 		Left.PrefabModifiedLocalScaleMask ==
 			Right.PrefabModifiedLocalScaleMask &&
-		Left.bHasAnimatorControllerOverride == Right.bHasAnimatorControllerOverride &&
-		(!Left.bHasAnimatorControllerOverride || AreSameUnityObjectRefs(Left.AnimatorController, Right.AnimatorController)) &&
 		Left.bHasAnimatorAvatarOverride ==
 			Right.bHasAnimatorAvatarOverride &&
 		(!Left.bHasAnimatorAvatarOverride ||
@@ -288,7 +283,6 @@ void CopyUnityPrefabAliasEffectiveState(
 	const FUnityPrefabObjectAliasData& Source,
 	FUnityPrefabObjectAliasData& Destination)
 {
-	Destination.LightProperties = Source.LightProperties;
 	Destination.bRemoved = Source.bRemoved;
 	Destination.bHasMeshReference = Source.bHasMeshReference; Destination.MeshReference = Source.MeshReference;
 	Destination.bHasBoneReferences = Source.bHasBoneReferences; Destination.BoneReferences = Source.BoneReferences;
@@ -323,9 +317,6 @@ void CopyUnityPrefabAliasEffectiveState(
 	Destination.AnimatorAvatarGuid = Source.AnimatorAvatarGuid;
 	Destination.bHasAnimatorAvatarOverride =
 		Source.bHasAnimatorAvatarOverride;
-	Destination.AnimatorController = Source.AnimatorController;
-	Destination.bHasAnimatorControllerOverride = Source.bHasAnimatorControllerOverride;
-	Destination.SecondaryMotion = Source.SecondaryMotion;
 }
 
 bool AreUnityPrefabRendererAliasesSemanticallyEquivalent(

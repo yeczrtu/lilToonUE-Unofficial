@@ -56,7 +56,7 @@ struct FlilToonEngineCascades
 	float WorldTexelSize[MaxCascades] = {};
 };
 
-bool GatherlilToonEngineCascades(const FViewInfo& View, const FLightSceneProxy* MainLight, FlilToonEngineCascades& Out);
+bool GatherlilToonEngineCascades(const FViewInfo& View, const FLightSceneProxy* MainLight, FlilToonEngineCascades& Out, bool bRequireFullDistance = true);
 
 /**
  * The shaders that sample the engine's virtual shadow maps (material passes and the attenuation

@@ -1,0 +1,9 @@
+// Body of the Fake Shadow material's vertex node: the direction and distance the mesh is moved by, away from
+// the light (lil_pass_forward_fakeshadow.hlsl).
+#if LILTOON_CORE_PASS && VERTEXSHADER
+GLilOutline.Direction = LilUnityObjectToLocal(FakeShadowVector.xyz);
+GLilOutline.Width = FakeShadowVector.w * 100.0f;
+GLilOutline.FixWidth = 0.0f;
+GLilOutline.ZBias = 0.0f;
+GLilOutline.bDeleteEmpty = false;
+#endif

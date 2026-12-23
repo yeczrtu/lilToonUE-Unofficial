@@ -95,7 +95,7 @@ ElilToonEngineDirectionalShadow SelectlilToonEngineDirectionalShadow(const FView
 	return Available;
 }
 
-bool GatherlilToonEngineCascades(const FViewInfo& View, const FLightSceneProxy* MainLight, FlilToonEngineCascades& Out)
+bool GatherlilToonEngineCascades(const FViewInfo& View, const FLightSceneProxy* MainLight, FlilToonEngineCascades& Out, const bool bRequireFullDistance)
 {
 	Out = FlilToonEngineCascades();
 	if (QuerylilToonEngineDirectionalShadow(View, MainLight) != ElilToonEngineDirectionalShadow::Cascades) return false;
@@ -132,6 +132,7 @@ bool GatherlilToonEngineCascades(const FViewInfo& View, const FLightSceneProxy* 
 		Out.Count = I + 1;
 	}
 	if (Out.Count == 0) return false;
+	if (!bRequireFullDistance) return true;
 	// Only the first cascades are listed. A light with more of them shadows farther than the
 	// last listed one reaches; its distance fade (0 up to where the shadow starts to fade,
 	// 1 where it ends) tells how far. Such a light keeps lilToon's own cascades.

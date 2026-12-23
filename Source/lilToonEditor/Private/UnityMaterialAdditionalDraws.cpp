@@ -1,6 +1,5 @@
 #include "UnityMaterialSlotResolver.h"
 #include "UnityModelMaterialDefaults.h"
-#include "UnitySerializedMesh.h"
 #include "UnityMaterialSlotResolverInternal.h"
 #include "UnityFbxAssetImporter.h"
 #include "UnityModelMetaParser.h"
@@ -730,91 +729,6 @@ bool FindUniqueStaticMeshGuidForAdditionalDraw(
 	return !OutGuid.IsEmpty();
 }
 
-/** Uses decoded source topology, never the converter's padded material array. */
-static TArray<FlilToonAdditionalMaterialDrawBinding> ResolveSerializedAdditionalDraws(
-	FlilToonUnityPackageImportContext& Context, const FUnityPrefabRendererData& Renderer,
-	USkeletalMesh* Skeletal, UStaticMesh* Static)
-{
-	TArray<FlilToonAdditionalMaterialDrawBinding> Result;
-	UObject* Mesh = Skeletal ? static_cast<UObject*>(Skeletal) : Static;
-	const auto* Source = Context.SerializedMeshMaterialLayouts.Find(Mesh);
-	const int32 MaterialCount = ResolveEffectiveRendererMaterialCountForAdditionalDraw(Renderer, nullptr);
-	FUnityAdditionalMaterialReplayPlan Plan;
-	if (!Source || !BuildUnityAdditionalMaterialReplayPlan(Source->SubMeshCount, MaterialCount, Plan) ||
-		Plan.AdditionalMaterialIndices.IsEmpty()) { return Result; }
-
-	if ((Skeletal && !Skeletal->GetMaterials().IsValidIndex(Plan.TargetSubMeshIndex)) ||
-		(Static && !Static->GetStaticMaterials().IsValidIndex(Plan.TargetSubMeshIndex)))
-	{
-		AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Warning, TEXT("SerializedMaterialSlotsChanged"),
-			TEXT("Generated material slots no longer match decoded submeshes."), Renderer.Mesh.Guid);
-		return Result;
-	}
-
-	FlilToonAdditionalMaterialDrawBinding Binding;
-	Binding.Source = ElilToonAdditionalMaterialBindingSource::UnityImport;
-	Binding.ExpectedMesh = Mesh;
-	Binding.ImportIdentity = MakeUnitySerializedRendererKey(Renderer);
-	Binding.TargetMaterialSlotIndex = Plan.TargetSubMeshIndex;
-	Binding.TargetMaterialSlotName = Skeletal
-		? Skeletal->GetMaterials()[Plan.TargetSubMeshIndex].MaterialSlotName
-		: Static->GetStaticMaterials()[Plan.TargetSubMeshIndex].MaterialSlotName;
-	bool bValid = true;
-	if (Skeletal)
-	{
-		bValid = FillSkeletalAdditionalDrawLodLayouts(*Skeletal, Binding);
-	}
-	else if (const auto* Data = Static->GetRenderData())
-	{
-		for (const auto& Lod : Data->LODResources)
-		{
-			auto& Layout = Binding.ExpectedLodLayouts.AddDefaulted_GetRef();
-			for (const auto& Section : Lod.Sections) { Layout.EffectiveMaterialSlotIndicesBySection.Add(Section.MaterialIndex); }
-		}
-	}
-	else { bValid = false; }
-	bValid &= Binding.ExpectedLodLayouts.Num() == Source->SubMeshBySectionByLod.Num();
-	for (int32 Lod = 0; bValid && Lod < Binding.ExpectedLodLayouts.Num(); ++Lod)
-	{
-		const auto& Slots = Binding.ExpectedLodLayouts[Lod].EffectiveMaterialSlotIndicesBySection;
-		bValid &= Slots == Source->SubMeshBySectionByLod[Lod];
-		for (int32 Section = 0; bValid && Section < Slots.Num(); ++Section)
-		{
-			if (Slots[Section] != Plan.TargetSubMeshIndex) { continue; }
-			const bool bDrawable = Skeletal
-				? Skeletal->GetResourceForRendering()->LODRenderData[Lod].RenderSections[Section].NumTriangles > 0 &&
-					!Skeletal->GetResourceForRendering()->LODRenderData[Lod].RenderSections[Section].bDisabled
-				: Static->GetRenderData()->LODResources[Lod].Sections[Section].NumTriangles > 0;
-			if (!bDrawable) { continue; }
-			auto& Target = Binding.Sections.AddDefaulted_GetRef();
-			Target.LODIndex = Lod; Target.SectionIndex = Section;
-			Target.ExpectedMaterialSlotIndex = Slots[Section];
-			Target.ExpectedMaterialSlotName = Binding.TargetMaterialSlotName;
-		}
-	}
-	if (!bValid || Binding.Sections.IsEmpty())
-	{
-		Binding.ImportedResolution = ElilToonAdditionalMaterialBindingStatus::Unresolved;
-		AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Warning, TEXT("SerializedAdditionalMaterialUnresolved"),
-			TEXT("No proven drawable sections for the final source submesh; additional materials are retained without drawing."),
-			Renderer.Mesh.Guid, Renderer.Source ? Renderer.Source->UnityPath : FString(), Mesh);
-	}
-	for (const int32 Index : Plan.AdditionalMaterialIndices)
-	{
-		UMaterialInterface* Material = nullptr;
-		if (!ResolveEffectiveAdditionalDrawMaterial(Context, Renderer, nullptr, Index, Material))
-		{
-			Material = nullptr;
-			AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Warning, TEXT("SerializedAdditionalMaterialMissing"),
-				FString::Printf(TEXT("%s material %d is unresolved; like Unity, it is not drawn (its position is kept)."), *Renderer.RendererPath, Index),
-				Renderer.Mesh.Guid, Renderer.Source ? Renderer.Source->UnityPath : FString(), Mesh);
-		}
-		Binding.ImportedMaterials.Add(Material);
-	}
-	Result.Add(MoveTemp(Binding));
-	return Result;
-}
-
 TArray<FlilToonAdditionalMaterialDrawBinding>
 ResolveSkeletalMeshAdditionalMaterialDrawBindingsForPrefab(
 	FlilToonUnityPackageImportContext& Context,
@@ -825,17 +739,6 @@ ResolveSkeletalMeshAdditionalMaterialDrawBindingsForPrefab(
 	TArray<FlilToonAdditionalMaterialDrawBinding> Result;
 	if (!SkeletalMesh || Renderers.IsEmpty())
 	{
-		return Result;
-	}
-	if (Context.SerializedMeshMaterialLayouts.Contains(SkeletalMesh))
-	{
-		for (const auto* Renderer : Renderers)
-		{
-			if (Renderer && FindUnitySerializedSkeletalMesh(Context, *Renderer) == SkeletalMesh)
-			{
-				return ResolveSerializedAdditionalDraws(Context, *Renderer, SkeletalMesh, nullptr);
-			}
-		}
 		return Result;
 	}
 	const FString MeshGuid = FindSkeletalMeshUnityGuid(Context, SkeletalMesh);
@@ -1194,10 +1097,6 @@ ResolveStaticMeshAdditionalMaterialDrawBindingsForPrefab(
 	if (!Renderer || !StaticMesh || Renderer->bSkinned)
 	{
 		return Result;
-	}
-	if (Context.SerializedMeshMaterialLayouts.Contains(StaticMesh))
-	{
-		return ResolveSerializedAdditionalDraws(Context, *Renderer, nullptr, StaticMesh);
 	}
 	FString MeshGuid;
 	if (!FindUniqueStaticMeshGuidForAdditionalDraw(

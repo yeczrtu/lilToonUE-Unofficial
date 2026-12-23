@@ -1,6 +1,4 @@
 #include "lilToonUnityPackageImporterInternal.h"
-#include "UnitySerializedMesh.h"
-#include "UnityAnimationSequenceBuilder.h"
 #include "UnityFbxAssetImporter.h"
 #include "UnityImportedReferencePose.h"
 #include "UnityInitialStateAnimationBuilder.h"
@@ -785,10 +783,6 @@ TArray<USkeletalMesh*> GatherExactModelPlacementSkeletalMeshes(
 
 USkeletalMesh* FindBestSkeletalMesh(FlilToonUnityPackageImportContext& Context, const FUnityPrefabRendererData* Renderer)
 {
-	if (Renderer && Context.SerializedMeshGuids.Contains(Renderer->Mesh.Guid))
-	{
-		return FindUnitySerializedSkeletalMesh(Context, *Renderer);
-	}
 	if (!Renderer)
 	{
 		// A null renderer is the one package-level legacy query that has no Unity
@@ -1101,10 +1095,6 @@ UStaticMesh* FindBestStaticMesh(FlilToonUnityPackageImportContext& Context, cons
 			}
 		}
 		return nullptr;
-	}
-	if (Context.SerializedMeshGuids.Contains(Renderer->Mesh.Guid))
-	{
-		return Context.SerializedStaticMeshesByReference.FindRef(Renderer->Mesh.Guid + TEXT(":") + LexToString(Renderer->Mesh.FileId));
 	}
 	if (!Renderer->Mesh.IsValid())
 	{

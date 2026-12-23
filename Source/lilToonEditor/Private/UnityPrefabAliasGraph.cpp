@@ -11,7 +11,6 @@
 #include <initializer_list>
 
 #include "UnityPrefabInternal.h"
-#include "UnityAnimatorDescriptor.h"
 
 EUnityPrefabObjectKind ClassifyUnityModelPrefabObject(int64 FileId, const FString& Path)
 {
@@ -271,10 +270,6 @@ void ApplyUnityPrefabAliasOverrideState(
 	FUnityPrefabObjectAliasData& Alias)
 {
 	if (State.NameOverride.IsSet()) { Alias.Name = State.NameOverride.GetValue(); }
-	if (State.AnimatorRootMotionOverride.IsSet())
-	{
-		Alias.bAnimatorApplyRootMotion = State.AnimatorRootMotionOverride.GetValue(); Alias.bHasAnimatorRootMotionOverride = true;
-	}
 	if (State.bHasActiveOverride)
 	{
 		Alias.bActive = State.bActive;
@@ -306,17 +301,6 @@ void ApplyUnityPrefabAliasOverrideState(
 	{
 		Alias.AnimatorAvatarGuid = State.AnimatorAvatarGuid;
 		Alias.bHasAnimatorAvatarOverride = true;
-	}
-	if (State.bHasAnimatorControllerOverride)
-	{
-		Alias.AnimatorController = State.AnimatorController; Alias.bHasAnimatorControllerOverride = true;
-	}
-	for (const auto& Override : State.AnimatorDescriptorOverrides)
-	{
-		if (!ApplyUnityAnimatorDescriptorOverride(Alias.AnimatorDescriptor, Override))
-		{
-			Alias.AnimatorDescriptor.Unresolved.AddUnique(TEXT("Invalid Animator Descriptor modification: ") + Override.Property);
-		}
 	}
 }
 
@@ -988,14 +972,6 @@ private:
 					Variant,
 					Override.Target,
 					EUnityPrefabObjectKind::Animator);
-			}
-			for (const auto& Override : Variant.OrderedAnimatorControllerOverrides)
-			{
-				AddModelTargetEvidence(Variant, Override.Target, EUnityPrefabObjectKind::Animator);
-			}
-			for (const auto& Override : Variant.OrderedAnimatorRootMotionOverrides)
-			{
-				AddModelTargetEvidence(Variant, Override.Key, EUnityPrefabObjectKind::Animator);
 			}
 		}
 	}
@@ -1855,31 +1831,10 @@ private:
 					OverrideState.AnimatorAvatarGuid = Override.AvatarGuid;
 				}
 			}
-			for (const auto& Override : Variant.OrderedAnimatorControllerOverrides)
-			{
-				const int32 Index = ResolveOverrideAliasIndex(Override.Target, EUnityPrefabObjectKind::Animator);
-				if (OverrideStates.IsValidIndex(Index))
-				{
-					OverrideStates[Index].bHasAnimatorControllerOverride = true; OverrideStates[Index].AnimatorController = Override.Controller;
-				}
-			}
 			for (const auto& Override : Variant.OrderedNameOverrides)
 			{
 				const int32 Index = ResolveOverrideAliasIndex(Override.Key, EUnityPrefabObjectKind::GameObject);
 				if (OverrideStates.IsValidIndex(Index)) { OverrideStates[Index].NameOverride = Override.Value; }
-			}
-			for (const auto& Override : Variant.OrderedAnimatorRootMotionOverrides)
-			{
-				const int32 Index = ResolveOverrideAliasIndex(Override.Key, EUnityPrefabObjectKind::Animator);
-				if (OverrideStates.IsValidIndex(Index)) { OverrideStates[Index].AnimatorRootMotionOverride = Override.Value; }
-			}
-			for (const auto& Override : Variant.OrderedAnimatorDescriptorOverrides)
-			{
-				const int32 Index = ResolveOverrideAliasIndex(Override.Target, EUnityPrefabObjectKind::MonoBehaviour);
-				if (OverrideStates.IsValidIndex(Index))
-				{
-					OverrideStates[Index].AnimatorDescriptorOverrides.Add(Override);
-				}
 			}
 			for (const FUnityPrefabTransformComponentOverrideData& Override :
 				Variant.OrderedTransformOverrides)
@@ -1910,7 +1865,7 @@ private:
 				const EUnityPrefabObjectKind* ActualKind = SourceKindsByTargetKey.Find(TargetKey);
 				const int32 MatchCount = SourceAddressUseCounts.FindRef(TargetKey);
 				// m_Enabled is also serialized by Light and MonoBehaviour. Their values are
-				// composed by the light and secondary motion paths, not the renderer path above.
+				// not imported; the modification is not a broken renderer reference.
 				if (ActualKind && (*ActualKind == EUnityPrefabObjectKind::Light || *ActualKind == EUnityPrefabObjectKind::MonoBehaviour) &&
 					FCString::Strcmp(PropertyLabel, TEXT("m_Enabled")) == 0)
 				{
@@ -1994,14 +1949,6 @@ private:
 					Override.Target,
 					EUnityPrefabObjectKind::Animator,
 					TEXT("m_Avatar"));
-			}
-			for (const auto& Override : Variant.OrderedAnimatorControllerOverrides)
-			{
-				DiagnoseOverrideTarget(Override.Target, EUnityPrefabObjectKind::Animator, TEXT("m_Controller"));
-			}
-			for (const auto& Override : Variant.OrderedAnimatorRootMotionOverrides)
-			{
-				DiagnoseOverrideTarget(Override.Key, EUnityPrefabObjectKind::Animator, TEXT("m_ApplyRootMotion"));
 			}
 			for (const TPair<FString, FUnityPrefabTransformOverrideData>& Pair :
 				Variant.TransformOverridesByTargetKey)
@@ -2126,7 +2073,6 @@ private:
 					const FUnityPrefabObjectAliasData& Explicit = *ExplicitMatches[0];
 					Alias.LocalFileId = Explicit.LocalFileId;
 					Alias.bExplicitSerializedMapping = true;
-					for (const auto& Field : Explicit.LightProperties) { Alias.LightProperties.Add(Field.Key, Field.Value); }
 					if (Explicit.bHasMeshReference) { Alias.bHasMeshReference = true; Alias.MeshReference = Explicit.MeshReference; }
 					if (Explicit.bHasBoneReferences) { Alias.bHasBoneReferences = true; Alias.BoneReferences = Explicit.BoneReferences; }
 					if (Explicit.bHasRootBoneReference) { Alias.bHasRootBoneReference = true; Alias.RootBoneReference = Explicit.RootBoneReference; }
@@ -2198,16 +2144,6 @@ private:
 						Alias.AnimatorAvatarGuid = Explicit.AnimatorAvatarGuid;
 						Alias.bHasAnimatorAvatarOverride = true;
 					}
-					if (Explicit.bHasAnimatorControllerOverride)
-					{
-						Alias.AnimatorController = Explicit.AnimatorController; Alias.bHasAnimatorControllerOverride = true;
-					}
-					if (Explicit.bHasAnimatorRootMotionOverride)
-					{
-						Alias.bAnimatorApplyRootMotion = Explicit.bAnimatorApplyRootMotion; Alias.bHasAnimatorRootMotionOverride = true;
-					}
-					if (Explicit.AnimatorDescriptor.bPresent) { Alias.AnimatorDescriptor = Explicit.AnimatorDescriptor; }
-					if (Explicit.SecondaryMotion.bPresent) { Alias.SecondaryMotion = Explicit.SecondaryMotion; }
 					if (Alias.LocalFileId != ComposedFileId)
 					{
 						++ExplicitMismatchCount;

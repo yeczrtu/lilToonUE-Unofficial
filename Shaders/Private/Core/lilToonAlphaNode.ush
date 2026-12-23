@@ -1,0 +1,10 @@
+// Body of the host material's "Alpha" node: the alpha of the surface, after the alpha mask. The engine's
+// depth, velocity and shadow passes clip with it, and lilToon's own pass blends with it, so the three agree.
+// Declares lilAlpha, which the node returns.
+const float2 AlphaUV = LilTransformUVAnimated(UV, MainTexST, MainTexScrollRotate, Time);
+float lilAlpha = Texture2DSample(MainTex, MainTexSampler, AlphaUV).a * BaseColor.a;
+if (LIL_ON(UseAlphaMask))
+{
+	const float Mask = Texture2DSample(AlphaMask, MainTexSampler, LilTransformUV(AlphaUV, AlphaMaskST)).r;
+	lilAlpha = LilApplyAlphaMask(lilAlpha, Mask, AlphaMaskMode, AlphaMaskScale, AlphaMaskValue);
+}

@@ -2,7 +2,6 @@
 
 #include "UnityImportReferenceTypes.h"
 #include "UnityLocalTransformMapping.h"
-#include "UnitySecondaryMotionTypes.h"
 
 struct FUnityPrefabRendererData
 {
@@ -113,430 +112,6 @@ struct FUnityPrefabRendererData
 	}
 };
 
-struct FUnityParticleCurveKey
-{
-	float Time = 0.0f;
-	float Value = 0.0f;
-};
-
-struct FUnityParticleFloatCurve
-{
-	float Scalar = 0.0f;
-	float MinScalar = 0.0f;
-	int32 MinMaxState = -1;
-	TArray<FUnityParticleCurveKey> MaxCurveKeys;
-	TArray<FUnityParticleCurveKey> MinCurveKeys;
-
-	float GetCurveMaxValue(const TArray<FUnityParticleCurveKey>& Keys, float DefaultValue) const
-	{
-		bool bHasValue = false;
-		float Result = DefaultValue;
-		for (const FUnityParticleCurveKey& Key : Keys)
-		{
-			Result = bHasValue ? FMath::Max(Result, Key.Value) : Key.Value;
-			bHasValue = true;
-		}
-		return Result;
-	}
-
-	float GetMaxCurveValue(float DefaultValue) const
-	{
-		bool bHasValue = false;
-		float Result = DefaultValue;
-		for (const FUnityParticleCurveKey& Key : MaxCurveKeys)
-		{
-			Result = bHasValue ? FMath::Max(Result, Key.Value) : Key.Value;
-			bHasValue = true;
-		}
-		for (const FUnityParticleCurveKey& Key : MinCurveKeys)
-		{
-			Result = bHasValue ? FMath::Max(Result, Key.Value) : Key.Value;
-			bHasValue = true;
-		}
-		return Result;
-	}
-
-	float GetFirstCurveValue(const TArray<FUnityParticleCurveKey>& Keys, float DefaultValue) const
-	{
-		return Keys.Num() > 0 ? Keys[0].Value : DefaultValue;
-	}
-
-	float GetConstant(float DefaultValue) const
-	{
-		if (MinMaxState < 0)
-		{
-			return DefaultValue;
-		}
-		if (MinMaxState == 0)
-		{
-			return Scalar;
-		}
-		if (MinMaxState == 1)
-		{
-			return Scalar;
-		}
-		if (MinMaxState == 2)
-		{
-			const float MaxValue = GetFirstCurveValue(MaxCurveKeys, 1.0f) * Scalar;
-			const float MinValue = GetFirstCurveValue(MinCurveKeys, 1.0f) * MinScalar;
-			return (MaxValue + MinValue) * 0.5f;
-		}
-		if (MinMaxState == 3)
-		{
-			return (Scalar + MinScalar) * 0.5f;
-		}
-		if (MaxCurveKeys.Num() > 0)
-		{
-			return MaxCurveKeys[0].Value;
-		}
-		if (MinScalar != 0.0f)
-		{
-			return MinScalar;
-		}
-		return DefaultValue;
-	}
-
-	float GetMaximum(float DefaultValue) const
-	{
-		if (MinMaxState < 0)
-		{
-			return DefaultValue;
-		}
-		if (MinMaxState == 0)
-		{
-			return Scalar;
-		}
-		if (MinMaxState == 1)
-		{
-			return Scalar * GetMaxCurveValue(1.0f);
-		}
-		if (MinMaxState == 2)
-		{
-			const float MaxValue = Scalar * GetCurveMaxValue(MaxCurveKeys, 1.0f);
-			const float MinValue = MinScalar * GetCurveMaxValue(MinCurveKeys, 1.0f);
-			return FMath::Max(MaxValue, MinValue);
-		}
-		if (MinMaxState == 3)
-		{
-			return FMath::Max(Scalar, MinScalar);
-		}
-		return GetConstant(DefaultValue);
-	}
-
-	/**
-	 * Per-particle value range at emission. Curve modes are sampled at their
-	 * first key because Unity evaluates them at the system's normalized time.
-	 */
-	void GetStartRange(float DefaultValue, float& OutMin, float& OutMax) const
-	{
-		switch (MinMaxState)
-		{
-		case 0:
-			OutMin = OutMax = Scalar;
-			break;
-		case 1:
-			OutMin = OutMax = GetFirstCurveValue(MaxCurveKeys, 1.0f) * Scalar;
-			break;
-		case 2:
-			OutMin = GetFirstCurveValue(MinCurveKeys, 1.0f) * MinScalar;
-			OutMax = GetFirstCurveValue(MaxCurveKeys, 1.0f) * Scalar;
-			break;
-		case 3:
-			OutMin = MinScalar;
-			OutMax = Scalar;
-			break;
-		default:
-			OutMin = OutMax = GetConstant(DefaultValue);
-			break;
-		}
-		if (OutMin > OutMax)
-		{
-			Swap(OutMin, OutMax);
-		}
-	}
-};
-
-struct FUnityParticleGradientColorKey
-{
-	float Time = 0.0f;
-	FLinearColor Color = FLinearColor::White;
-};
-
-struct FUnityParticleGradientAlphaKey
-{
-	float Time = 0.0f;
-	float Alpha = 1.0f;
-};
-
-struct FUnityParticleGradient
-{
-	TArray<FUnityParticleGradientColorKey> ColorKeys;
-	TArray<FUnityParticleGradientAlphaKey> AlphaKeys;
-	/** Unity GradientMode.Fixed steps between keys instead of blending. */
-	bool bFixed = false;
-
-	bool IsValid() const
-	{
-		return ColorKeys.Num() > 0 || AlphaKeys.Num() > 0;
-	}
-
-	template <typename KeyType, typename ValueType>
-	static ValueType EvaluateKeys(
-		const TArray<KeyType>& Keys,
-		float Time,
-		bool bFixedKeys,
-		ValueType DefaultValue,
-		ValueType KeyType::* Member)
-	{
-		if (Keys.Num() == 0)
-		{
-			return DefaultValue;
-		}
-		if (Time <= Keys[0].Time)
-		{
-			return Keys[0].*Member;
-		}
-		for (int32 Index = 1; Index < Keys.Num(); ++Index)
-		{
-			const KeyType& Next = Keys[Index];
-			if (Time <= Next.Time)
-			{
-				if (bFixedKeys)
-				{
-					return Next.*Member;
-				}
-				const KeyType& Previous = Keys[Index - 1];
-				const float Span = Next.Time - Previous.Time;
-				const float Alpha = Span > UE_SMALL_NUMBER ? (Time - Previous.Time) / Span : 1.0f;
-				return FMath::Lerp(Previous.*Member, Next.*Member, Alpha);
-			}
-		}
-		return Keys.Last().*Member;
-	}
-
-	FLinearColor Evaluate(float Time) const
-	{
-		FLinearColor Result = EvaluateKeys(
-			ColorKeys,
-			Time,
-			bFixed,
-			FLinearColor::White,
-			&FUnityParticleGradientColorKey::Color);
-		Result.A = EvaluateKeys(
-			AlphaKeys,
-			Time,
-			bFixed,
-			1.0f,
-			&FUnityParticleGradientAlphaKey::Alpha);
-		return Result;
-	}
-
-	/** Sorted union of the color and alpha key times, always including 0 and 1. */
-	TArray<float> GetKeyTimes() const
-	{
-		TArray<float> Times = { 0.0f, 1.0f };
-		for (const FUnityParticleGradientColorKey& Key : ColorKeys)
-		{
-			Times.AddUnique(FMath::Clamp(Key.Time, 0.0f, 1.0f));
-		}
-		for (const FUnityParticleGradientAlphaKey& Key : AlphaKeys)
-		{
-			Times.AddUnique(FMath::Clamp(Key.Time, 0.0f, 1.0f));
-		}
-		Times.Sort();
-		return Times;
-	}
-};
-
-struct FUnityParticleColorCurve
-{
-	/** Unity ParticleSystemGradientMode: Color, Gradient, TwoColors, TwoGradients, RandomColor. */
-	int32 MinMaxState = -1;
-	FLinearColor MaxColor = FLinearColor::White;
-	FLinearColor MinColor = FLinearColor::White;
-	FUnityParticleGradient MaxGradient;
-	FUnityParticleGradient MinGradient;
-
-	FLinearColor GetConstant(const FLinearColor& DefaultValue) const
-	{
-		if (MinMaxState < 0)
-		{
-			return DefaultValue;
-		}
-		if (MinMaxState == 2)
-		{
-			return FLinearColor(
-				(MinColor.R + MaxColor.R) * 0.5f,
-				(MinColor.G + MaxColor.G) * 0.5f,
-				(MinColor.B + MaxColor.B) * 0.5f,
-				(MinColor.A + MaxColor.A) * 0.5f);
-		}
-		if ((MinMaxState == 1 || MinMaxState == 3 || MinMaxState == 4) && MaxGradient.IsValid())
-		{
-			return MaxGradient.Evaluate(0.0f);
-		}
-		return MaxColor;
-	}
-
-	/** Per-particle color range at emission; gradient modes sample time 0. */
-	void GetStartRange(const FLinearColor& DefaultValue, FLinearColor& OutMin, FLinearColor& OutMax) const
-	{
-		switch (MinMaxState)
-		{
-		case 2:
-			OutMin = MinColor;
-			OutMax = MaxColor;
-			break;
-		case 3:
-			OutMin = MinGradient.IsValid() ? MinGradient.Evaluate(0.0f) : MinColor;
-			OutMax = MaxGradient.IsValid() ? MaxGradient.Evaluate(0.0f) : MaxColor;
-			break;
-		case 4:
-			OutMin = MaxGradient.IsValid() ? MaxGradient.Evaluate(0.0f) : MinColor;
-			OutMax = MaxGradient.IsValid() ? MaxGradient.Evaluate(1.0f) : MaxColor;
-			break;
-		default:
-			OutMin = OutMax = GetConstant(DefaultValue);
-			break;
-		}
-	}
-
-	/** Gradient sampled over particle lifetime by Color over Lifetime. */
-	const FUnityParticleGradient* GetLifetimeGradient() const
-	{
-		if ((MinMaxState == 1 || MinMaxState == 3) && MaxGradient.IsValid())
-		{
-			return &MaxGradient;
-		}
-		return nullptr;
-	}
-};
-
-struct FUnityParticleBurst
-{
-	float Time = 0.0f;
-	FUnityParticleFloatCurve Count;
-	int32 CycleCount = 1;
-	float RepeatInterval = 0.01f;
-	float Probability = 1.0f;
-};
-
-/**
- * One Transform the effective particle hierarchy passes through, nearest
- * first. After a ParentConstraint the chain continues at the constraint
- * source, because that source drives the particle at runtime.
- */
-struct FUnityParticlePlacementAnchor
-{
-	FString Name;
-	FString Path;
-	FVector PrefabPosition = FVector::ZeroVector;
-	FVector4 PrefabRotation = FVector4(0.0, 0.0, 0.0, 1.0);
-	FVector PrefabScale = FVector::OneVector;
-};
-
-struct FUnityParticleVectorCurve
-{
-	FUnityParticleFloatCurve X;
-	FUnityParticleFloatCurve Y;
-	FUnityParticleFloatCurve Z;
-};
-
-struct FUnityParticleSystemData
-{
-	FUnityPackageFileEntry* Source = nullptr;
-	FString Name;
-	FString ParticlePath;
-	int64 UnityFileId = 0;
-	int64 RendererFileId = 0;
-	int64 GameObjectFileId = 0;
-	int64 TransformFileId = 0;
-	FUnityObjectRefLite RendererMaterial;
-	bool bActive = true;
-	bool bRendererEnabled = true;
-	bool bLooping = true;
-	bool bPlayOnAwake = true;
-	bool bPrewarm = false;
-	float LengthInSeconds = 5.0f;
-	float SimulationSpeed = 1.0f;
-	/** Unity ParticleSystemScalingMode: Hierarchy, Local, Shape. */
-	int32 ScalingMode = 0;
-	/** Unity moveWithTransform (ParticleSystemSimulationSpace): Local, World, Custom. */
-	int32 SimulationSpace = 0;
-	int32 RenderMode = 0;
-	/** Unity ParticleSystemRenderSpace: View, World, Local, Facing, Velocity. */
-	int32 RenderAlignment = 0;
-	int32 MaxParticles = 1000;
-	FUnityParticleFloatCurve StartDelay;
-	FUnityParticleFloatCurve StartLifetime;
-	FUnityParticleFloatCurve StartSpeed;
-	FUnityParticleFloatCurve StartSize;
-	FUnityParticleFloatCurve StartSizeY;
-	bool bStartSize3D = false;
-	FUnityParticleFloatCurve StartRotation;
-	FUnityParticleColorCurve StartColor;
-	FUnityParticleFloatCurve GravityModifier;
-	FUnityParticleFloatCurve EmissionRateOverTime;
-	TArray<FUnityParticleBurst> Bursts;
-	bool bShapeEnabled = false;
-	int32 ShapeType = 0;
-	float ShapeAngleDegrees = 0.0f;
-	float ShapeRadius = 0.0f;
-	float ShapeRandomDirectionAmount = 0.0f;
-	float ShapeSphericalDirectionAmount = 0.0f;
-	/** ShapeModule m_Position/m_Rotation (Euler degrees)/m_Scale, in particle-system local space. */
-	FVector ShapePosition = FVector::ZeroVector;
-	FVector ShapeRotationEuler = FVector::ZeroVector;
-	FVector ShapeScale = FVector::OneVector;
-	bool bColorOverLifetimeEnabled = false;
-	FUnityParticleColorCurve ColorOverLifetime;
-	bool bSizeOverLifetimeEnabled = false;
-	bool bSizeOverLifetimeSeparateAxes = false;
-	FUnityParticleFloatCurve SizeOverLifetime;
-	FUnityParticleFloatCurve SizeOverLifetimeY;
-	bool bRotationOverLifetimeEnabled = false;
-	FUnityParticleVectorCurve RotationOverLifetime;
-	bool bVelocityOverLifetimeEnabled = false;
-	bool bVelocityOverLifetimeInWorldSpace = false;
-	FUnityParticleVectorCurve VelocityOverLifetime;
-	bool bForceOverLifetimeEnabled = false;
-	bool bForceOverLifetimeInWorldSpace = false;
-	FUnityParticleVectorCurve ForceOverLifetime;
-	bool bTextureSheetAnimationEnabled = false;
-	FUnityParticleFloatCurve TextureSheetFrameOverTime;
-	FUnityParticleFloatCurve TextureSheetStartFrame;
-	int32 TextureSheetTilesX = 1;
-	int32 TextureSheetTilesY = 1;
-	int32 TextureSheetAnimationType = 0;
-	int32 TextureSheetCycles = 1;
-	int32 TextureSheetRowMode = 0;
-	int32 TextureSheetRowIndex = 0;
-	bool bHasLocalTransform = false;
-	FVector LocalPosition = FVector::ZeroVector;
-	FVector4 LocalRotation = FVector4(0.0, 0.0, 0.0, 1.0);
-	FVector LocalScale = FVector::OneVector;
-	/**
-	 * Prefab-root TRS after active ParentConstraints are applied. Scale is the
-	 * particle's own hierarchy scale, which ParentConstraint never changes.
-	 */
-	bool bHasPrefabTransform = false;
-	FVector PrefabPosition = FVector::ZeroVector;
-	FVector4 PrefabRotation = FVector4(0.0, 0.0, 0.0, 1.0);
-	FVector PrefabScale = FVector::OneVector;
-	/** Ancestors of the effective hierarchy, nearest first, used to find a bone to follow. */
-	TArray<FUnityParticlePlacementAnchor> PlacementAnchors;
-	bool bPlacementUsesParentConstraint = false;
-	/** A constraint used weights, axis masks or several sources that are only approximated. */
-	bool bPlacementConstraintApproximated = false;
-	/** Same meaning as the FUnityPrefabRendererData fields of the same name. */
-	FUnityObjectRefLite PrefabAttachmentSourceObject;
-	FString PrefabAttachmentInstanceIdentity;
-	bool bHasPrefabAttachmentTransform = false;
-	FVector PrefabAttachmentPosition = FVector::ZeroVector;
-	FVector4 PrefabAttachmentRotation = FVector4(0.0, 0.0, 0.0, 1.0);
-	FVector PrefabAttachmentScale = FVector::OneVector;
-};
-
 struct FUnityPrefabMaterialOverrideData
 {
 	FUnityObjectRefLite Target;
@@ -574,13 +149,6 @@ struct FUnityPrefabAnimatorAvatarOverrideData
 	int32 Order = 0;
 };
 
-struct FUnityPrefabAnimatorControllerOverrideData
-{
-	FUnityObjectRefLite Target;
-	FUnityObjectRefLite Controller;
-	int32 Order = 0;
-};
-
 enum class EUnityPrefabRendererArrayKind : uint8
 {
 	Materials,
@@ -607,30 +175,6 @@ enum class EUnityPrefabObjectKind : uint8
 	MonoBehaviour,
 	MeshFilter,
 	Light
-};
-
-struct FUnityAnimatorDescriptorSlot
-{
-	int32 Type = 0;
-	bool bDefault = true;
-	FUnityObjectRefLite Controller;
-};
-
-struct FUnityAnimatorDescriptorData
-{
-	bool bPresent = false;
-	bool bCustomize = false;
-	TArray<FUnityAnimatorDescriptorSlot> BaseLayers;
-	TArray<FUnityAnimatorDescriptorSlot> SpecialLayers;
-	TArray<FString> Unresolved;
-};
-
-struct FUnityAnimatorDescriptorOverride
-{
-	FUnityObjectRefLite Target;
-	FString Property;
-	int32 Value = 0;
-	FUnityObjectRefLite Reference;
 };
 
 struct FUnityPrefabTransformOverrideData
@@ -662,13 +206,6 @@ struct FUnityPrefabTransformComponentOverrideData
 
 struct FUnityPrefabVariantData
 {
-	struct FLightOverride
-	{
-		FUnityObjectRefLite Target;
-		FString Property;
-		FString Value;
-	};
-	TArray<FLightOverride> LightOverrides;
 	struct FReferenceOverride
 	{
 		FUnityObjectRefLite Target;
@@ -718,11 +255,6 @@ struct FUnityPrefabVariantData
 	TArray<FUnityPrefabBlendShapeOverrideData> OrderedBlendShapeOverrides;
 	TArray<FUnityPrefabRendererArraySizeOverrideData> OrderedRendererArraySizeOverrides;
 	TArray<FUnityPrefabAnimatorAvatarOverrideData> OrderedAnimatorAvatarOverrides;
-	TArray<FUnityPrefabAnimatorControllerOverrideData> OrderedAnimatorControllerOverrides;
-	TArray<TPair<FUnityObjectRefLite, bool>> OrderedAnimatorRootMotionOverrides;
-	TArray<FUnityAnimatorDescriptorOverride> OrderedAnimatorDescriptorOverrides;
-	/** Secondary motion field modifications in Unity order; targets are resolved at composition. */
-	TArray<FUnitySecondaryMotionOverride> SecondaryMotionOverrides;
 	TArray<TPair<FUnityObjectRefLite, FString>> OrderedNameOverrides;
 	TArray<FUnityPrefabTransformComponentOverrideData> OrderedTransformOverrides;
 };
@@ -734,8 +266,6 @@ struct FUnityPrefabVariantData
  */
 struct FUnityPrefabObjectAliasData
 {
-	/** Present serialized Light fields, composed before numeric validation at Scene creation. */
-	TMap<FString, FString> LightProperties;
 	bool bRemoved = false;
 	bool bHasMeshReference = false;
 	FUnityObjectRefLite MeshReference;
@@ -837,12 +367,6 @@ struct FUnityPrefabObjectAliasData
 	}
 	FString AnimatorAvatarGuid;
 	bool bHasAnimatorAvatarOverride = false;
-	FUnityObjectRefLite AnimatorController;
-	bool bHasAnimatorControllerOverride = false;
-	bool bAnimatorApplyRootMotion = true;
-	bool bHasAnimatorRootMotionOverride = false;
-	FUnityAnimatorDescriptorData AnimatorDescriptor;
-	FUnitySecondaryMotionComponentData SecondaryMotion;
 };
 
 struct FUnityPrefabGameObjectData

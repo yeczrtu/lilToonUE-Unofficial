@@ -2,7 +2,6 @@
 #include "UnityModelMaterialDefaults.h"
 #include "UnityMaterialSlotResolverInternal.h"
 #include "UnityFbxAssetImporter.h"
-#include "UnitySerializedMesh.h"
 #include "UnityModelMetaParser.h"
 #include "UnityPackageDiagnostics.h"
 #include "UnityPackagePathResolver.h"
@@ -244,22 +243,6 @@ TArray<UMaterialInterface*> ResolveCanonicalSkeletalMeshAssetMaterials(
 		Context.CanonicalSkeletalMeshAssetMaterials.Find(SkeletalMesh))
 	{
 		return *CachedMaterials;
-	}
-
-	if (Context.SerializedMeshMorphChannels.Contains(SkeletalMesh))
-	{
-		for (const auto& Renderer : Context.PrefabRenderers)
-		{
-			if (FindUnitySerializedSkeletalMesh(Context, Renderer) != SkeletalMesh) { continue; }
-			for (int32 I = 0; I < SkeletalMesh->GetMaterials().Num(); ++I)
-			{
-				UMaterialInterface* Material = Renderer.Materials.IsValidIndex(I)
-					? FindImportedMaterialByRef(Context, Renderer.Materials[I]) : nullptr;
-				Materials.Add(Material ? Material : UMaterial::GetDefaultMaterial(MD_Surface));
-			}
-			Context.CanonicalSkeletalMeshAssetMaterials.Add(SkeletalMesh, Materials);
-			return Materials;
-		}
 	}
 
 	const FString MeshGuid = FindSkeletalMeshUnityGuid(Context, SkeletalMesh);
@@ -575,63 +558,51 @@ TArray<UMaterialInterface*> ResolveStaticMeshMaterials(FlilToonUnityPackageImpor
 	TArray<FString> RuleGaps;
 	RuleGaps.Init(FString(), Materials.Num());
 	const FString RendererLabel = GetUnityRendererLabel(Renderer);
-	if (StaticMesh && Context.SerializedMeshMaterialLayouts.Contains(StaticMesh))
+	TArray<int32> UnityIndexBySlot;
+	TArray<FString> FbxMaterialNameBySlot;
+	FString ProvenanceReason = TEXT("No Renderer or StaticMesh.");
+	if (Renderer && StaticMesh &&
+		BuildExactStaticSlotUnityMaterialIndices(
+			Context,
+			*Renderer,
+			*StaticMesh,
+			UnityIndexBySlot,
+			ProvenanceReason,
+			&FbxMaterialNameBySlot))
 	{
-		// A YAML Mesh keeps Unity's submesh order as its slot order.
-		for (int32 SlotIndex = 0; SlotIndex < RendererMaterials.Num() && SlotIndex < Materials.Num(); ++SlotIndex)
+		for (int32 SlotIndex = 0; SlotIndex < Materials.Num(); ++SlotIndex)
 		{
-			Materials[SlotIndex] = RendererMaterials[SlotIndex];
+			Materials[SlotIndex] = ResolveUnityStaticRendererSubmeshMaterial(
+				Context,
+				*Renderer,
+				UnityIndexBySlot[SlotIndex],
+				FbxMaterialNameBySlot[SlotIndex],
+				RuleGaps[SlotIndex]);
 			SlotSettled[SlotIndex] = Materials[SlotIndex] != nullptr;
 		}
 	}
 	else
 	{
-		TArray<int32> UnityIndexBySlot;
-		TArray<FString> FbxMaterialNameBySlot;
-		FString ProvenanceReason = TEXT("No Renderer or StaticMesh.");
-		if (Renderer && StaticMesh &&
-			BuildExactStaticSlotUnityMaterialIndices(
+		const FString Gap = TEXT("the slots are not mapped to Unity submeshes. ") + ProvenanceReason;
+		for (int32 SlotIndex = 0; SlotIndex < Materials.Num(); ++SlotIndex)
+		{
+			RuleGaps[SlotIndex] = Gap;
+			if (!RendererMaterials.IsValidIndex(SlotIndex) || !RendererMaterials[SlotIndex])
+			{
+				continue;
+			}
+			Materials[SlotIndex] = RendererMaterials[SlotIndex];
+			ReportUnityMaterialSlotGuessed(
 				Context,
-				*Renderer,
-				*StaticMesh,
-				UnityIndexBySlot,
-				ProvenanceReason,
-				&FbxMaterialNameBySlot))
-		{
-			for (int32 SlotIndex = 0; SlotIndex < Materials.Num(); ++SlotIndex)
-			{
-				Materials[SlotIndex] = ResolveUnityStaticRendererSubmeshMaterial(
-					Context,
-					*Renderer,
-					UnityIndexBySlot[SlotIndex],
-					FbxMaterialNameBySlot[SlotIndex],
-					RuleGaps[SlotIndex]);
-				SlotSettled[SlotIndex] = Materials[SlotIndex] != nullptr;
-			}
-		}
-		else
-		{
-			const FString Gap = TEXT("the slots are not mapped to Unity submeshes. ") + ProvenanceReason;
-			for (int32 SlotIndex = 0; SlotIndex < Materials.Num(); ++SlotIndex)
-			{
-				RuleGaps[SlotIndex] = Gap;
-				if (!RendererMaterials.IsValidIndex(SlotIndex) || !RendererMaterials[SlotIndex])
-				{
-					continue;
-				}
-				Materials[SlotIndex] = RendererMaterials[SlotIndex];
-				ReportUnityMaterialSlotGuessed(
-					Context,
-					RendererLabel,
-					StaticMesh ? StaticMesh->GetStaticMaterials()[SlotIndex].MaterialSlotName.ToString() : FString::Printf(TEXT("Slot %d"), SlotIndex),
-					Materials[SlotIndex],
-					FString::Printf(TEXT("m_Materials[%d] taken by UE slot order"), SlotIndex),
-					Gap,
-					Renderer && Renderer->Source ? Renderer->Source->UnityGuid : FString(),
-					Renderer && Renderer->Source ? Renderer->Source->UnityPath : FString(),
-					StaticMesh);
-				SlotSettled[SlotIndex] = true;
-			}
+				RendererLabel,
+				StaticMesh ? StaticMesh->GetStaticMaterials()[SlotIndex].MaterialSlotName.ToString() : FString::Printf(TEXT("Slot %d"), SlotIndex),
+				Materials[SlotIndex],
+				FString::Printf(TEXT("m_Materials[%d] taken by UE slot order"), SlotIndex),
+				Gap,
+				Renderer && Renderer->Source ? Renderer->Source->UnityGuid : FString(),
+				Renderer && Renderer->Source ? Renderer->Source->UnityPath : FString(),
+				StaticMesh);
+			SlotSettled[SlotIndex] = true;
 		}
 	}
 	const TArray<UMaterialInterface*> MaterialsBeforeNameChain = Materials;
@@ -1332,27 +1303,6 @@ TArray<UMaterialInterface*> ResolveSkeletalMeshMaterialsForPrefab(
 	USkeletalMesh* SkeletalMesh,
 	bool bHasCompleteRendererInventory)
 {
-	if (Context.SerializedMeshMorphChannels.Contains(SkeletalMesh))
-	{
-		TArray<UMaterialInterface*> Result;
-		for (const FUnityPrefabRendererData* R : Renderers)
-		{
-			if (!R || FindUnitySerializedSkeletalMesh(Context, *R) != SkeletalMesh) { continue; }
-			for (int32 I = 0; I < SkeletalMesh->GetMaterials().Num(); ++I)
-			{
-				UMaterialInterface* Material = R->Materials.IsValidIndex(I) ? FindImportedMaterialByRef(Context, R->Materials[I]) : nullptr;
-				if (!Material)
-				{
-					AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Warning, TEXT("SerializedMeshMaterialMissing"),
-						FString::Printf(TEXT("Renderer %s material slot %d has no imported material."), *R->RendererPath, I), R->Mesh.Guid, R->Source ? R->Source->UnityPath : FString());
-					Material = UMaterial::GetDefaultMaterial(MD_Surface);
-				}
-				Result.Add(Material);
-			}
-			return Result;
-		}
-	}
-
 	const FString SkeletalMeshGuid =
 		FindSkeletalMeshUnityGuid(Context, SkeletalMesh);
 	TArray<UMaterialInterface*> Materials;
@@ -1645,8 +1595,7 @@ TArray<UMaterialInterface*> ResolveSceneStaticMeshMaterials(
 	TArray<int32> UnityIndexBySlot;
 	TArray<FString> FbxMaterialNameBySlot;
 	FString ProvenanceReason;
-	const bool bExact = Context.SerializedMeshMaterialLayouts.Contains(StaticMesh) ||
-		BuildExactStaticSlotUnityMaterialIndices(
+	const bool bExact = BuildExactStaticSlotUnityMaterialIndices(
 			Context,
 			Renderer,
 			*StaticMesh,
@@ -1657,16 +1606,7 @@ TArray<UMaterialInterface*> ResolveSceneStaticMeshMaterials(
 	{
 		FString Detail;
 		UMaterialInterface* Material = nullptr;
-		if (Context.SerializedMeshMaterialLayouts.Contains(StaticMesh))
-		{
-			// A YAML Mesh keeps Unity's submesh order as its slot order.
-			Material = Renderer.Materials.IsValidIndex(SlotIndex)
-				? (Renderer.Materials[SlotIndex].IsValid()
-					? static_cast<UMaterialInterface*>(FindImportedMaterialByRef(Context, Renderer.Materials[SlotIndex], &Detail))
-					: UMaterial::GetDefaultMaterial(MD_Surface))
-				: GetOrCreateInvisibleMaterial(Context);
-		}
-		else if (bExact)
+		if (bExact)
 		{
 			Material = ResolveUnityStaticRendererSubmeshMaterial(
 				Context,

@@ -1,0 +1,26 @@
+// Body of the host material's "Outline Vertex" node: the offset of an outline vertex, in cm of world space.
+// Writes GLilOutline. OffsetWS is evaluated for the current tangent frame; the velocity path calls the
+// width and direction again through it.
+#if LILTOON_CORE_PASS && VERTEXSHADER
+{
+	const float2 WidthUV = LilTransformUV(Parameters.TexCoords[0].xy, MainTexST);
+	float Width = OutlineWidth * OutlineWidthMask.SampleLevel(View.MaterialTextureBilinearWrapedSampler, WidthUV, 0).r;
+	if (OutlineVertexR2Width > 0.5f) Width *= OutlineVertexR2Width > 1.5f ? Parameters.VertexColor.a : Parameters.VertexColor.r;
+	float3 Direction = normalize(Parameters.TangentToWorld[2]);
+	if (LIL_ON(UseOutlineVector))
+	{
+		const float4 Sample = OutlineVectorTex.SampleLevel(View.MaterialTextureBilinearWrapedSampler, WidthUV, 0);
+		Direction = mul(LilUnpackNormal(Sample, OutlineVectorScale), Parameters.TangentToWorld);
+	}
+	if (OutlineVertexR2Width > 1.5f)
+	{
+		// The bitangent is flipped with the V of the UVs; vertex colors hold Unity's direction.
+		Direction = mul((Parameters.VertexColor.rgb * 2.0f - 1.0f) * float3(1.0f, -1.0f, 1.0f), Parameters.TangentToWorld);
+	}
+	GLilOutline.Width = Width;
+	GLilOutline.FixWidth = OutlineFixWidth;
+	GLilOutline.Direction = Direction;
+	GLilOutline.ZBias = OutlineZBias;
+	GLilOutline.bDeleteEmpty = OutlineDeleteMesh > 0.5f;
+}
+#endif

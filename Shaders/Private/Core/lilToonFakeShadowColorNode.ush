@@ -1,0 +1,11 @@
+// Body of the Fake Shadow material's color node: the factor what is behind it is multiplied by.
+#if LILTOON_CORE_PASS && PIXELSHADER
+{
+	const float2 MainUV = LilTransformUVAnimated(UV, MainTexST, MainTexScrollRotate, ResolvedView.GameTime);
+	const float4 Factor = MainTex.Sample(MainTexSampler, MainUV) * BaseColor;
+	GLilSurface.Color = Factor.rgb;
+	GLilSurface.Alpha = Factor.a;
+	GLilSurface.Cutoff = -1.0f;
+	GLilSurface.Normal = float3(0.0f, 0.0f, 1.0f);
+}
+#endif

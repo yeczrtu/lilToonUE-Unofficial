@@ -3,8 +3,6 @@
 
 #include "UnityAssetImportUtilities.h"
 #include "UnityInterchangeBoneIdentityPipeline.h"
-#include "UnityHumanoidControlRigBuilder.h"
-#include "UnityAnimatorParser.h"
 #include "UnityModelMetaParser.h"
 #include "UnityPackageDiagnostics.h"
 #include "UnityPackageImporterLog.h"
@@ -568,17 +566,6 @@ bool NeedsUnityInterchangeBoneIdentityCapture(
 	const FlilToonUnityPackageImportContext& Context,
 	const FString& SourceGuid)
 {
-	// Humanoid authoring assets need exact identities even when the package has no
-	// clips or prefab overrides. Capture while the Interchange node graph exists.
-	if (Context.Options.bCreateHumanoidControlRig || Context.Options.bCreateHumanoidRetargetAssets)
-	{
-		const FUnityModelImportSettings* Settings = Context.ModelImportSettingsByGuid.Find(SourceGuid);
-		if (Settings && Settings->bHasAnimationType && Settings->AnimationType == 3) { return true; }
-	}
-	// Clip conversion needs the translated hierarchy even without Prefab overrides.
-	if (Context.Options.bImportUnityAnimationClips && !Context.UnityAnimationClips.IsEmpty()) { return true; }
-	if (Context.Options.bImportUnityAnimationClips && Context.Options.bImportUnityAnimatorGraphs &&
-		Context.UnityAnimatorSources && !Context.UnityAnimatorSources->Controllers.IsEmpty()) { return true; }
 	const TSet<int64>* BoneTransformFileIds =
 		Context.ModelBoneTransformFileIdsByGuid.Find(SourceGuid);
 	if (!BoneTransformFileIds)
@@ -616,23 +603,6 @@ bool NeedsUnityInterchangeBoneIdentityCapture(
 					BoneTransformFileIds->Contains(Alias.CanonicalFileId);
 			});
 	if (bHasPrefabBoneTransform)
-	{
-		return true;
-	}
-
-	const bool bHasParticleBoneAttachment =
-		Context.Options.bImportUnityParticleSystems &&
-		Context.ParticleSystems.ContainsByPredicate(
-			[&](const FUnityParticleSystemData& ParticleSystem)
-			{
-				return ParticleSystem.bHasPrefabAttachmentTransform &&
-					ParticleSystem.PrefabAttachmentSourceObject.Guid.Equals(
-						SourceGuid,
-						ESearchCase::IgnoreCase) &&
-					BoneTransformFileIds->Contains(
-						ParticleSystem.PrefabAttachmentSourceObject.FileId);
-			});
-	if (bHasParticleBoneAttachment)
 	{
 		return true;
 	}
@@ -856,26 +826,6 @@ bool ImportFbxAssets(
 
 	FAssetToolsModule& AssetToolsModule = FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools"));
 
-	auto RecordImportedAnimationSequence = [&Context](const FUnityPackageFileEntry& SourceEntry, UAnimSequence& AnimSequence)
-	{
-		ClearInterchangeAssetImportStandaloneObjects(&AnimSequence);
-		ClearGeneratedAssetImportSourceFiles(&AnimSequence);
-		Context.ImportedAssetsByGuid.Add(SourceEntry.UnityGuid + TEXT(":Animation:") + AnimSequence.GetName(), &AnimSequence);
-		Context.AnimationSequencesByGuid.FindOrAdd(SourceEntry.UnityGuid).AddUnique(&AnimSequence);
-		AddGeneratedAsset(Context, TEXT("FbxAnimationSequence"), SourceEntry.UnityGuid, SourceEntry.UnityPath, &AnimSequence);
-		AddGuidMapping(Context, SourceEntry.UnityGuid, SourceEntry.UnityPath, SourceEntry.AssetHash, &AnimSequence);
-		if (Context.Report)
-		{
-			FlilToonUnityPackageAnimationSummary& Summary = Context.Report->AnimationSummaries.AddDefaulted_GetRef();
-			Summary.UnityClipName = AnimSequence.GetName();
-			Summary.UnityGuid = SourceEntry.UnityGuid;
-			Summary.UnityPath = SourceEntry.UnityPath;
-			Summary.UEAssetPath = FSoftObjectPath(&AnimSequence);
-			Summary.SampleRate = static_cast<float>(AnimSequence.GetSamplingFrameRate().AsDecimal());
-			Summary.LengthSeconds = AnimSequence.GetPlayLength();
-		}
-	};
-
 	struct FProcessedFbxObjectCounts
 	{
 		int32 SkeletalMeshCount = 0;
@@ -883,7 +833,7 @@ bool ImportFbxAssets(
 	};
 
 	auto ProcessImportedObjects =
-		[&Context, &RecordImportedAnimationSequence](
+		[&Context](
 			const FFbxImportTask& ImportTask,
 			const FUnityPackageFileEntry* SourceEntry,
 			const FString& SkeletalIdentityCaptureId) -> FProcessedFbxObjectCounts
@@ -896,12 +846,6 @@ bool ImportFbxAssets(
 
 		for (UObject* Object : ImportTask.Task->GetObjects())
 		{
-			if (UAnimSequence* AnimSequence = Cast<UAnimSequence>(Object))
-			{
-				RecordImportedAnimationSequence(*SourceEntry, *AnimSequence);
-				continue;
-			}
-
 			if (UStaticMesh* StaticMesh = Cast<UStaticMesh>(Object))
 			{
 				Context.ImportedStaticMeshSourceGraphsByStaticMesh.Remove(StaticMesh);
@@ -1060,33 +1004,7 @@ bool ImportFbxAssets(
 				}
 			}
 			SingleTask.Add(Task);
-			bool bRigPreparationSucceeded = true;
 			{
-				// Interchange's synchronous wait pumps its own tasks. Keep the hook scoped
-				// so cancel/failure cannot leave a callback on another import.
-				FOnInterchangeTaskSystemTick& Tick = UE::Interchange::FInterchangeTaskSystem::Get().OnTaskSystemTickDelegate();
-				bool bPreparingRig = false;
-				bool bBoundCompletedRigs = false;
-				const FDelegateHandle Handle = Tick.AddLambda([&]
-				{
-					if (bPreparingRig || !bRigPreparationSucceeded || bBoundCompletedRigs) { return; }
-					TGuardValue<bool> Guard(bPreparingRig, true);
-					// Only meshes from completed import tasks are registered in Context.
-					// Bind those rigs while the next FBX is building on worker threads.
-					// The normal rig stage handles the last mesh and skips completed ones.
-					// A tick also runs between main-thread pipeline steps. Doing this
-					// work then would delay launching the next mesh's build instead of
-					// overlapping it. Only use an actual asynchronous build wait.
-					if (FSkinnedAssetCompilingManager::Get().GetNumRemainingJobs() > 0)
-					{
-						// Context gains this task's meshes only after ImportAssetTasks
-						// returns. Once the previous meshes are handled, revisiting them
-						// on every busy-wait tick only repeats allocation and sorting.
-						bRigPreparationSucceeded = CreateUnityHumanoidControlRigAssets(Context, EnterProgress, false);
-						bBoundCompletedRigs = true;
-					}
-				});
-				ON_SCOPE_EXIT { Tick.Remove(Handle); };
 				FUnityImportStepTimer Timer(TEXT("FBX.Interchange"));
 				AssetToolsModule.Get().ImportAssetTasks(SingleTask);
 			}
@@ -1099,9 +1017,6 @@ bool ImportFbxAssets(
 			ReleaseCompletedAssetImportTask(*Task);
 			DiscardUnityInterchangeBoneIdentityCapture(
 				SkeletalIdentityCaptureId);
-			// Track this task's objects before returning so a failed/canceled rig
-			// preparation also rolls back the FBX that was in flight.
-			if (!bRigPreparationSucceeded) { return false; }
 			TArray<FString> MissingRequiredTypes;
 			if (Tasks[TaskIndex].Requirements.bRequiresSkeletalMesh &&
 				Counts.SkeletalMeshCount == 0)

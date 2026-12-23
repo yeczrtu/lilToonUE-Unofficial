@@ -259,13 +259,6 @@ void AddMaterialSummary(
 	}
 
 	FlilToonUnityPackageMaterialSummary& Summary = Context.Report->MaterialSummaries.AddDefaulted_GetRef();
-	const bool External = UnityMaterial.ConversionPlan && UnityMaterial.ConversionPlan->Identity.Family != EUnityToonShader::LilToon;
-	if (External)
-	{
-		Summary.FeatureFlags.Add(TEXT("ConversionProfile=") + UnityMaterial.ConversionPlan->Identity.Profile);
-		Summary.FeatureFlags.Add(TEXT("Identity=") + UnityMaterial.ConversionPlan->Identity.Evidence);
-		for (const auto& Warning : UnityMaterial.ConversionPlan->Warnings) { Summary.FeatureFlags.Add(TEXT("Approximation=") + Warning); }
-	}
 	Summary.UnityMaterialName = UnityMaterial.Name;
 	Summary.UnityShaderPath = UnityMaterial.ShaderPath;
 	Summary.UnityGuid = UnityMaterial.Source ? UnityMaterial.Source->UnityGuid : FString();
@@ -298,14 +291,11 @@ void AddMaterialSummary(
 		HasUnityTextureRefNoMark(UnityMaterial, TEXT("_AlphaMask")) &&
 		!Params.Main.AlphaMask;
 	const float SerializedAlphaMaskMode = UnityMaterial.Floats.FindRef(TEXT("_AlphaMaskMode"));
-	if (!External)
-	{
 	Summary.FeatureFlags.Add(FString::Printf(
 		TEXT("AlphaMask=%s (serialized mode %.0f%s)"),
 		Params.Main.AlphaMaskMode != ElilToonLayerAlphaMode::None ? TEXT("true") : TEXT("false"),
 		SerializedAlphaMaskMode,
 		HasUnityTextureRefNoMark(UnityMaterial, TEXT("_AlphaMask")) ? TEXT(", texture ref present") : TEXT("")));
-	}
 	Summary.bUseMain2ndTex = Params.Main.bUseMain2ndTex;
 	Summary.bUseMain3rdTex = Params.Main.bUseMain3rdTex;
 	Summary.bUseMatCap = Params.MatCap.bUseMatCap;
@@ -313,8 +303,6 @@ void AddMaterialSummary(
 	Summary.bUseRim = Params.Rim.bUseRim;
 	Summary.bUseEmission = Params.Emission.bUseEmission;
 	Summary.bUseOutline = Params.Outline.bUseOutline;
-	if (!External)
-	{
 	AddUnityFeatureFlagSummary(Summary, UnityMaterial, TEXT("Main2ndTex"), TEXT("_UseMain2ndTex"), Params.Main.bUseMain2ndTex, false, { TEXT("_Main2ndTex") });
 	AddUnityFeatureFlagSummary(Summary, UnityMaterial, TEXT("Main3rdTex"), TEXT("_UseMain3rdTex"), Params.Main.bUseMain3rdTex, false, { TEXT("_Main3rdTex") });
 	AddUnityFeatureFlagSummary(Summary, UnityMaterial, TEXT("MatCap"), TEXT("_UseMatCap"), Params.MatCap.bUseMatCap, false, { TEXT("_MatCapTex") });
@@ -323,7 +311,6 @@ void AddMaterialSummary(
 	AddUnityFeatureFlagSummary(Summary, UnityMaterial, TEXT("Emission2nd"), TEXT("_UseEmission2nd"), Params.Emission.bUseEmission2nd, false, { TEXT("_Emission2ndMap") });
 	AddUnityFeatureFlagSummary(Summary, UnityMaterial, TEXT("Rim"), TEXT("_UseRim"), Params.Rim.bUseRim, false, { TEXT("_RimColorTex") });
 	AddUnityFeatureFlagSummary(Summary, UnityMaterial, TEXT("Backlight"), TEXT("_UseBacklight"), Params.Lighting.bUseBacklight, false, { TEXT("_BacklightColorTex") });
-	}
 	Summary.BaseColor = FindUnitySerializedColor(UnityMaterial, { TEXT("_Color"), TEXT("_BaseColor") }, Params.Main.BaseColor);
 	Summary.ShaderBaseColor = ConvertUnitySerializedMaterialColor(Context, Params.Main.BaseColor);
 	Summary.ShadowColor1 = FindUnitySerializedColor(UnityMaterial, { TEXT("_ShadowColor") }, Params.Lighting.ShadowColor1);
@@ -631,7 +618,7 @@ bool CreateMaterialAssets(
 		MaterialInstance->SetParentEditorOnly(Prior.bFoundSource ? Prior.Parent.Get() : DefaultLitParent);
 
 		FlilToonMaterialDefinition Params =
-			ExecuteUnityShaderConversion(Context, UnityMaterial);
+			BuildUnityMaterialDefinition(Context, UnityMaterial);
 		if (Prior.bFoundSource)
 		{
 			Params.Import.RenderPipeline = Prior.RenderPipeline;

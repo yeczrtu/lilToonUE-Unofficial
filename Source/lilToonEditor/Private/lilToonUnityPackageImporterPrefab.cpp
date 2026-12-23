@@ -1,10 +1,5 @@
 #include "lilToonUnityPackageImporterInternal.h"
-#include "UnityAnimationSequenceBuilder.h"
-#include "UnityAnimationReferenceResolver.h"
-#include "UnityAnimatorImportData.h"
-#include "lilToonUnityAnimatorComponent.h"
 #include "lilToonCharacterShadowComponent.h"
-#include "UnityStateTargetBuilder.h"
 #include "UnityFbxAssetImporter.h"
 #include "UnityImportedReferencePose.h"
 #include "UnityInitialStateAnimationBuilder.h"
@@ -29,8 +24,6 @@
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/Paths.h"
-#include "NiagaraComponent.h"
-#include "NiagaraSystem.h"
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "ReferenceSkeleton.h"
 #include "UObject/Package.h"
@@ -249,16 +242,7 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 			: ModelGuid.ToLower() + TEXT("|") + Identity;
 	};
 	TMap<FString, TArray<FPreviewSkeletalAttachmentTarget>> AttachmentTargetsByModelAndInstance;
-	TArray<FlilToonUnityStateTarget> StateTargets;
-	struct FPreviewAnimatorBinding
-	{
-		FUnityAnimationAnimatorOwner Owner;
-		TArray<USkeleton*> Skeletons;
-		TArray<FName> Components;
-	};
-	TArray<FPreviewAnimatorBinding> AnimatorBindings;
 	auto RegisterAttachmentTarget = [
-		&Context, &StateTargets, &AnimatorBindings,
 		&AttachmentTargetsByModelAndInstance,
 		&MakeAttachmentTargetKey](
 		FUnityPrefabRendererData* Renderer,
@@ -272,35 +256,6 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 			return;
 		}
 		const FPreviewSkeletalAttachmentTarget Target{Node, Component, SkeletalMesh, Renderer};
-		if (Context.AnimatorImportData && Context.AnimationReferenceResolver)
-		{
-			FUnityAnimationAnimatorOwner Owner; bool bUnique = !InstanceRenderers.IsEmpty(), bFound = false;
-			for (const auto* Row : InstanceRenderers)
-			{
-				FUnityAnimationAnimatorOwner Candidate;
-				if (!Row || !Context.AnimationReferenceResolver->ResolveAnimatorOwner(*Row, Candidate)) { bUnique = false; break; }
-				if (bFound && (Owner.Animator != Candidate.Animator || Owner.InstanceIdentity != Candidate.InstanceIdentity)) { bUnique = false; break; }
-				Owner = MoveTemp(Candidate); bFound = true;
-			}
-			if (bUnique && bFound)
-			{
-				if (!Node) { AppendUnityAnimatorRootTransformTarget(Context, *Renderer, Owner, Component->GetFName(), Component->GetRelativeTransform(), StateTargets); }
-				auto* Binding = AnimatorBindings.FindByPredicate([&](const auto& B) { return B.Owner.Animator == Owner.Animator && B.Owner.InstanceIdentity == Owner.InstanceIdentity; });
-				if (!Binding) { Binding = &AnimatorBindings.AddDefaulted_GetRef(); Binding->Owner = MoveTemp(Owner); }
-				Binding->Skeletons.AddUnique(SkeletalMesh->GetSkeleton());
-				Binding->Components.AddUnique(Node ? Node->GetVariableName() : Component->GetFName());
-			}
-			else
-			{
-				AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Warning, TEXT("UnityAnimatorComponentBinding"), TEXT("Receiving mesh has no unique exact Animator owner: ") + Component->GetName(), Renderer->Source->UnityGuid, Renderer->Source->UnityPath);
-			}
-		}
-		AppendUnitySkeletalStateTargets(Context, InstanceRenderers, SkeletalMesh,
-			Node ? Node->GetVariableName() : Component->GetFName(), StateTargets);
-		if (InstanceRenderers.Num() == 1 && !Renderer->bHasPrefabAttachmentTransform)
-		{
-			AppendUnityComponentTransformTarget(Context, *Renderer, Node ? Node->GetVariableName() : Component->GetFName(), Component->GetRelativeTransform(), StateTargets);
-		}
 		auto RegisterIdentity = [
 			&AttachmentTargetsByModelAndInstance,
 			&MakeAttachmentTargetKey,
@@ -577,11 +532,6 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 				SetImportedAdditionalMaterialDrawBindings(
 					ComponentTemplate,
 					MoveTemp(AdditionalBindings));
-			if (InstanceRenderers.Num() == 1 && !Renderer->bHasPrefabAttachmentTransform)
-			{
-				AppendUnityComponentTransformTarget(Context, *Renderer, Node->GetVariableName(), ComponentTemplate->GetRelativeTransform(), StateTargets);
-			}
-			if (InstanceRenderers.Num() == 1) { AppendUnityStaticStateTarget(Context, *Renderer, Node->GetVariableName(), Materials, StateTargets); }
 			if (Renderer->bHasPrefabAttachmentTransform)
 			{
 				PendingRendererAttachments.Add(
@@ -696,10 +646,6 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 					Pending.Component->SetRelativeTransform(
 						SkeletalAttachmentTransform);
 				}
-				if (Pending.bSingleRenderer)
-				{
-					AppendUnityComponentTransformTarget(Context, *Pending.Renderer, Pending.Node->GetVariableName(), Pending.Component->GetRelativeTransform(), StateTargets);
-				}
 				AddDiagnostic(
 					Context,
 					ElilToonUnityPackageDiagnosticSeverity::Info,
@@ -751,313 +697,8 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 			}
 		}
 
-		const FString PrefabGuid = GetPrefabUnityGuid(Renderers);
-		// Skeletal components whose relative transform is in root-component space
-		// and can therefore host a particle found by bone name.
-		struct FParticleBoneTarget
-		{
-			USCS_Node* Node = nullptr;
-			USceneComponent* Component = nullptr;
-			const USkeletalMesh* SkeletalMesh = nullptr;
-			FTransform ComponentTransform = FTransform::Identity;
-		};
-		TArray<FParticleBoneTarget> ParticleBoneTargets;
-		const FUnityToUnrealLocalTransformMapping ParticleComponentMapping =
-			GetUnityParticlePrefabToComponentMapping(Context, PrimarySkeletalMesh);
-		if (PrimaryComponentTemplate && PrimarySkeletalMesh)
-		{
-			ParticleBoneTargets.Add({nullptr, PrimaryComponentTemplate, PrimarySkeletalMesh, FTransform::Identity});
-		}
-		for (const TPair<FString, TArray<FPreviewSkeletalAttachmentTarget>>& Pair : AttachmentTargetsByModelAndInstance)
-		{
-			for (const FPreviewSkeletalAttachmentTarget& Target : Pair.Value)
-			{
-				const bool bRootSpaceNode = Target.Node &&
-					Target.Node->ParentComponentOrVariableName.IsNone() &&
-					Target.Node->AttachToName.IsNone();
-				if (bRootSpaceNode && Target.Component && Target.SkeletalMesh &&
-					!ParticleBoneTargets.ContainsByPredicate([&Target](const FParticleBoneTarget& Existing)
-					{
-						return Existing.Component == Target.Component;
-					}))
-				{
-					ParticleBoneTargets.Add({Target.Node, Target.Component, Target.SkeletalMesh, Target.Component->GetRelativeTransform()});
-				}
-			}
-		}
-
-		for (const FUnityParticleSystemData& ParticleSystem : Context.ParticleSystems)
-		{
-			if (!ParticleSystem.Source ||
-				!ParticleSystem.Source->UnityGuid.Equals(PrefabGuid, ESearchCase::IgnoreCase))
-			{
-				continue;
-			}
-
-			UNiagaraSystem* NiagaraSystem = FindNiagaraSystemForUnityParticle(Context, ParticleSystem);
-			if (!NiagaraSystem)
-			{
-				AddDiagnostic(
-					Context,
-					ElilToonUnityPackageDiagnosticSeverity::Warning,
-					TEXT("NiagaraParticleSystemMissingForBlueprint"),
-					FString::Printf(
-						TEXT("No generated Niagara system was found for Unity ParticleSystem '%s'; preview Blueprint component was not created."),
-						*(ParticleSystem.ParticlePath.IsEmpty() ? ParticleSystem.Name : ParticleSystem.ParticlePath)),
-					ParticleSystem.Source->UnityGuid,
-					ParticleSystem.Source->UnityPath);
-				continue;
-			}
-
-			const FString ComponentNameString = MakeSafeObjectName(TEXT("Niagara_") + (ParticleSystem.ParticlePath.IsEmpty() ? ParticleSystem.Name : ParticleSystem.ParticlePath));
-			const FName ComponentName = MakeUniqueObjectName(Blueprint, UNiagaraComponent::StaticClass(), *ComponentNameString);
-			USCS_Node* Node = Blueprint->SimpleConstructionScript->CreateNode(UNiagaraComponent::StaticClass(), ComponentName);
-			if (!Node)
-			{
-				continue;
-			}
-
-			UNiagaraComponent* ComponentTemplate = Cast<UNiagaraComponent>(Node->ComponentTemplate);
-			if (!ComponentTemplate)
-			{
-				continue;
-			}
-
-			const FString ParticleLabel = ParticleSystem.ParticlePath.IsEmpty() ? ParticleSystem.Name : ParticleSystem.ParticlePath;
-			ConfigurePreviewNiagaraComponent(
-				Context,
-				ComponentTemplate,
-				NiagaraSystem,
-				ParticleSystem,
-				AvatarName + TEXT("/") + ParticleLabel);
-
-			// The SCS reads the bone from the node; SetupAttachment alone only
-			// changes the transient template.
-			auto AttachParticleNode = [Node, ComponentTemplate](USCS_Node* ParentNode, USceneComponent* ParentComponent, FName BoneName, const FTransform& RelativeTransform)
-			{
-				if (ParentNode)
-				{
-					Node->SetParent(ParentNode);
-				}
-				else
-				{
-					Node->SetParent(ParentComponent);
-				}
-				Node->AttachToName = BoneName;
-				ComponentTemplate->SetupAttachment(ParentComponent, BoneName);
-				ComponentTemplate->SetRelativeTransform(RelativeTransform);
-			};
-			const TCHAR* ConstraintNote = ParticleSystem.bPlacementUsesParentConstraint
-				? TEXT(" through its ParentConstraint source")
-				: TEXT("");
-
-			bool bPlaced = false;
-			FString PlacementFailureReason;
-			if (ParticleSystem.bHasPrefabAttachmentTransform)
-			{
-				const TArray<FPreviewSkeletalAttachmentTarget>* CandidateTargets = AttachmentTargetsByModelAndInstance.Find(
-					MakeAttachmentTargetKey(
-						ParticleSystem.PrefabAttachmentSourceObject.Guid,
-						ParticleSystem.PrefabAttachmentInstanceIdentity));
-				const FPreviewSkeletalAttachmentTarget* Target = nullptr;
-				FName AttachBoneName = NAME_None;
-				if (CandidateTargets)
-				{
-					for (const FPreviewSkeletalAttachmentTarget& CandidateTarget : *CandidateTargets)
-					{
-						const FName CandidateBoneName = CandidateTarget.Component
-							? ResolveUnityModelAttachmentBoneNameExact(
-								Context,
-								CandidateTarget.SkeletalMesh,
-								CandidateTarget.Renderer,
-								ParticleSystem.PrefabAttachmentSourceObject)
-							: NAME_None;
-						if (CandidateBoneName == NAME_None)
-						{
-							continue;
-						}
-						if (Target && (Target->Component != CandidateTarget.Component || AttachBoneName != CandidateBoneName))
-						{
-							Target = nullptr;
-							AttachBoneName = NAME_None;
-							PlacementFailureReason = TEXT("more than one SkeletalMesh component owns the source bone");
-							break;
-						}
-						Target = &CandidateTarget;
-						AttachBoneName = CandidateBoneName;
-					}
-				}
-				FTransform AttachmentTransform;
-				if (Target &&
-					TryBuildUnityParticleSkeletalAttachmentTransform(Context, ParticleSystem, AttachmentTransform, PlacementFailureReason))
-				{
-					AttachParticleNode(Target->Node, Target->Component, AttachBoneName, AttachmentTransform);
-					bPlaced = true;
-					AddDiagnostic(
-						Context,
-						ElilToonUnityPackageDiagnosticSeverity::Info,
-						TEXT("NiagaraParticlePlacedOnUnityModelBone"),
-						FString::Printf(
-							TEXT("Placed Unity ParticleSystem '%s' on imported-model bone '%s'%s."),
-							*ParticleLabel,
-							*AttachBoneName.ToString(),
-							ConstraintNote),
-						ParticleSystem.Source->UnityGuid,
-						ParticleSystem.Source->UnityPath,
-						NiagaraSystem);
-				}
-				else if (PlacementFailureReason.IsEmpty())
-				{
-					PlacementFailureReason = TEXT("no SkeletalMesh component exposes the imported source bone");
-				}
-			}
-
-			for (int32 AnchorIndex = 0; !bPlaced && AnchorIndex < ParticleSystem.PlacementAnchors.Num(); ++AnchorIndex)
-			{
-				const FUnityParticlePlacementAnchor& Anchor = ParticleSystem.PlacementAnchors[AnchorIndex];
-				for (const FParticleBoneTarget& Target : ParticleBoneTargets)
-				{
-					const FName AttachBoneName = ResolveUnityParticleAnchorBoneName(Target.SkeletalMesh, Anchor);
-					if (AttachBoneName == NAME_None)
-					{
-						continue;
-					}
-					// Prefer the bone's exact local axes from the source model; otherwise
-					// keep the Unity offset in component space at the Unreal bone.
-					FTransform AttachmentTransform;
-					FString ExactFailureReason;
-					const bool bExactBoneFrame = TryBuildUnityParticleNamedBoneAttachmentTransform(
-						Context,
-						ParticleSystem,
-						Anchor,
-						Target.SkeletalMesh,
-						AttachmentTransform,
-						ExactFailureReason);
-					if (!bExactBoneFrame)
-					{
-						AttachmentTransform = BuildUnityParticleBoneRelativeTransform(
-							ParticleSystem,
-							Anchor,
-							PrimaryRenderer,
-							ParticleComponentMapping,
-							Target.ComponentTransform,
-							GetUnityReferenceBoneComponentTransform(Target.SkeletalMesh, AttachBoneName));
-					}
-					AttachParticleNode(Target.Node, Target.Component, AttachBoneName, AttachmentTransform);
-					bPlaced = true;
-					AddDiagnostic(
-						Context,
-						ElilToonUnityPackageDiagnosticSeverity::Info,
-						TEXT("NiagaraParticlePlacedOnBone"),
-						FString::Printf(
-							TEXT("Placed Unity ParticleSystem '%s' on bone '%s' found from '%s'%s%s."),
-							*ParticleLabel,
-							*AttachBoneName.ToString(),
-							*Anchor.Path,
-							ConstraintNote,
-							bExactBoneFrame
-								? TEXT(" in the bone's source-model axes")
-								: *FString::Printf(TEXT(" at the anchor's prefab offset (%s)"), *ExactFailureReason)),
-						ParticleSystem.Source->UnityGuid,
-						ParticleSystem.Source->UnityPath,
-						NiagaraSystem);
-					break;
-				}
-			}
-
-			if (!bPlaced)
-			{
-				ComponentTemplate->SetRelativeTransform(
-					BuildUnityParticleRootRelativeTransform(ParticleSystem, PrimaryRenderer, ParticleComponentMapping));
-				const bool bExpectedBone = ParticleSystem.bHasPrefabAttachmentTransform || ParticleSystem.bPlacementUsesParentConstraint;
-				AddDiagnostic(
-					Context,
-					bExpectedBone ? ElilToonUnityPackageDiagnosticSeverity::Warning : ElilToonUnityPackageDiagnosticSeverity::Info,
-					TEXT("NiagaraParticlePlacedAtRoot"),
-					FString::Printf(
-						TEXT("Placed Unity ParticleSystem '%s' at its prefab position on the actor root; no Unreal bone matched its parents%s%s."),
-						*ParticleLabel,
-						PlacementFailureReason.IsEmpty() ? TEXT("") : TEXT(": "),
-						*PlacementFailureReason),
-					ParticleSystem.Source->UnityGuid,
-					ParticleSystem.Source->UnityPath,
-					NiagaraSystem);
-			}
-			Blueprint->SimpleConstructionScript->AddNode(Node);
-		}
 	}
 
-	FName StateComponentName;
-	if (Context.AnimatorImportData)
-	{
-		TSet<FString> TransformPaths;
-		for (const auto& Binding : AnimatorBindings)
-		{
-			for (const auto& Controller : Context.AnimatorImportData->Controllers)
-			{
-				if (!Controller || !Binding.Skeletons.Contains(Controller->Skeleton) || !Binding.Owner.ControllerKeys.Contains(Controller->Source.Key())) { continue; }
-				auto AddTransform = [&](const FlilToonUnityStateWrite& Write)
-				{
-					if (Write.Kind != ElilToonUnityStateWriteKind::LocalTransform || Write.ClassId != 4 || !Write.ScriptGuid.IsEmpty() || Write.ScriptFileId != 0) { return; }
-					TransformPaths.Add(Binding.Owner.RootPath.IsEmpty() ? Write.Path : Write.Path.IsEmpty() ? Binding.Owner.RootPath : Binding.Owner.RootPath + TEXT("/") + Write.Path);
-				};
-				for (const auto& Property : Controller->PropertyBindings) { AddTransform(Property.Target); }
-			}
-		}
-		AppendUnitySceneTransformHierarchy(Context, Blueprint, PrimaryComponentTemplate, GetPrefabUnityGuid(Renderers), TransformPaths, StateTargets);
-	}
-	if (!StateTargets.IsEmpty() && Blueprint->SimpleConstructionScript)
-	{
-		USCS_Node* StateNode = Blueprint->SimpleConstructionScript->CreateNode(UlilToonUnityStateComponent::StaticClass(), TEXT("UnityState"));
-		if (auto* StateComponent = Cast<UlilToonUnityStateComponent>(StateNode->ComponentTemplate))
-		{
-			StateComponent->Targets = MoveTemp(StateTargets);
-			StateComponent->SourcePrefabGuid = GetPrefabUnityGuid(Renderers);
-			for (const auto& Pair : Context.ImportedAssetsByGuid)
-			{
-				if (auto* Preset = Cast<UlilToonUnityStatePreset>(Pair.Value))
-				{
-					if (!Preset->TargetPrefabGuids.IsEmpty() && !Preset->TargetPrefabGuids.Contains(StateComponent->SourcePrefabGuid)) { continue; }
-					const bool bHasTarget = Preset->Writes.ContainsByPredicate([&](const auto& Write)
-					{
-						return StateComponent->Targets.ContainsByPredicate([&](const auto& Target) { return CanBindUnityStateWrite(Write, Target); });
-					});
-					if (bHasTarget) { StateComponent->AvailablePresets.Add(Preset); }
-				}
-			}
-			Blueprint->SimpleConstructionScript->AddNode(StateNode);
-			StateComponentName = StateNode->GetVariableName();
-		}
-	}
-	if (Context.AnimatorImportData && Blueprint->SimpleConstructionScript)
-	{
-		for (const auto& Binding : AnimatorBindings)
-		{
-			if (Binding.Skeletons.IsEmpty() || Binding.Components.IsEmpty()) { continue; }
-			TArray<TObjectPtr<UlilToonUnityController>> Controllers;
-			for (const auto& Controller : Context.AnimatorImportData->Controllers)
-			{
-				if (Controller && Binding.Skeletons.Contains(Controller->Skeleton) && Binding.Owner.ControllerKeys.Contains(Controller->Source.Key())) { Controllers.Add(Controller); }
-			}
-			if (Controllers.IsEmpty()) { continue; }
-			USCS_Node* AnimatorNode = Blueprint->SimpleConstructionScript->CreateNode(UlilToonUnityAnimatorComponent::StaticClass(), TEXT("UnityAnimator"));
-			if (auto* Animator = Cast<UlilToonUnityAnimatorComponent>(AnimatorNode->ComponentTemplate))
-			{
-				Animator->SourcePrefabGuid = GetPrefabUnityGuid(Renderers); Animator->SourceAnimator = Binding.Owner.Animator;
-				Animator->SourceAnimatorInstance = Binding.Owner.InstanceIdentity; Animator->SourceAnimatorPath = Binding.Owner.RootPath;
-				Animator->bUnityApplyRootMotion = Binding.Owner.bApplyRootMotion;
-				Animator->MeshComponentNames = Binding.Components; Animator->StateComponentName = StateComponentName;
-				Animator->AvailableControllers = MoveTemp(Controllers); Blueprint->SimpleConstructionScript->AddNode(AnimatorNode);
-			}
-		}
-	}
-	// A skinned prefab is a character: the Shadow Map backend gives it its own fitted tile.
-	// Prefabs of MeshRenderers only are props and stay in the cascades.
-	if (PrimarySkeletalMesh && Blueprint->SimpleConstructionScript)
-	{
-		Blueprint->SimpleConstructionScript->AddNode(Blueprint->SimpleConstructionScript->CreateNode(
-			UlilToonCharacterShadowComponent::StaticClass(), TEXT("CharacterShadow")));
-	}
 	// Each skinned component plays its Prefab pose and blend shapes from an ordinary AnimBP.
 	for (const FPendingInitialState& InitialState : PendingInitialStates)
 	{

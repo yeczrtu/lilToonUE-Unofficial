@@ -1,5 +1,4 @@
 #include "UnityPackageImportContext.h"
-#include "UnityAnimatorImportData.h"
 #include "UnityExternalReferences.h"
 #include "UnityPackageArchiveReader.h"
 #include "UObject/SoftObjectPath.h"
@@ -11,7 +10,6 @@
 #include "Engine/TextureCube.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialInterface.h"
-#include "NiagaraSystem.h"
 #include "lilToonMaterialInstance.h"
 #include "lilToonUnityPackageImportData.h"
 #include "UObject/UObjectGlobals.h"
@@ -37,7 +35,6 @@ UE::lilToon::UnityPackage::FImportPlan::~FImportPlan()
 
 void FlilToonUnityPackageImportContext::AddReferencedObjects(FReferenceCollector& Collector)
 {
-	if (AnimatorImportData) { AnimatorImportData->AddReferencedObjects(Collector); }
 	AddImportReference(Collector, Report.Get());
 	AddImportReference(Collector, Session.Get());
 	AddImportReference(Collector, AvatarDescriptor.Get());
@@ -66,13 +63,6 @@ void FlilToonUnityPackageImportContext::AddReferencedObjects(FReferenceCollector
 	for (const TPair<FString, TArray<UStaticMesh*>>& Pair : StaticMeshesByGuid)
 	{
 		for (UStaticMesh* Object : Pair.Value)
-		{
-			AddImportReference(Collector, Object);
-		}
-	}
-	for (const TPair<FString, TArray<UAnimSequence*>>& Pair : AnimationSequencesByGuid)
-	{
-		for (UAnimSequence* Object : Pair.Value)
 		{
 			AddImportReference(Collector, Object);
 		}
@@ -123,7 +113,6 @@ void FlilToonUnityPackageImportContext::AddReferencedObjects(FReferenceCollector
 	{
 		AddImportReference(Collector, Pair.Key);
 	}
-	for (const auto& Pair : SerializedMeshMaterialLayouts) { AddImportReference(Collector, Pair.Key); }
 	for (const auto& Pair : NormalizedFbxRawMaterialBySection) { AddImportReference(Collector, Pair.Key); }
 	for (const TPair<USkeletalMesh*, TArray<int32>>& Pair :
 		 ExactFbxOriginalSlotBySkeletalSlot)
@@ -145,10 +134,6 @@ void FlilToonUnityPackageImportContext::AddReferencedObjects(FReferenceCollector
 		{
 			AddImportReference(Collector, Object);
 		}
-	}
-	for (const TPair<FString, UNiagaraSystem*>& Pair : NiagaraSystemsByParticleKey)
-	{
-		AddImportReference(Collector, Pair.Value);
 	}
 	for (UObject* Object : CreatedAssets)
 	{

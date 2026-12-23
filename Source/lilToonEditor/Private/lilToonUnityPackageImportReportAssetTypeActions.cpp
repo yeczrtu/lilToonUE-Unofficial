@@ -4,7 +4,7 @@
 #include "AssetRegistry/IAssetRegistry.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "Framework/Notifications/NotificationManager.h"
-#include "lilToonMaterialEditorLayout.h"
+#include "lilToonEditorLocalization.h"
 #include "lilToonRendererSettings.h"
 #include "lilToonUnityPackageImportData.h"
 #include "Misc/MessageDialog.h"
@@ -18,7 +18,7 @@ DEFINE_LOG_CATEGORY_STATIC(LoglilToonUnityReferences, Log, All);
 
 namespace
 {
-using lilToon::Editor::MaterialEditorLayout::Localize;
+using lilToon::Editor::Localize;
 
 UlilToonUnityPackageImportSession* FindSession(UlilToonUnityPackageImportReport* Report)
 {

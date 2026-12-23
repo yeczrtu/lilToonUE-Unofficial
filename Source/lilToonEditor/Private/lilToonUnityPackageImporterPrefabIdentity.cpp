@@ -1,6 +1,4 @@
-#include "UnitySerializedMesh.h"
 #include "lilToonUnityPackageImporterInternal.h"
-#include "UnityAnimationSequenceBuilder.h"
 #include "UnityFbxAssetImporter.h"
 #include "UnityImportedReferencePose.h"
 #include "UnityInitialStateAnimationBuilder.h"
@@ -376,12 +374,6 @@ TArray<FUnityPrefabRendererData*> GatherPreviewSkeletalRenderersForInstance(
 			continue;
 		}
 
-		if (Context.SerializedMeshGuids.Contains(Renderer->Mesh.Guid))
-		{
-			if (FindUnitySerializedSkeletalMesh(Context, *Renderer) == SkeletalMesh) { Result.Add(Renderer); }
-			continue;
-		}
-
 		if (Renderer->bSynthesizedFromModelPrefab)
 		{
 			// Keep the whole-placement state carrier for exact ModelPrefab override
@@ -541,15 +533,6 @@ bool IsAnyPreviewSkeletalRendererVisible(
 	const FUnityPrefabRendererData* FallbackRenderer,
 	bool bHasCompleteRendererInventory)
 {
-	if (Context.SerializedMeshMorphChannels.Contains(SkeletalMesh))
-	{
-		for (const auto* Renderer : InstanceRenderers)
-		{
-			if (Renderer && FindUnitySerializedSkeletalMesh(Context, *Renderer) == SkeletalMesh) { return Renderer->IsVisible(); }
-		}
-		return FallbackRenderer ? FallbackRenderer->IsVisible() : true;
-	}
-
 	auto ResolveBaselineVisibility = [&]()
 	{
 		bool bFoundBaselineRenderer = false;

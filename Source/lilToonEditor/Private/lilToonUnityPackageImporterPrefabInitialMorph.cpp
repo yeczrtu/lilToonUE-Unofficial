@@ -1,7 +1,5 @@
 #include "lilToonUnityPackageImporterInternal.h"
-#include "UnityAnimationSequenceBuilder.h"
 #include "UnityFbxAssetImporter.h"
-#include "UnitySerializedMesh.h"
 #include "UnityImportedReferencePose.h"
 #include "UnityInitialStateAnimationBuilder.h"
 #include "UnityMaterialSlotResolver.h"
@@ -641,6 +639,112 @@ const FUnityFbxMorphTargetInfo* FindBaselineFbxMorphTargetInfoForRenderer(
 		SkeletalMesh);
 }
 
+/** A Unity blend shape as a renderer names it. */
+struct FUnityBlendShapeName
+{
+	FString MorphName;
+	FString Attribute;
+	FString Path;
+};
+
+FString NormalizeMorphTargetLookupKey(FString Name)
+{
+	Name = StripUnityYamlScalar(Name);
+	Name.TrimStartAndEndInline();
+	if (Name.StartsWith(TEXT("blendShape."), ESearchCase::IgnoreCase))
+	{
+		Name.RightChopInline(11);
+		Name.TrimStartAndEndInline();
+	}
+	Name = MakeSafeObjectName(Name);
+	Name.ReplaceInline(TEXT("-"), TEXT("_"));
+	Name.ReplaceInline(TEXT(" "), TEXT("_"));
+	return Name.ToLower();
+}
+
+void AddMorphTargetLookupAlias(TMap<FString, FName>& Lookup, const FString& Alias, FName MorphTargetName)
+{
+	const FString Key = NormalizeMorphTargetLookupKey(Alias);
+	if (!Key.IsEmpty())
+	{
+		Lookup.FindOrAdd(Key, MorphTargetName);
+	}
+}
+
+TMap<FString, FName> BuildMorphTargetLookup(const TSet<FName>& MorphTargetNames)
+{
+	TMap<FString, FName> Lookup;
+	for (const FName MorphTargetName : MorphTargetNames)
+	{
+		const FString Name = MorphTargetName.ToString();
+		AddMorphTargetLookupAlias(Lookup, Name, MorphTargetName);
+
+		const TCHAR* Separators[] = { TEXT("."), TEXT(":"), TEXT("|") };
+		for (const TCHAR* Separator : Separators)
+		{
+			FString Prefix;
+			FString Suffix;
+			if (Name.Split(Separator, &Prefix, &Suffix, ESearchCase::CaseSensitive, ESearchDir::FromEnd))
+			{
+				AddMorphTargetLookupAlias(Lookup, Suffix, MorphTargetName);
+			}
+		}
+	}
+	return Lookup;
+}
+
+FName ResolveImportedMorphTargetName(
+	const TSet<FName>& MorphTargetNames,
+	const TMap<FString, FName>& MorphTargetLookup,
+	const FUnityBlendShapeName& MorphCurve)
+{
+	const FName ExactName(*MorphCurve.MorphName);
+	if (MorphTargetNames.Contains(ExactName))
+	{
+		return ExactName;
+	}
+
+	const FName SafeName(*MakeSafeObjectName(MorphCurve.MorphName));
+	if (MorphTargetNames.Contains(SafeName))
+	{
+		return SafeName;
+	}
+
+	TArray<FString> Aliases;
+	Aliases.Add(MorphCurve.MorphName);
+	Aliases.Add(MorphCurve.Attribute);
+	if (!MorphCurve.Path.IsEmpty())
+	{
+		Aliases.Add(MorphCurve.Path + TEXT(".") + MorphCurve.MorphName);
+		Aliases.Add(MorphCurve.Path + TEXT("_") + MorphCurve.MorphName);
+		Aliases.Add(MorphCurve.Path + TEXT("__") + MorphCurve.MorphName);
+	}
+
+	for (const FString& Alias : Aliases)
+	{
+		if (const FName* ResolvedName = MorphTargetLookup.Find(NormalizeMorphTargetLookupKey(Alias)))
+		{
+			return *ResolvedName;
+		}
+	}
+
+	const FString MorphKey = NormalizeMorphTargetLookupKey(MorphCurve.MorphName);
+	const FString PathKey = NormalizeMorphTargetLookupKey(MorphCurve.Path);
+	for (const FName MorphTargetName : MorphTargetNames)
+	{
+		const FString TargetKey = NormalizeMorphTargetLookupKey(MorphTargetName.ToString());
+		if (TargetKey.EndsWith(TEXT("_") + MorphKey) ||
+			TargetKey.EndsWith(TEXT("__") + MorphKey) ||
+			(!PathKey.IsEmpty() && TargetKey == PathKey + TEXT("_") + MorphKey) ||
+			(!PathKey.IsEmpty() && TargetKey == PathKey + TEXT("__") + MorphKey))
+		{
+			return MorphTargetName;
+		}
+	}
+
+	return NAME_None;
+}
+
 FName ResolveExactInitialMorphTargetName(
 	const TSet<FName>& MorphTargetNames,
 	const FString& ImportedTargetName)
@@ -655,7 +759,7 @@ FName ResolveBaselineInitialMorphTargetName(
 	const FUnityPrefabRendererData* RendererData,
 	const FString& UnityBlendShapeName)
 {
-	FUnityAnimationMorphCurveData MorphCurve;
+	FUnityBlendShapeName MorphCurve;
 	MorphCurve.Path = RendererData ? RendererData->RendererPath : FString();
 	MorphCurve.Attribute = TEXT("blendShape.") + UnityBlendShapeName;
 	MorphCurve.MorphName = UnityBlendShapeName;
@@ -1218,25 +1322,6 @@ TMap<FName, float> ResolveInitialMorphCurvesForSkeletalMesh(
 {
 	TMap<FName, float> InitialMorphCurves;
 	OutContributingRendererCount = 0;
-	if (const auto* Channels = Context.SerializedMeshMorphChannels.Find(SkeletalMesh))
-	{
-		for (const FUnityPrefabRendererData* R : Renderers)
-		{
-			if (!R || FindUnitySerializedSkeletalMesh(Context, *R) != SkeletalMesh) { continue; }
-			for (int32 I = 0; I < FMath::Min(Channels->Num(), R->BlendShapeWeights.Num()); ++I)
-			{
-				const auto& Channel = (*Channels)[I];
-				const TArray<float> Weights = ResolveUnityBlendShapeFrameWeights(Channel, R->BlendShapeWeights[I]);
-				for (int32 F = 0; F < Weights.Num(); ++F)
-				{
-					if (Channel.ImportedTargetNames.IsValidIndex(F)) { InitialMorphCurves.Add(FName(*Channel.ImportedTargetNames[F]), Weights[F]); }
-				}
-			}
-			OutContributingRendererCount = 1;
-			break;
-		}
-		return InitialMorphCurves;
-	}
 
 	TSet<const void*> ContributingSources;
 	TSet<FName> AmbiguousMorphCurves;

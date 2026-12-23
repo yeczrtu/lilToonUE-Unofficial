@@ -2,8 +2,6 @@
 #include "UnityPackageImportContext.h"
 #include "UnityPrefabParser.h"
 #include "UnityYamlRecord.h"
-#include "UnitySceneLights.h"
-#include "UnitySecondaryMotionSchema.h"
 
 namespace
 {
@@ -85,7 +83,6 @@ FString UnityHierarchyObjectKey(const FString& AssetGuid, const FUnityObjectRefL
 
 void CaptureUnityHierarchyReferences(FUnityPrefabObjectAliasData& Object, const FString& Block)
 {
-	if (Object.Kind == EUnityPrefabObjectKind::Light) { CaptureUnityLightProperties(Object, Block); }
 	const auto R = Record(Block);
 	Object.bHasMeshReference = R.Find(TEXT("m_Mesh")) != INDEX_NONE;
 	if (Object.bHasMeshReference) { Object.MeshReference = ReadRef(R, TEXT("m_Mesh")); Qualify(Object.MeshReference, Object.AssetGuid); }
@@ -111,23 +108,6 @@ void CaptureUnityPrefabStructuralOverrides(FUnityPrefabVariantData& Variant, con
 	for (const auto& Item : R.Array(TEXT("m_Modifications")))
 	{
 		const FString Property = Item.Get(TEXT("propertyPath"));
-		if (IsUnityLightProperty(Property))
-		{
-			auto& Override = Variant.LightOverrides.AddDefaulted_GetRef();
-			Override.Target = ReadRef(Item, TEXT("target")); Qualify(Override.Target, Variant.SourcePrefabGuid);
-			Override.Property = Property;
-			Override.Value = Property == TEXT("m_Cookie") || Property == TEXT("m_Flare")
-				? Item.Get(TEXT("objectReference")) : Item.Get(TEXT("value"));
-		}
-		if (IsUnitySecondaryMotionPropertyPath(Property))
-		{
-			auto& Override = Variant.SecondaryMotionOverrides.AddDefaulted_GetRef();
-			Override.Target = ReadRef(Item, TEXT("target")); Qualify(Override.Target, Variant.SourcePrefabGuid);
-			Override.Property = Property;
-			Override.Value = Item.Get(TEXT("value"));
-			Override.Reference = ReadRef(Item, TEXT("objectReference"));
-			Qualify(Override.Reference, Variant.Source->UnityGuid);
-		}
 		if (Property != TEXT("m_Mesh") && Property != TEXT("m_RootBone") &&
 			Property != TEXT("m_Bones.Array.size") && !Property.StartsWith(TEXT("m_Bones.Array.data["))) { continue; }
 		auto& Override = Variant.ReferenceOverrides.AddDefaulted_GetRef();
@@ -160,24 +140,6 @@ void ApplyUnityPrefabStructuralOverrides(const FUnityPrefabVariantData& Variant,
 		return Match == SourceIndex;
 	};
 	for (const auto& Ref : Variant.RemovedObjects) { if (ResolvesToThis(Ref)) { Alias.bRemoved = true; } }
-	if (Alias.Kind == EUnityPrefabObjectKind::Light)
-	{
-		for (const auto& Override : Variant.LightOverrides)
-		{
-			if (ResolvesToThis(Override.Target)) { Alias.LightProperties.Add(Override.Property, Override.Value); }
-		}
-	}
-	if (Alias.SecondaryMotion.bPresent)
-	{
-		// Most retained modifications target other objects; check the cheap address match first.
-		const auto& Source = Sources[SourceIndex];
-		for (const auto& Override : Variant.SecondaryMotionOverrides)
-		{
-			const bool bAddressed = (Override.Target.Guid == Variant.SourcePrefabGuid && Source.LocalFileId == Override.Target.FileId) ||
-				Source.TargetKeys.Contains(MakeUnityPrefabTargetKey(Override.Target));
-			if (bAddressed && ResolvesToThis(Override.Target)) { ApplyUnitySecondaryMotionOverride(Alias.SecondaryMotion, Override); }
-		}
-	}
 	for (const auto& Override : Variant.ReferenceOverrides)
 	{
 		if (!ResolvesToThis(Override.Target)) { continue; }
@@ -218,7 +180,6 @@ void RemapUnityHierarchyReferences(FUnityPrefabObjectAliasData& Alias, const FSt
 	};
 	Remap(Alias.MeshReference); Remap(Alias.RootBoneReference);
 	for (auto& Ref : Alias.BoneReferences) { Remap(Ref); }
-	Alias.SecondaryMotion.Fields.ForEachReference(Remap);
 }
 
 void FinalizeUnityHierarchyState(FlilToonUnityPackageImportContext& Context)

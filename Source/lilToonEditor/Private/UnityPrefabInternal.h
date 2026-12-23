@@ -44,7 +44,6 @@ struct FUnityPrefabRendererArrayOperation
 struct FUnityPrefabAliasOverrideState
 {
 	TOptional<FString> NameOverride;
-	TOptional<bool> AnimatorRootMotionOverride;
 	bool bHasActiveOverride = false;
 	bool bActive = true;
 	bool bHasRendererEnabledOverride = false;
@@ -52,10 +51,7 @@ struct FUnityPrefabAliasOverrideState
 	TArray<FUnityPrefabRendererArrayOperation> RendererArrayOperations;
 	FUnityPrefabTransformOverrideData TransformOverride;
 	bool bHasAnimatorAvatarOverride = false;
-	bool bHasAnimatorControllerOverride = false;
-	FUnityObjectRefLite AnimatorController;
 	FString AnimatorAvatarGuid;
-	TArray<FUnityAnimatorDescriptorOverride> AnimatorDescriptorOverrides;
 };
 
 template <typename ValueType>

@@ -50,7 +50,6 @@ struct FUnityPackageFileEntry
 	bool bHasAsset = false;
 };
 
-struct FUnityMaterialConversionPlan;
 struct FUnitylilToonMaterialShader;
 struct FUnitylilToonParsedShader;
 
@@ -60,7 +59,7 @@ enum class EUnityShaderResolution : uint8
 	Unresolved,
 	Package,
 	SearchDirectory,
-	KnownCatalog
+	Builtin
 };
 
 struct FUnityMaterialData
@@ -83,7 +82,6 @@ struct FUnityMaterialData
 	TMap<FString, float> ShaderDefaultFloats;
 	TMap<FString, FLinearColor> ShaderDefaultColors;
 	TMap<FString, FString> ShaderDefaultTextures;
-	TSharedPtr<FUnityMaterialConversionPlan> ConversionPlan;
 	/** The lilToon shader a lilToon material renders with, set before translation (UnitylilToonShaders.h). */
 	TSharedPtr<FUnitylilToonMaterialShader> lilToonShader;
 	/** Passes of a resolved .shader read as a lilToon shader; null when the source is not one or cannot be read. */
@@ -99,15 +97,8 @@ struct FUnityMaterialData
 	/** Property names the resolved .shader declares; valid only when bShaderDeclaredPropertiesKnown. */
 	TSet<FString> ShaderDeclaredProperties;
 	bool bShaderDeclaredPropertiesKnown = false;
-	/** Render-state property names of a catalogued shader whose full declarations vary between versions. */
-	TSet<FString> ShaderRenderStateProperties;
-	bool bShaderRenderStatePropertiesKnown = false;
-	/** RenderType tag and first-pass state of the resolved shader: a literal ("Off", "SrcAlpha OneMinusSrcAlpha") or a "[_Property]" reference. */
+	/** RenderType tag of the resolved shader. */
 	FString ResolvedShaderRenderType;
-	FString ResolvedShaderCull;
-	FString ResolvedShaderZWrite;
-	FString ResolvedShaderZTest;
-	FString ResolvedShaderBlend;
 	FString ShaderKeywords;
 	TSet<FString> ValidShaderKeywords;
 	TSet<FString> InvalidShaderKeywords;

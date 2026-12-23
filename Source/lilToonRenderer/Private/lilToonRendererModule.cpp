@@ -1,3 +1,4 @@
+#include "Core/lilToonCorePass.h"
 #include "lilToonSceneViewExtension.h"
 #include "lilToonTonemapperViewExtension.h"
 #include "lilToonPlatformSupport.h"
@@ -112,6 +113,12 @@ private:
 #endif
 		check(IsInGameThread());
 		FlushRenderingCommands();
+		if (CorePostOpaqueHandle.IsValid())
+		{
+			GetRendererModule().RemovePostOpaqueRenderDelegate(CorePostOpaqueHandle);
+			CorePostOpaqueHandle.Reset();
+			CoreViewExtension.Reset();
+		}
 		if (PostOpaqueHandle.IsValid())
 		{
 			GetRendererModule().RemovePostOpaqueRenderDelegate(PostOpaqueHandle);
@@ -174,11 +181,16 @@ private:
 		FlushRenderingCommands();
 		PostOpaqueHandle = GetRendererModule().RegisterPostOpaqueRenderDelegate(
 			FPostOpaqueRenderDelegate::CreateSP(ViewExtension.ToSharedRef(), &FlilToonSceneViewExtension::PostOpaqueRender_RenderThread));
+		CoreViewExtension = FSceneViewExtensions::NewExtension<lilToon::Core::FViewExtension>();
+		CorePostOpaqueHandle = GetRendererModule().RegisterPostOpaqueRenderDelegate(
+			FPostOpaqueRenderDelegate::CreateStatic(&lilToon::Core::RenderPostOpaque));
 		UE_LOG(LoglilToonRenderer, Display, TEXT("Registered lilToon scene view extension."));
 	}
 
 	FDelegateHandle PostEngineInitHandle;
 	FDelegateHandle PostOpaqueHandle;
+	FDelegateHandle CorePostOpaqueHandle;
+	TSharedPtr<lilToon::Core::FViewExtension, ESPMode::ThreadSafe> CoreViewExtension;
 	TUniquePtr<FlilToonRendererMaterialCompiler> MaterialCompiler;
 	bool bRendererResourcesReleased = false;
 #if RHI_RAYTRACING

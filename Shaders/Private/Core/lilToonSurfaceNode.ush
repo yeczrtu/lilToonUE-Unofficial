@@ -1,0 +1,240 @@
+// Body of the host material's "Surface" node: the whole lilToon shading of one pixel. Runs only in
+// lilToon's own pass; its inputs are the material's parameters, and a feature whose static switch is off
+// is a constant here and compiles away. Reads GLilLight, writes GLilSurface.
+//
+// The order is the one of lil_pass_forward_normal.hlsl: main color, shadow, MatCap, rim light, emission.
+#if LILTOON_CORE_PASS && PIXELSHADER
+{
+	const SamplerState SharedSampler = GetMaterialSharedSampler(MainTexSampler, View.MaterialTextureBilinearWrapedSampler);
+	const float Time = ResolvedView.GameTime;
+	const float Facing = Parameters.TwoSidedSign;
+	const float BackSign = Facing < (FlipBackfaceNormal - 1.0f) ? -1.0f : 1.0f;
+	const float2 UV0 = Parameters.TexCoords[0].xy;
+	const float2 MainUV = LilTransformUVAnimated(
+		Facing < (ShiftBackfaceUV - 1.0f) ? UV0 + float2(1.0f, 0.0f) : UV0, MainTexST, MainTexScrollRotate, Time);
+
+	// Main color.
+	float4 MainColor = MainTex.Sample(MainTexSampler, MainUV);
+	if (LIL_ON(UseMainColorAdjust))
+	{
+		float3 Adjusted = LilToneCorrect(MainColor.rgb, MainTexHSVG);
+		if (LIL_ON(UseMainGradation))
+		{
+			// lilGradationMap: a 1D ramp per channel, looked up in sRGB.
+			const float3 Ramp = LilLinearToSRGB(Adjusted);
+			const float3 Mapped = float3(
+				MainGradationTex.SampleLevel(View.SharedBilinearClampedSampler, float2(Ramp.r, 1.0f - Ramp.r), 0).r,
+				MainGradationTex.SampleLevel(View.SharedBilinearClampedSampler, float2(Ramp.g, 1.0f - Ramp.g), 0).g,
+				MainGradationTex.SampleLevel(View.SharedBilinearClampedSampler, float2(Ramp.b, 1.0f - Ramp.b), 0).b);
+			Adjusted = lerp(LilSRGBToLinear(Ramp), LilSRGBToLinear(Mapped), MainGradationStrength);
+		}
+		MainColor.rgb = lerp(MainColor.rgb, Adjusted, saturate(MainColorAdjustMask.Sample(SharedSampler, MainUV).r));
+	}
+	const float3 BaseRGB = MainColor.rgb * BaseColor.rgb;
+
+	// Normals. OriginalNormal is the mesh normal, which _FlipNormal leaves alone.
+	const float3 OriginalNormal = normalize(GLilLight.VertexNormal);
+	float3 Normal = OriginalNormal;
+	if (LIL_ON(UseNormalMap))
+	{
+		const float3 NormalTS = LilUnpackNormal(NormalMap.Sample(SharedSampler, LilTransformUV(MainUV, NormalMapST)), NormalMapScale);
+		Normal = normalize(mul(NormalTS, Parameters.TangentToWorld));
+	}
+	Normal *= BackSign;
+	const float3 ViewDirection = Parameters.CameraVector;
+
+	// Lights. The direction is the main light plus the environment's dominant direction plus the
+	// material's own override (lilGetLightDirection).
+	const float3 LightDirection = LilSafeNormalize(GLilLight.RawDirection + LightDirectionOverride.xyz, float3(0.0f, 0.0f, 1.0f));
+	const float3 LightLimit = LightMaxLimit;
+	float3 LightColor = clamp(GLilLight.MainColor + GLilLight.DirectSH, LightMinLimit, LightLimit);
+	LightColor = lerp(LightColor, dot(LightColor, 1.0f / 3.0f), MonochromeLighting);
+	LightColor = lerp(LightColor, 1.0f, AsUnlit);
+	const float3 InvLighting = saturate((1.0f - LightColor) * sqrt(LightColor));
+	const float3 LitColor = BaseRGB * LightColor;
+
+	// Shadow (lilGetShading).
+	float3 Color = LitColor;
+	float ShadowMix = 1.0f;
+	if (LIL_ON(UseShadow))
+	{
+		const float AA = AAStrength;
+		float4 StrengthMask = 1.0f;
+		float3 BlurMask = 1.0f;
+		float4 AOMask = 1.0f;
+		if (LIL_ON(UseShadowMasks))
+		{
+			const float2 MaskDdx = abs(ddx(MainUV));
+			const float2 MaskDdy = abs(ddy(MainUV));
+			StrengthMask = ShadowStrengthMask.SampleGrad(SharedSampler, MainUV, max(MaskDdx, ShadowMaskLOD.x), max(MaskDdy, ShadowMaskLOD.x));
+			BlurMask = ShadowBlurMask.SampleGrad(SharedSampler, MainUV, max(MaskDdx, ShadowMaskLOD.y), max(MaskDdy, ShadowMaskLOD.y)).rgb;
+			const float3 AO = ShadowBorderMask.SampleGrad(SharedSampler, MainUV, max(MaskDdx, ShadowMaskLOD.z), max(MaskDdy, ShadowMaskLOD.z)).rgb;
+			AOMask.r = AO.r * ShadowAOShift.x + ShadowAOShift.y;
+			AOMask.g = AO.g * ShadowAOShift.z + ShadowAOShift.w;
+			AOMask.b = AO.b * ShadowAOShift2.x + ShadowAOShift2.y;
+			AOMask.a = AOMask.r;
+			AOMask = saturate(AOMask);
+		}
+
+		float NoL1 = dot(lerp(OriginalNormal, Normal, ShadowNormalStrength), LightDirection) * 0.5f + 0.5f;
+		float NoL2 = dot(lerp(OriginalNormal, Normal, Shadow2ndNormalStrength), LightDirection) * 0.5f + 0.5f;
+		float NoL3 = dot(lerp(OriginalNormal, Normal, Shadow3rdNormalStrength), LightDirection) * 0.5f + 0.5f;
+		float MaskStrength = StrengthMask.r;
+		float FlatMix = 1.0f;
+		if (ShadowMaskType > 1.5f)
+		{
+			// SDF face shadow: the mask holds the light angle at which each side of the face turns lit.
+			const float3 FaceRight = normalize(TransformLocalVectorToWorld(Parameters, LilUnityObjectToLocal(float3(-1.0f, 0.0f, 0.0f))));
+			float3 FaceForward = normalize(TransformLocalVectorToWorld(Parameters, LilUnityObjectToLocal(float3(0.0f, 0.0f, 1.0f))));
+			float3 FaceLight = LightDirection;
+			const float Vertical = max(ShadowFlatBlur, 1.0e-3f);
+			FaceForward.z *= Vertical;
+			FaceLight.z *= Vertical;
+			FaceForward = LilSafeNormalize(FaceForward, float3(0.0f, 0.0f, 1.0f));
+			FaceLight = LilSafeNormalize(FaceLight, LightDirection);
+			const float SDF = dot(LightDirection.xy, FaceRight.xy) < 0.0f ? StrengthMask.g : StrengthMask.r;
+			const float SDFInput = saturate(dot(FaceLight, FaceForward) * 0.5f + SDF * 0.5f + 0.25f);
+			const float ToNormal = saturate(StrengthMask.b);
+			NoL1 = lerp(SDFInput, NoL1, ToNormal);
+			NoL2 = lerp(SDFInput, NoL2, ToNormal);
+			NoL3 = lerp(SDFInput, NoL3, ToNormal);
+			MaskStrength = StrengthMask.a;
+		}
+		else if (ShadowMaskType > 0.5f)
+		{
+			const float3 FlatNormal = normalize(TransformLocalVectorToWorld(Parameters, normalize(LilUnityObjectToLocal(float3(0.0f, 0.25f, 1.0f)))));
+			FlatMix = saturate((dot(FlatNormal, LightDirection) + ShadowFlatBorder) / max(ShadowFlatBlur, 1.0e-3f));
+		}
+
+		if (LIL_ON(UseReceiveShadow))
+		{
+			// The override of the light direction fades the scene's shadow out (fd.attenuation).
+			const float Fade = distance(LightDirection, LilSafeNormalize(GLilLight.RawDirection, LightDirection));
+			const float Attenuation = saturate(LilMainShadow(OriginalNormal * BackSign) + Fade);
+			NoL1 *= lerp(1.0f, Attenuation, ShadowReceive);
+			NoL2 *= lerp(1.0f, Attenuation, Shadow2ndReceive);
+			NoL3 *= lerp(1.0f, Attenuation, Shadow3rdReceive);
+			FlatMix *= lerp(1.0f, Attenuation, ShadowReceive);
+		}
+
+		NoL1 = saturate(NoL1);
+		NoL2 = saturate(NoL2);
+		NoL3 = saturate(NoL3);
+		const bool bPostAO = LIL_ON(UseShadowMasks) && LIL_ON(ShadowPostAO);
+		if (LIL_ON(UseShadowMasks) && !bPostAO)
+		{
+			NoL1 *= AOMask.r;
+			NoL2 *= AOMask.g;
+			NoL3 *= AOMask.b;
+		}
+		const float Blur1 = max(ShadowBlur * BlurMask.r, 1.0e-5f);
+		// An SDF ramp is already smooth: no derivative widening.
+		const float StepAA = ShadowMaskType > 1.5f ? 0.0f : AA;
+		float4 Mix = float4(
+			LilToonStepNoSaturate(NoL1, ShadowBorder, Blur1, 0.0f, StepAA),
+			LilToonStepNoSaturate(NoL2, Shadow2ndBorder, max(Shadow2ndBlur * BlurMask.g, 1.0e-5f), 0.0f, StepAA),
+			LilToonStepNoSaturate(NoL3, Shadow3rdBorder, max(Shadow3rdBlur * BlurMask.b, 1.0e-5f), 0.0f, StepAA),
+			LilToonStepNoSaturate(NoL1, ShadowBorder, Blur1, saturate(ShadowBorderRange), StepAA));
+		if (bPostAO) Mix *= AOMask;
+		Mix = saturate(Mix) * (Facing < 0.0f ? 1.0f - saturate(BackfaceForceShadow) : 1.0f);
+		ShadowMix = Mix.x;
+		float Strength = saturate(ShadowStrength);
+		if (ShadowMaskType > 0.5f && ShadowMaskType < 1.5f)
+		{
+			Mix = lerp(saturate(FlatMix), Mix, saturate(MaskStrength));
+		}
+		else
+		{
+			Strength *= saturate(MaskStrength);
+		}
+
+		float4 Tex1 = 0.0f, Tex2 = 0.0f, Tex3 = 0.0f;
+		if (LIL_ON(UseShadowColorTex))
+		{
+			Tex1 = ShadowColorTex.Sample(SharedSampler, MainUV);
+			Tex2 = Shadow2ndColorTex.Sample(SharedSampler, MainUV);
+			Tex3 = Shadow3rdColorTex.Sample(SharedSampler, MainUV);
+		}
+		float3 Shade = lerp(BaseRGB, Tex1.rgb, Tex1.a) * ShadowColor1.rgb;
+		Shade = lerp(Shade, lerp(BaseRGB, Tex2.rgb, Tex2.a) * ShadowColor2.rgb, saturate(ShadowColor2.a * (1.0f - Mix.y)));
+		Shade = lerp(Shade, lerp(BaseRGB, Tex3.rgb, Tex3.a) * ShadowColor3.rgb, saturate(ShadowColor3.a * (1.0f - Mix.z)));
+		Shade = lerp(Shade, Shade * BaseRGB, saturate(ShadowMainStrength)) * LightColor;
+		Shade = lerp(Shade, BaseRGB, saturate(GLilLight.IndirectSH * ShadowEnvStrength));
+		Shade = min(Shade, LitColor);
+		Shade = lerp(Shade, LitColor, Mix.w * ShadowBorderColor.rgb);
+		Color = lerp(Shade, LitColor, lerp(1.0f, Mix.x, Strength));
+	}
+	Color = min(Color, BaseRGB * LightMaxLimit);
+
+	// Local lights: the first shadow's step only. lilToon draws one additive pass per light and keeps the
+	// brightest (BlendOp Max), so the lights do not wash the color out.
+	const float3 LocalLight = LilLocalLights(Normal, ShadowBorder, max(ShadowBlur, 1.0e-3f), LightMaxLimit, MonochromeLighting) * (1.0f - AsUnlit);
+
+	GLilSurface.Cutoff = AlphaCutoff;
+	const float Alpha = GLilSurface.Alpha;
+	if (LILTOON_CORE_TRANSPARENT) Color *= Alpha;
+
+	// MatCap.
+	if (LIL_ON(UseMatCap) && Facing >= (MatCapBackfaceMask - 1.0f))
+	{
+		const float3 MatCapNormal = normalize(lerp(OriginalNormal, Normal, MatCapNormalStrength));
+		const float3 Axis = LIL_ON(MatCapPerspective) ? ViewDirection : -ResolvedView.ViewForward;
+		const float3 Up = LIL_ON(MatCapZRotCancel) ? float3(0.0f, 0.0f, 1.0f) : ResolvedView.ViewUp;
+		const float3 AxisUp = LilSafeNormalize(Up - Axis * dot(Up, Axis), ResolvedView.ViewUp);
+		const float3 AxisRight = cross(Axis, AxisUp);
+		const float2 MatCapUV = float2(dot(AxisRight, MatCapNormal), dot(AxisUp, MatCapNormal)) * MatCapTexST.xy + MatCapTexST.zw;
+		float4 MatCap = MatCapTex.SampleLevel(SharedSampler, LilFlipV(MatCapUV * 0.5f + 0.5f), MatCapLod) * MatCapColor;
+		MatCap.rgb = lerp(MatCap.rgb, MatCap.rgb * LightColor, MatCapEnableLighting);
+		MatCap.rgb = lerp(MatCap.rgb, MatCap.rgb * BaseRGB, MatCapMainStrength);
+		MatCap.a = lerp(MatCap.a, MatCap.a * ShadowMix, MatCapShadowMask);
+		if (LILTOON_CORE_TRANSPARENT) MatCap.a *= lerp(1.0f, Alpha, MatCapApplyTransparency);
+		const float3 Mask = MatCapBlendMask.Sample(SharedSampler, LilTransformUV(MainUV, MatCapBlendMaskST)).rgb;
+		Color = LilBlendColor(Color, MatCap.rgb, MatCapBlend * MatCap.a * Mask, MatCapBlendMode);
+	}
+
+	// Rim light.
+	if (LIL_ON(UseRim) && Facing >= (RimBackfaceMask - 1.0f))
+	{
+		const float3 RimNormal = lerp(OriginalNormal, Normal, RimNormalStrength);
+		const float RimNoL = saturate(dot(RimNormal, LightDirection) * 0.5f + 0.5f);
+		const float Fresnel = pow(saturate(1.0f - abs(dot(RimNormal, ViewDirection))), max(RimPower, 1.0e-4f));
+		const float DirRange = clamp(RimDirRange, -0.999f, 1.0f);
+		const float IndirRange = clamp(RimIndirRange, -0.999f, 1.0f);
+		float2 Rim = float2(
+			lerp(Fresnel, Fresnel * saturate((RimNoL + DirRange) / (1.0f + DirRange)), RimDirStrength),
+			Fresnel * saturate((1.0f - RimNoL + IndirRange) / (1.0f + IndirRange)) * RimDirStrength);
+		Rim.x = LilToonStep(Rim.x, RimBorder, RimBlur, AAStrength);
+		Rim.y = LilToonStep(Rim.y, RimIndirBorder, RimIndirBlur, AAStrength);
+		Rim = lerp(Rim, Rim * ShadowMix, RimShadowMask);
+		const float4 RimTex = RimColorTex.Sample(SharedSampler, LilTransformUV(MainUV, RimColorTexST));
+		const float3 RimLighting = lerp(1.0f, LightColor, RimEnableLighting);
+		if (LILTOON_CORE_TRANSPARENT) Rim *= lerp(1.0f, Alpha, RimApplyTransparency);
+		const float4 Direct = RimColor * RimTex;
+		const float4 Indirect = RimIndirColor * RimTex;
+		Color = LilBlendColor(Color, lerp(Direct.rgb, Direct.rgb * BaseRGB, RimMainStrength) * RimLighting, Rim.x * Direct.a, RimBlendMode);
+		Color = LilBlendColor(Color, Indirect.rgb * RimLighting, Rim.y * Indirect.a, RimBlendMode);
+	}
+
+	// Emission.
+	if (LIL_ON(UseEmission))
+	{
+		const float NoV = abs(dot(Normal, ViewDirection));
+		const float2 EmissionUV = EmissionTexUVMode > 3.5f ? float2(NoV, 1.0f - NoV) : MainUV;
+		float4 Emission = EmissionTex.Sample(SharedSampler, LilTransformUVAnimated(EmissionUV, EmissionTexST, EmissionTexScrollRotate, Time)) * EmissionColor;
+		Emission *= EmissionBlendMask.Sample(SharedSampler, LilTransformUVAnimated(MainUV, EmissionBlendMaskST, EmissionBlendMaskScrollRotate, Time));
+		Emission.rgb = lerp(Emission.rgb, Emission.rgb * InvLighting, EmissionFluorescence);
+		Emission.rgb = lerp(Emission.rgb, Emission.rgb * BaseRGB, EmissionMainStrength);
+		float Blink = sin(Time * EmissionBlink.z + EmissionBlink.w) * 0.5f + 0.5f;
+		Blink = EmissionBlink.y > 0.5f ? round(Blink) : Blink;
+		Emission.a *= EmissionStrength * lerp(1.0f, Blink, EmissionBlink.x);
+		if (LILTOON_CORE_TRANSPARENT) Emission.a *= Alpha;
+		Color = LilBlendColor(Color, Emission.rgb, Emission.a, EmissionBlendMode);
+	}
+
+	if (Facing < 0.0f) Color = lerp(Color, BackfaceColor.rgb * LightColor, saturate(BackfaceColor.a));
+	Color = max(Color, BaseRGB * LocalLight * (LILTOON_CORE_TRANSPARENT ? Alpha : 1.0f));
+
+	GLilSurface.Color = Color;
+	GLilSurface.Normal = Normal;
+}
+#endif

@@ -44,16 +44,6 @@ bool CreateMaterialAssets(
 	FlilToonImportProgress EnterProgress,
 	float WorkBudget);
 
-bool CreateNiagaraAssets(
-	FlilToonUnityPackageImportContext& Context,
-	FlilToonImportProgress EnterProgress,
-	float WorkBudget);
-
-bool ImportUnityAnimationClipAssets(
-	FlilToonUnityPackageImportContext& Context,
-	FlilToonImportProgress EnterProgress,
-	float WorkBudget);
-
 TArray<UBlueprint*> CreatePreviewBlueprints(
 	FlilToonUnityPackageImportContext& Context,
 	FlilToonImportProgress EnterProgress,
@@ -61,22 +51,6 @@ TArray<UBlueprint*> CreatePreviewBlueprints(
 	bool& bOutOperationCanceled);
 
 void FinalizeDescriptor(FlilToonUnityPackageImportContext& Context);
-
-FString MakeUnityParticleSystemKey(const FUnityParticleSystemData& ParticleSystem);
-
-/**
- * Rotation appended to a converted Unity rotation so that a particle
- * component's local axes equal the Unity Transform's local axes. Emitter-local
- * vectors therefore use Unity components unchanged (times 100 for length).
- */
-FQuat GetUnityParticleComponentBasis();
-
-/**
- * ShapeModule position and rotation in particle-system local space (Unity
- * values). The Niagara component sits in this frame, so the emitter's local
- * axes are the shape's axes.
- */
-FTransform MakeUnityParticleShapeTransform(const FUnityParticleSystemData& ParticleSystem);
 
 FLinearColor FindUnitySerializedColor(
 	const FUnityMaterialData& Material,

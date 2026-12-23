@@ -1,4 +1,5 @@
 #include "UnityShaderResolver.h"
+#include "UnityShaderConversion.h"
 #include "UnitylilToonShaders.h"
 
 #include "UnityMaterialParser.h"
@@ -11,10 +12,6 @@
 
 namespace
 {
-const FUnityKnownShader KnownShaders[] = {
-#include "UnityKnownShaders.generated.inl"
-};
-
 // Unity regenerates these folders; a project's package sources are indexed from Library/PackageCache explicitly.
 bool IsSkippedSearchFolder(const FString& Name)
 {
@@ -157,7 +154,7 @@ void ApplyShaderSource(
 {
 	Material.ShaderPath = UnityPath;
 	Material.ShaderResolution = Resolution;
-	ParseUnityShaderConversionMetadata(ShaderSource, Material);
+	ParseUnityShaderDeclarations(ShaderSource, Material);
 	// Only ShaderLab declares a Properties block; a .lilcontainer or ShaderGraph keeps its declarations unknown.
 	if (!UnityPath.EndsWith(TEXT(".shader"), ESearchCase::IgnoreCase))
 	{
@@ -199,82 +196,41 @@ void ApplyShaderSource(
 		Material.ResolvedShaderDefaultRenderQueue = ParsedQueue.Get(2000);
 		const FUnityShaderRenderStateSource State = ParseUnityShaderRenderState(ShaderSource);
 		Material.ResolvedShaderRenderType = State.RenderType;
-		Material.ResolvedShaderCull = State.Cull;
-		Material.ResolvedShaderZWrite = State.ZWrite;
-		Material.ResolvedShaderZTest = State.ZTest;
-		Material.ResolvedShaderBlend = State.Blend;
 	}
 }
 
-void ApplyKnownShader(FUnityMaterialData& Material, const FUnityKnownShader& Known)
-{
-	Material.ShaderResolution = EUnityShaderResolution::KnownCatalog;
-	Material.ShaderDeclaredName = Known.DeclaredName;
-	FString SourcePath = Known.Source;
-	int32 PathStart = INDEX_NONE;
-	if (SourcePath.FindChar(TEXT(':'), PathStart))
-	{
-		SourcePath.RightChopInline(PathStart + 1);
-	}
-	Material.ShaderPath = SourcePath;
-	Material.ResolvedShaderDefaultRenderQueue = Known.Queue;
-	Material.ResolvedShaderRenderType = Known.RenderType;
-	Material.ResolvedShaderCull = Known.Cull;
-	Material.ResolvedShaderZWrite = Known.ZWrite;
-	Material.ResolvedShaderZTest = Known.ZTest;
-	Material.ResolvedShaderBlend = Known.Blend;
-	TArray<FString> Names;
-	FString(Known.RenderStateProperties).ParseIntoArrayWS(Names);
-	Material.ShaderRenderStateProperties.Append(Names);
-	Material.bShaderRenderStatePropertiesKnown = true;
-}
 }
 
-// Unity's built-in shaders all live in "unity_builtin_extra"; the fileID names
-// the shader. Only shaders whose state is fixed and widely used are listed. The fileIDs, queues and
-// RenderType tags were read through the public editor API, the render states from the MIT-licensed
-// built-in shader source.
-static const FUnityKnownShader* FindBuiltinUnityShader(const FString& Guid, int64 FileId)
+/** Unity's built-in shaders all live in "unity_builtin_extra"; the fileID names the shader. */
+static void ApplyBuiltinShader(FUnityMaterialData& Material)
 {
-	if (!Guid.Equals(TEXT("0000000000000000f000000000000000"), ESearchCase::IgnoreCase))
-	{
-		return nullptr;
-	}
+	if (!Material.ShaderGuid.Equals(TEXT("0000000000000000f000000000000000"), ESearchCase::IgnoreCase)) { return; }
 	struct FBuiltin
 	{
 		int64 FileId;
-		FUnityKnownShader Shader;
+		const TCHAR* Name;
+		int32 Queue;
+		const TCHAR* RenderType;
 	};
 	static const FBuiltin Builtins[] = {
-		{46, {TEXT("0000000000000000f000000000000000"), EUnityToonShader::Unknown, TEXT("Standard"), 2000, TEXT("Opaque"), TEXT("Back"), TEXT("[_ZWrite]"), TEXT(""), TEXT("[_SrcBlend] [_DstBlend]"), TEXT("_SrcBlend _DstBlend _ZWrite"), TEXT("builtin:Standard")}},
-		{45, {TEXT("0000000000000000f000000000000000"), EUnityToonShader::Unknown, TEXT("Standard (Specular setup)"), 2000, TEXT("Opaque"), TEXT("Back"), TEXT("[_ZWrite]"), TEXT(""), TEXT("[_SrcBlend] [_DstBlend]"), TEXT("_SrcBlend _DstBlend _ZWrite"), TEXT("builtin:StandardSpecular")}},
-		{10750, {TEXT("0000000000000000f000000000000000"), EUnityToonShader::Unknown, TEXT("Unlit/Transparent"), 3000, TEXT("Transparent"), TEXT("Back"), TEXT("Off"), TEXT(""), TEXT("SrcAlpha OneMinusSrcAlpha"), TEXT(""), TEXT("builtin:Unlit-Alpha")}},
-		{10751, {TEXT("0000000000000000f000000000000000"), EUnityToonShader::Unknown, TEXT("Unlit/Transparent Cutout"), 2450, TEXT("TransparentCutout"), TEXT("Back"), TEXT(""), TEXT(""), TEXT(""), TEXT(""), TEXT("builtin:Unlit-AlphaTest")}},
-		{10752, {TEXT("0000000000000000f000000000000000"), EUnityToonShader::Unknown, TEXT("Unlit/Texture"), 2000, TEXT("Opaque"), TEXT("Back"), TEXT(""), TEXT(""), TEXT(""), TEXT(""), TEXT("builtin:Unlit-Normal")}},
-		{10755, {TEXT("0000000000000000f000000000000000"), EUnityToonShader::Unknown, TEXT("Unlit/Color"), 2000, TEXT("Opaque"), TEXT("Back"), TEXT(""), TEXT(""), TEXT(""), TEXT(""), TEXT("builtin:Unlit-Color")}},
+		{45, TEXT("Standard (Specular setup)"), 2000, TEXT("Opaque")},
+		{46, TEXT("Standard"), 2000, TEXT("Opaque")},
+		{10750, TEXT("Unlit/Transparent"), 3000, TEXT("Transparent")},
+		{10751, TEXT("Unlit/Transparent Cutout"), 2450, TEXT("TransparentCutout")},
+		{10752, TEXT("Unlit/Texture"), 2000, TEXT("Opaque")},
+		{10755, TEXT("Unlit/Color"), 2000, TEXT("Opaque")},
 	};
 	for (const FBuiltin& Builtin : Builtins)
 	{
-		if (Builtin.FileId == FileId)
+		if (Builtin.FileId == Material.ShaderFileId)
 		{
-			return &Builtin.Shader;
+			Material.ShaderResolution = EUnityShaderResolution::Builtin;
+			Material.ShaderDeclaredName = Builtin.Name;
+			Material.ResolvedShaderDefaultRenderQueue = Builtin.Queue;
+			Material.ResolvedShaderRenderType = Builtin.RenderType;
+			return;
 		}
 	}
-	return nullptr;
-}
-
-const FUnityKnownShader* FindKnownUnityShader(const FString& Guid)
-{
-	static const TMap<FString, const FUnityKnownShader*> ShadersByGuid = []
-	{
-		TMap<FString, const FUnityKnownShader*> Result;
-		for (const FUnityKnownShader& Shader : KnownShaders)
-		{
-			Result.Add(Shader.Guid, &Shader);
-		}
-		return Result;
-	}();
-	return ShadersByGuid.FindRef(Guid.ToLower());
 }
 
 void ResolveUnityMaterialShader(FlilToonUnityPackageImportContext& Context, FUnityMaterialData& Material)
@@ -303,12 +259,5 @@ void ResolveUnityMaterialShader(FlilToonUnityPackageImportContext& Context, FUni
 			return;
 		}
 	}
-	if (const FUnityKnownShader* Known = FindKnownUnityShader(Material.ShaderGuid))
-	{
-		ApplyKnownShader(Material, *Known);
-	}
-	else if (const FUnityKnownShader* Builtin = FindBuiltinUnityShader(Material.ShaderGuid, Material.ShaderFileId))
-	{
-		ApplyKnownShader(Material, *Builtin);
-	}
+	ApplyBuiltinShader(Material);
 }

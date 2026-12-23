@@ -482,3 +482,17 @@ void ComposeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 	RWLookLUT[DispatchThreadId] = float4(Target, max(max3(U.r, U.g, U.b), 0.0f));
 }
+
+// Core renderer: the table holds the film curve input itself, for the one exposure of the view, so that a
+// pixel reads it once and writes scene color.
+[numthreads(THREADGROUP_SIZE, THREADGROUP_SIZE, THREADGROUP_SIZE)]
+void ComposeInputCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= LookLUTSize))
+	{
+		return;
+	}
+	const float3 Reference = LookTargetLUT.Load(int4(DispatchThreadId, 0)).rgb;
+	const float3 Target = max(LilLook_Expose(Reference, LookExposures.x), 0.0f);
+	RWLookLUT[DispatchThreadId] = all(DispatchThreadId == 0u) ? 0.0f : float4(max(LilLook_SampleInverse(Target).rgb, 0.0f), 0.0f);
+}

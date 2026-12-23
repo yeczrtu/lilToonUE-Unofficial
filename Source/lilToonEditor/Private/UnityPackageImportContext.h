@@ -2,18 +2,14 @@
 
 #include "UnityPrefabTypes.h"
 #include "UnityFbxTypes.h"
-#include "UnityAnimationTypes.h"
 #include "UnityInitialStateAnimationBuilder.h"
 #include "lilToonTypes.h"
 #include "lilToonUnityPackageImporter.h"
 #include "UObject/GCObject.h"
 #include "UObject/ObjectPtr.h"
 
-struct FUnitySceneData;
-class UAnimSequence;
 class UMaterialInterface;
 class UMaterialInstanceConstant;
-class UNiagaraSystem;
 class USkeletalMesh;
 class UStaticMesh;
 class UTexture2D;
@@ -22,9 +18,6 @@ class UlilToonMaterialInstance;
 class UlilToonUnityPackageImportReport;
 class UlilToonUnityPackageImportSession;
 class UlilToonVrcAvatarDescriptorData;
-struct FUnityAnimatorSourceInventory;
-struct FUnityAnimatorImportData;
-class FUnityAnimationReferenceResolver;
 class FUnityExternalReferenceState;
 
 /** Immutable destination selected during preflight for an AssetImportTask output. */
@@ -43,20 +36,6 @@ inline FString MakePlannedAssetDestinationKey(const FString& UnityGuid, const FS
 {
 	return UnityGuid.ToLower() + TEXT("|") + ObjectName.ToLower();
 }
-
-/** Source submeshes, independent of bone-chunk render section counts. */
-struct FUnitySerializedMeshMaterialLayout
-{
-	int32 SubMeshCount = 0;
-	TArray<TArray<int32>> SubMeshBySectionByLod;
-};
-
-/** Bones of a skinned Unity YAML mesh, by Transform fileID of the Prefab or Scene that renders it. */
-struct FUnitySerializedMeshBones
-{
-	FString SourceGuid;
-	TMap<int64, FName> BoneNames;
-};
 
 struct FlilToonUnityPackageImportContext : public FGCObject
 {
@@ -96,24 +75,10 @@ struct FlilToonUnityPackageImportContext : public FGCObject
 	/** Why a Unity Cube texture or Cubemap asset did not become a UTextureCube, by Unity GUID. */
 	TMap<FString, FString> TextureCubeIssuesByGuid;
 	TMap<FString, TArray<USkeletalMesh*>> SkeletalMeshesByGuid;
-	TSet<FString> SerializedMeshGuids;
-	TMap<FString, USkeletalMesh*> SerializedMeshesByRenderer;
-	TMap<UObject*, FUnitySerializedMeshMaterialLayout> SerializedMeshMaterialLayouts;
-	TMap<USkeletalMesh*, TArray<FUnityFbxMorphTargetInfo::FChannel>> SerializedMeshMorphChannels;
-	TMap<USkeletalMesh*, TMap<FName, FTransform>> SerializedMeshInitialPoses;
-	/** Physics assets generated for Options.bCreateQueryCollision, one per skeletal mesh (null when generation failed). */
-	TMap<USkeletalMesh*, class UPhysicsAsset*> QueryCollisionPhysicsAssets;
 	/** Initial-state AnimBPs by mesh, shared by the components whose state is identical. */
 	TMap<USkeletalMesh*, TArray<FUnityInitialStateAnimation>> InitialStateAnimationsByMesh;
-	/** Each YAML mesh has its own skeleton, built from the Transforms its renderer skins. */
-	TMap<USkeletalMesh*, FUnitySerializedMeshBones> SerializedMeshBones;
 
-	TSet<USkeletalMesh*> ProcessedHumanoidControlRigMeshes;
 	TMap<FString, TArray<UStaticMesh*>> StaticMeshesByGuid;
-	TMap<FString, TArray<UAnimSequence*>> AnimationSequencesByGuid;
-	TSharedPtr<FUnityAnimatorImportData> AnimatorImportData;
-	TSharedPtr<FUnityAnimationReferenceResolver> AnimationReferenceResolver;
-	mutable TMap<FString, int64> AnimationLegacySourceTransformsByPath;
 	/** Material and texture references outside the package; the material translator resolves them through a const context. */
 	mutable TSharedPtr<FUnityExternalReferenceState> ExternalReferences;
 	/** lilToon instance of the main Material of each Unity GUID (fileID 2100000 for a .mat). */
@@ -204,14 +169,7 @@ struct FlilToonUnityPackageImportContext : public FGCObject
 	/** Shader assets below Options.UnityShaderSearchDirectories by GUID: absolute file and Unity-style path. Built on first use. */
 	TMap<FString, TPair<FString, FString>> SearchDirectoryShadersByGuid;
 	bool bSearchDirectoryShadersIndexed = false;
-	TArray<FUnityAnimationClipData> UnityAnimationClips;
-	TSharedPtr<FUnityAnimatorSourceInventory> UnityAnimatorSources;
-	TMap<FString, UStaticMesh*> SerializedStaticMeshesByReference;
-	/** Independently resolved scene hierarchies; these never enter the Blueprint output pass. */
-	TArray<TSharedPtr<FUnitySceneData>> Scenes;
 	TArray<FUnityPrefabRendererData> PrefabRenderers;
-	TArray<FUnityParticleSystemData> ParticleSystems;
-	TMap<FString, UNiagaraSystem*> NiagaraSystemsByParticleKey;
 	TArray<FUnityPrefabVariantData> PrefabVariants;
 	/** Raw local/stripped object identities captured from Prefab YAML. */
 	TArray<FUnityPrefabObjectAliasData> PrefabSerializedObjects;
@@ -262,8 +220,6 @@ struct FImportPlan
 	/** Start of the import and of its current "ImportStep Prepare" step, less any time an import dialog was open. */
 	double PrepareStart = 0.0;
 	double PrepareStepStart = 0.0;
-	/** When PrepareImport returned the plan to its caller. */
-	double PausedAt = 0.0;
 };
 }
 

@@ -86,6 +86,14 @@
 			]
 		},
 		{
+			"Name": "lilToonMaterial",
+			"Type": "UncookedOnly",
+			"LoadingPhase": "PostConfigInit",
+			"PlatformAllowList": [
+				"Win64"
+			]
+		},
+		{
 			"Name": "lilToonEditor",
 			"Type": "Editor",
 			"LoadingPhase": "Default",

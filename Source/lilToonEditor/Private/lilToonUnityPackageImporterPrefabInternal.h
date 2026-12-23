@@ -1,7 +1,6 @@
 #pragma once
 
 #include "lilToonUnityPackageImporterInternal.h"
-#include "UnityAnimationSequenceBuilder.h"
 #include "UnityMaterialSlotResolver.h"
 #include "lilToonSkeletalMeshComponent.h"
 #include "lilToonStaticMeshComponent.h"
@@ -83,51 +82,6 @@ bool TryBuildUnityPrefabSkeletalAttachmentTransform(
 	const FUnityPrefabRendererData& Renderer,
 	FTransform& OutTransform,
 	FString& OutFailureReason);
-
-/**
- * Maps Unity prefab (model) space onto the component space of SkeletalMesh,
- * from the imported model's top-level node basis when it is known.
- */
-FUnityToUnrealLocalTransformMapping GetUnityParticlePrefabToComponentMapping(
-	const FlilToonUnityPackageImportContext& Context,
-	const USkeletalMesh* SkeletalMesh);
-
-/** Emitter frame relative to the preview root component, with a scale of one. */
-FTransform BuildUnityParticleRootRelativeTransform(
-	const FUnityParticleSystemData& ParticleSystem,
-	const FUnityPrefabRendererData* OriginRenderer,
-	const FUnityToUnrealLocalTransformMapping& Mapping);
-
-/**
- * Emitter frame relative to an Unreal bone found from a placement anchor, kept
- * at the anchor's Unity offset. TargetComponentTransform is the skeletal
- * component relative to the root.
- */
-FTransform BuildUnityParticleBoneRelativeTransform(
-	const FUnityParticleSystemData& ParticleSystem,
-	const FUnityParticlePlacementAnchor& Anchor,
-	const FUnityPrefabRendererData* OriginRenderer,
-	const FUnityToUnrealLocalTransformMapping& Mapping,
-	const FTransform& TargetComponentTransform,
-	const FTransform& BoneComponentTransform);
-
-/** Emitter frame below an imported-model bone resolved from PrefabAttachmentSourceObject. */
-bool TryBuildUnityParticleSkeletalAttachmentTransform(
-	const FlilToonUnityPackageImportContext& Context,
-	const FUnityParticleSystemData& ParticleSystem,
-	FTransform& OutTransform,
-	FString& OutFailureReason);
-
-/** Emitter frame below the source-model bone that has the anchor's name, in that bone's exact local axes. */
-bool TryBuildUnityParticleNamedBoneAttachmentTransform(
-	const FlilToonUnityPackageImportContext& Context,
-	const FUnityParticleSystemData& ParticleSystem,
-	const FUnityParticlePlacementAnchor& Anchor,
-	const USkeletalMesh* SkeletalMesh,
-	FTransform& OutTransform,
-	FString& OutFailureReason);
-
-FName ResolveUnityParticleAnchorBoneName(const USkeletalMesh* SkeletalMesh, const FUnityParticlePlacementAnchor& Anchor);
 
 FTransform GetUnityReferenceBoneComponentTransform(const USkeletalMesh* SkeletalMesh, FName BoneName);
 
@@ -212,18 +166,6 @@ void ConfigurePreviewStaticComponent(
 	bool bApplyPrefabTransform = false,
 	const FUnityPrefabRendererData* TransformOriginRenderer = nullptr,
 	bool bAssignMeshDefaults = true);
-
-UNiagaraSystem* FindNiagaraSystemForUnityParticle(
-	FlilToonUnityPackageImportContext& Context,
-	const FUnityParticleSystemData& ParticleSystem);
-
-/** Assigns the system and play state. Placement is chosen by the caller. */
-void ConfigurePreviewNiagaraComponent(
-	FlilToonUnityPackageImportContext& Context,
-	UNiagaraComponent* Component,
-	UNiagaraSystem* NiagaraSystem,
-	const FUnityParticleSystemData& ParticleSystem,
-	const FString& ReportLabel);
 
 using FPreviewRendererInstanceIdentityMap = TMap<const FUnityPrefabRendererData*, FString>;
 
