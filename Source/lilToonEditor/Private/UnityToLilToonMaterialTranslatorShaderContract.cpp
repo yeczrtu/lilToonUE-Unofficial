@@ -8,9 +8,8 @@
 
 #include "Engine/Texture2D.h"
 #include "Engine/TextureCube.h"
-#include "lilToonCompiledMaterial.h"
 #include "lilToonMaterialDefinition.h"
-#include "lilToonUnityPackageImportData.h"
+#include "lilToonImportReport.h"
 #include "lilToonUnityRenderState.h"
 #include "UObject/UObjectGlobals.h"
 #include "Misc/Paths.h"
@@ -866,7 +865,6 @@ UTexture2D* ResolveFurNoiseMask(
 	static constexpr const TCHAR* OfficialFurNoiseGuid = TEXT("8a7dbcb2f4a32ec4297486403aee5f74");
 	if (const FUnityTexEnvLite* TexEnv = Material.Textures.Find(Key))
 	{
-		Material.UsedProperties.Add(Key);
 		if (TexEnv->Texture.IsValid())
 		{
 			if (UTexture2D* Texture = FindImportedTextureByGuid(Context, TexEnv->Texture.Guid))
@@ -900,30 +898,9 @@ void TranslateSourceShaderContract(FUnityMaterialData& UnityMaterial, FlilToonMa
 	{
 		Params.RenderState.MaterialRole = ElilToonMaterialRole::Surface;
 	}
-	Params.Import.GemShaderVariant = Variant.bGem && Variant.bMulti
-		? ElilToonGemShaderVariant::Multi : ElilToonGemShaderVariant::Full;
-	Params.Import.ShaderProfile = Variant.bLite
-		? ElilToonShaderProfile::Lite
-		: ElilToonShaderProfile::Full;
 	Params.Tessellation.bEnabled =
 		Params.RenderState.MaterialRole == ElilToonMaterialRole::Surface &&
 		Variant.bTessellation;
-	Params.Tessellation.TessEdge = ResolveFloat(
-		UnityMaterial,
-		TEXT("_TessEdge"),
-		Params.Tessellation.TessEdge);
-	Params.Tessellation.TessStrength = ResolveFloat(
-		UnityMaterial,
-		TEXT("_TessStrength"),
-		Params.Tessellation.TessStrength);
-	Params.Tessellation.TessShrink = ResolveFloat(
-		UnityMaterial,
-		TEXT("_TessShrink"),
-		Params.Tessellation.TessShrink);
-	Params.Tessellation.TessFactorMax = ResolveFloat(
-		UnityMaterial,
-		TEXT("_TessFactorMax"),
-		Params.Tessellation.TessFactorMax);
 }
 
 namespace
@@ -963,7 +940,6 @@ TOptional<float> ResolvePassToken(FUnityMaterialData& Material, FString Token, c
 		const FString Key = Token.Mid(1, Token.Len() - 2).TrimStartAndEnd();
 		if (const float* Value = Material.Floats.Find(Key))
 		{
-			Material.UsedProperties.Add(Key);
 			return *Value;
 		}
 		return TOptional<float>();
@@ -997,19 +973,12 @@ TArray<FString> SplitPassArguments(const FString& Text)
 struct FPassStateTargets
 {
 	ElilToonCullMode* Cull;
-	bool* bZClip;
 	bool* bZWrite;
 	ElilToonZTest* ZTest;
 	int32* ColorMask;
-	float* OffsetFactor;
-	float* OffsetUnits;
 	ElilToonRenderBlendOperation* BlendOp;
-	ElilToonRenderBlendOperation* BlendOpAlpha;
 	ElilToonRenderBlendFactor* SrcBlend;
 	ElilToonRenderBlendFactor* DstBlend;
-	ElilToonRenderBlendFactor* SrcBlendAlpha;
-	ElilToonRenderBlendFactor* DstBlendAlpha;
-	bool* bAlphaToMask;
 	int32* StencilRef;
 	int32* StencilReadMask;
 	int32* StencilWriteMask;
@@ -1047,10 +1016,6 @@ void ApplyPassState(FUnityMaterialData& Material, const FUnitylilToonShaderPass&
 	{
 		*T.Cull = ConvertUnityCullMode(*Value);
 	}
-	if (const TOptional<float> Value = ResolvePassToken(Material, Pass.ZClip, SwitchLiterals))
-	{
-		*T.bZClip = *Value > 0.5f;
-	}
 	if (const TOptional<float> Value = ResolvePassToken(Material, Pass.ZWrite, SwitchLiterals))
 	{
 		*T.bZWrite = *Value > 0.5f;
@@ -1074,60 +1039,27 @@ void ApplyPassState(FUnityMaterialData& Material, const FUnitylilToonShaderPass&
 			*T.ColorMask = ::lilToon::UnityRenderState::ConvertColorMask(*Value);
 		}
 	}
-	const TArray<FString> Offset = SplitPassArguments(Pass.Offset);
-	if (Offset.Num() == 2)
-	{
-		if (const TOptional<float> Value = ResolvePassToken(Material, Offset[0], NoLiterals)) { *T.OffsetFactor = *Value; }
-		if (const TOptional<float> Value = ResolvePassToken(Material, Offset[1], NoLiterals)) { *T.OffsetUnits = *Value; }
-	}
-	// "BlendOp Color[, Alpha]" and "Blend Src Dst[, SrcAlpha DstAlpha]": a single group applies to both.
+	// "BlendOp Color[, Alpha]" and "Blend Src Dst[, SrcAlpha DstAlpha]": the color group comes first.
 	const TArray<FString> BlendOps = SplitPassArguments(Pass.BlendOp);
 	if (BlendOps.Num() >= 1)
 	{
-		const TOptional<float> Color = ResolvePassToken(Material, BlendOps[0], BlendOpLiterals);
-		const TOptional<float> Alpha = BlendOps.Num() >= 2 ? ResolvePassToken(Material, BlendOps[1], BlendOpLiterals) : Color;
-		if (Color) { *T.BlendOp = ConvertRenderBlendOperation(*Color); }
-		if (Alpha) { *T.BlendOpAlpha = ConvertRenderBlendOperation(*Alpha); }
+		if (const TOptional<float> Value = ResolvePassToken(Material, BlendOps[0], BlendOpLiterals)) { *T.BlendOp = ConvertRenderBlendOperation(*Value); }
 	}
 	const FString Blend = FString(Pass.Blend).TrimStartAndEnd();
 	if (Blend.Equals(TEXT("Off"), ESearchCase::IgnoreCase))
 	{
 		*T.SrcBlend = ElilToonRenderBlendFactor::One;
-		*T.SrcBlendAlpha = ElilToonRenderBlendFactor::One;
 		*T.DstBlend = ElilToonRenderBlendFactor::Zero;
-		*T.DstBlendAlpha = ElilToonRenderBlendFactor::Zero;
 	}
 	else if (!Blend.IsEmpty())
 	{
-		const TArray<FString> Groups = SplitPassArguments(Blend);
-		TArray<FString> ColorFactors;
-		TArray<FString> AlphaFactors;
-		if (Groups.Num() >= 1)
+		TArray<FString> Factors;
+		SplitPassArguments(Blend)[0].ParseIntoArrayWS(Factors);
+		if (Factors.Num() == 2)
 		{
-			Groups[0].ParseIntoArrayWS(ColorFactors);
+			if (const TOptional<float> Value = ResolvePassToken(Material, Factors[0], BlendFactorLiterals)) { *T.SrcBlend = ConvertRenderBlendFactor(*Value); }
+			if (const TOptional<float> Value = ResolvePassToken(Material, Factors[1], BlendFactorLiterals)) { *T.DstBlend = ConvertRenderBlendFactor(*Value); }
 		}
-		if (Groups.Num() >= 2)
-		{
-			Groups[1].ParseIntoArrayWS(AlphaFactors);
-		}
-		else
-		{
-			AlphaFactors = ColorFactors;
-		}
-		if (ColorFactors.Num() == 2)
-		{
-			if (const TOptional<float> Value = ResolvePassToken(Material, ColorFactors[0], BlendFactorLiterals)) { *T.SrcBlend = ConvertRenderBlendFactor(*Value); }
-			if (const TOptional<float> Value = ResolvePassToken(Material, ColorFactors[1], BlendFactorLiterals)) { *T.DstBlend = ConvertRenderBlendFactor(*Value); }
-		}
-		if (AlphaFactors.Num() == 2)
-		{
-			if (const TOptional<float> Value = ResolvePassToken(Material, AlphaFactors[0], BlendFactorLiterals)) { *T.SrcBlendAlpha = ConvertRenderBlendFactor(*Value); }
-			if (const TOptional<float> Value = ResolvePassToken(Material, AlphaFactors[1], BlendFactorLiterals)) { *T.DstBlendAlpha = ConvertRenderBlendFactor(*Value); }
-		}
-	}
-	if (const TOptional<float> Value = ResolvePassToken(Material, Pass.AlphaToMask, SwitchLiterals))
-	{
-		*T.bAlphaToMask = *Value > 0.5f;
 	}
 	if (const TOptional<float> Value = ResolvePassToken(Material, Pass.Stencil.Ref, NoLiterals)) { *T.StencilRef = FMath::Clamp(FMath::RoundToInt(*Value), 0, 255); }
 	if (const TOptional<float> Value = ResolvePassToken(Material, Pass.Stencil.ReadMask, NoLiterals)) { *T.StencilReadMask = FMath::Clamp(FMath::RoundToInt(*Value), 0, 255); }
@@ -1148,19 +1080,10 @@ void ApplyUnitylilToonPassRenderStates(FlilToonUnityPackageImportContext& Contex
 	}
 	FlilToonRenderStateMaterialParameters& R = Params.RenderState;
 	FlilToonOutlineMaterialParameters& O = Params.Outline;
-	FlilToonFurMaterialParameters& F = Params.Fur;
-	const FPassStateTargets Surface{&R.CullMode, &R.bZClip, &R.bZWrite, &R.ZTest, &R.ColorMask, &R.OffsetFactor, &R.OffsetUnits,
-		&R.BlendOp, &R.BlendOpAlpha, &R.SrcBlend, &R.DstBlend, &R.SrcBlendAlpha, &R.DstBlendAlpha, &R.bAlphaToMask,
+	const FPassStateTargets Surface{&R.CullMode, &R.bZWrite, &R.ZTest, &R.ColorMask, &R.BlendOp, &R.SrcBlend, &R.DstBlend,
 		&R.StencilRef, &R.StencilReadMask, &R.StencilWriteMask, &R.StencilComp, &R.StencilPass, &R.StencilFail, &R.StencilZFail};
-	const FPassStateTargets Back{&R.PreCullMode, &R.bPreZClip, &R.bPreZWrite, &R.PreZTest, &R.PreColorMask, &R.PreOffsetFactor, &R.PreOffsetUnits,
-		&R.PreBlendOp, &R.PreBlendOpAlpha, &R.PreSrcBlend, &R.PreDstBlend, &R.PreSrcBlendAlpha, &R.PreDstBlendAlpha, &R.bPreAlphaToMask,
-		&R.PreStencilRef, &R.PreStencilReadMask, &R.PreStencilWriteMask, &R.PreStencilComp, &R.PreStencilPass, &R.PreStencilFail, &R.PreStencilZFail};
-	const FPassStateTargets Outline{&O.OutlineCullMode, &O.bOutlineZClip, &O.bOutlineZWrite, &O.OutlineZTest, &O.OutlineColorMask, &O.OutlineOffsetFactor, &O.OutlineOffsetUnits,
-		&O.OutlineBlendOp, &O.OutlineBlendOpAlpha, &O.OutlineSrcBlend, &O.OutlineDstBlend, &O.OutlineSrcBlendAlpha, &O.OutlineDstBlendAlpha, &O.bOutlineAlphaToMask,
+	const FPassStateTargets Outline{&O.OutlineCullMode, &O.bOutlineZWrite, &O.OutlineZTest, &O.OutlineColorMask, &O.OutlineBlendOp, &O.OutlineSrcBlend, &O.OutlineDstBlend,
 		&O.OutlineStencilRef, &O.OutlineStencilReadMask, &O.OutlineStencilWriteMask, &O.OutlineStencilComp, &O.OutlineStencilPass, &O.OutlineStencilFail, &O.OutlineStencilZFail};
-	const FPassStateTargets Fur{&F.FurCullMode, &F.bFurZClip, &F.bFurZWrite, &F.FurZTest, &F.FurColorMask, &F.FurOffsetFactor, &F.FurOffsetUnits,
-		&F.FurBlendOp, &F.FurBlendOpAlpha, &F.FurSrcBlend, &F.FurDstBlend, &F.FurSrcBlendAlpha, &F.FurDstBlendAlpha, &F.bFurAlphaToMask,
-		&F.FurStencilRef, &F.FurStencilReadMask, &F.FurStencilWriteMask, &F.FurStencilComp, &F.FurStencilPass, &F.FurStencilFail, &F.FurStencilZFail};
 	for (const FUnitylilToonShaderPass& Pass : GetUnitylilToonShaderPasses(*Shader->TableShader))
 	{
 		const FString Name = Pass.Name;
@@ -1171,14 +1094,6 @@ void ApplyUnitylilToonPassRenderStates(FlilToonUnityPackageImportContext& Contex
 		else if (Name == TEXT("FORWARD_OUTLINE"))
 		{
 			ApplyPassState(Material, Pass, Outline);
-		}
-		else if (Name == TEXT("FORWARD_BACK"))
-		{
-			ApplyPassState(Material, Pass, Back);
-		}
-		else if (Name == TEXT("FORWARD_FUR"))
-		{
-			ApplyPassState(Material, Pass, Fur);
 		}
 	}
 }
@@ -1204,13 +1119,9 @@ void ApplyUnityMultiKeywords(const FUnityMaterialData& Material, FlilToonMateria
 	Params.Main.bUseMain3rdTex &= Has(TEXT("_COLORCOLOR_ON"));
 	if (!Has(TEXT("_SUNDISK_NONE")))
 	{
-		Params.Main.Main2ndTexDecalAnimation = DefaultDecalAnim;
-		Params.Main.Main3rdTexDecalAnimation = DefaultDecalAnim;
 	}
 	if (!Has(TEXT("GEOM_TYPE_FROND")))
 	{
-		Params.Main.Main2ndDissolveMode = ElilToonDissolveMode::None;
-		Params.Main.Main3rdDissolveMode = ElilToonDissolveMode::None;
 	}
 	if (!Has(TEXT("_COLOROVERLAY_ON")))
 	{
@@ -1229,12 +1140,10 @@ void ApplyUnityMultiKeywords(const FUnityMaterialData& Material, FlilToonMateria
 	if (!Has(TEXT("_SUNDISK_SIMPLE")))
 	{
 		Params.Emission.EmissionBlendMask = nullptr;
-		Params.Emission.Emission2ndBlendMask = nullptr;
 	}
 	Params.Normal.bUseBumpMap &= Has(TEXT("_NORMALMAP"));
 	Params.Normal.bUseBump2ndMap &= Has(TEXT("EFFECT_BUMP"));
 	Params.Normal.bUseParallax &= Has(TEXT("_PARALLAXMAP"));
-	Params.Normal.bUsePOM &= Has(TEXT("PIXELSNAP_ON"));
 	Params.Reflection.bUseAnisotropy &= Has(TEXT("SOURCE_GBUFFER"));
 	Params.Reflection.bUseReflection &= Has(TEXT("_GLOSSYREFLECTIONS_OFF"));
 	Params.MatCap.bUseMatCap &= Has(TEXT("_SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A"));
@@ -1242,7 +1151,6 @@ void ApplyUnityMultiKeywords(const FUnityMaterialData& Material, FlilToonMateria
 	if (!Has(TEXT("GEOM_TYPE_MESH")))
 	{
 		Params.MatCap.bMatCapCustomNormal = false;
-		Params.MatCap.bMatCap2ndCustomNormal = false;
 	}
 	Params.Rim.bUseRim &= Has(TEXT("_METALLICGLOSSMAP"));
 	if (!Has(TEXT("GEOM_TYPE_LEAF")))
@@ -1251,7 +1159,6 @@ void ApplyUnityMultiKeywords(const FUnityMaterialData& Material, FlilToonMateria
 	}
 	Params.Glitter.bUseGlitter &= Has(TEXT("_SPECGLOSSMAP"));
 	Params.AudioLink.bUseAudioLink &= Has(TEXT("_MAPPING_6_FRAMES_LAYOUT"));
-	Params.AudioLink.bAudioLinkAsLocal &= Has(TEXT("_SUNDISK_HIGH_QUALITY"));
 	if (!Has(TEXT("GEOM_TYPE_BRANCH_DETAIL")))
 	{
 		Params.Dissolve.DissolveMode = ElilToonDissolveMode::None;

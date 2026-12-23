@@ -3,7 +3,7 @@
 #include "CoreMinimal.h"
 #include "UnityPackageImportContext.h"
 
-class UlilToonMaterialInstance;
+class UMaterialInstanceConstant;
 
 /** Which ModelImporter rule decides the Material of one FBX material. */
 enum class EUnityModelMaterialRule : uint8
@@ -71,7 +71,7 @@ void PlanUnityModelGeneratedMaterials(FlilToonUnityPackageImportContext& Context
  * default. Null when the rule names a Material the package does not contain;
  * OutDetail then says which.
  */
-UlilToonMaterialInstance* FindUnityModelDefaultMaterial(
+UMaterialInstanceConstant* FindUnityModelDefaultMaterial(
 	FlilToonUnityPackageImportContext& Context,
 	const FString& ModelGuid,
 	const FString& FbxMaterialName,
@@ -95,14 +95,14 @@ bool ResolveUnityModelMaterialSubassetName(
  * Null when the reference cannot be resolved; OutDetail says why.
  * bAdditionalDraw: the reference is a Renderer material beyond its submeshes.
  */
-UlilToonMaterialInstance* FindImportedMaterialByRef(
+UMaterialInstanceConstant* FindImportedMaterialByRef(
 	FlilToonUnityPackageImportContext& Context,
 	const FUnityObjectRefLite& Reference,
 	FString* OutDetail = nullptr,
 	bool bAdditionalDraw = false);
 
 /** For read-only callers: resolving may still create the default Material and cache FBX metadata. */
-inline UlilToonMaterialInstance* FindImportedMaterialByRef(
+inline UMaterialInstanceConstant* FindImportedMaterialByRef(
 	const FlilToonUnityPackageImportContext& Context,
 	const FUnityObjectRefLite& Reference,
 	FString* OutDetail = nullptr,

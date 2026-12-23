@@ -1,7 +1,6 @@
 #include "UnityMaterialSlotResolver.h"
 #include "UnityModelMaterialDefaults.h"
 #include "UnityMaterialSlotResolverInternal.h"
-#include "UnityExternalReferences.h"
 #include "UnityFbxAssetImporter.h"
 #include "UnityModelMetaParser.h"
 #include "UnityPackageDiagnostics.h"
@@ -25,10 +24,11 @@
 #include "StaticMeshResources.h"
 #include "UObject/Package.h"
 #include "lilToonMaterialDefinition.h"
-#include "lilToonMaterialInstance.h"
-#include "lilToonUEStandardMaterial.h"
+#include "Materials/MaterialInstanceConstant.h"
+#include "lilToonHostMaterial.h"
+#include "lilToonHostMaterialWriter.h"
 #include "lilToonUnityPackageImporterInternal.h"
-#include "lilToonUnityPackageImportData.h"
+#include "lilToonImportReport.h"
 #include <initializer_list>
 
 #include "UnityMaterialSlotResolverShared.h"
@@ -37,124 +37,46 @@ using namespace UE::lilToon::UnityPackage::Private;
 
 namespace UE::lilToon::UnityPackage::Private
 {
-UlilToonMaterialInstance* CreateGeneratedlilToonMaterial(
+static UMaterialInstanceConstant* CreateGeneratedMaterial(
 	FlilToonUnityPackageImportContext& Context,
-	const FString& AssetName,
-	const FString& SourceLabel,
-	TFunctionRef<void(FlilToonMaterialDefinition&)> ConfigureParams,
-	UMaterialInterface*& OutUEStandardMaterial)
+	const TCHAR* AssetName,
+	const TCHAR* SourceLabel,
+	const FlilToonMaterialDefinition& Definition)
 {
-	OutUEStandardMaterial = nullptr;
-
-	FString ParentError;
-	UMaterial* UEStandardParent = ::lilToon::Editor::LoadUEStandardParentMaterial(ParentError);
-	if (!UEStandardParent)
-	{
-		AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Error, TEXT("MissingUEStandardParent"), ParentError);
-		return nullptr;
-	}
-	UMaterial* DefaultLitParent = ::lilToon::Editor::LoadDefaultLitParentMaterial(ParentError);
-	if (!DefaultLitParent)
-	{
-		AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Error, TEXT("MissingDefaultLitParent"), ParentError);
-		return nullptr;
-	}
-	const FPriorUnityMaterialSettings Prior = FindPriorMaterialSettings(
-		Context, FString(), SourceLabel, FindPriorMaterialSettingsCandidates(Context));
-
 	const FString PackageName = MakeLongPackagePath(Context.DestinationRoot, TEXT("Materials"), TEXT("MI_"), AssetName);
 	UPackage* Package = CreatePackage(*PackageName);
-	UlilToonMaterialInstance* MaterialInstance = NewObject<UlilToonMaterialInstance>(
-		Package,
-		*GetPackageObjectName(PackageName),
-		RF_Public | RF_Standalone | RF_Transactional);
-	if (!MaterialInstance)
-	{
-		return nullptr;
-	}
-
-	MaterialInstance->SetParentEditorOnly(Prior.bFoundSource ? Prior.Parent.Get() : DefaultLitParent);
-
-	FlilToonMaterialDefinition Params;
-	ConfigureParams(Params);
-	if (Prior.bFoundSource) Params.Import.RenderPipeline = Prior.RenderPipeline;
-	// Also applies the UE Standard parameter overrides to the new instance.
-	MaterialInstance->SetMaterialDefinition(Params);
-	::lilToon::Editor::FinalizeUEStandardMaterialInterfaceForRendering(MaterialInstance);
-	Context.FinalizedRenderMaterials.Add(MaterialInstance);
-
-	FAssetRegistryModule::AssetCreated(MaterialInstance);
+	UMaterialInstanceConstant* Material = NewObject<UMaterialInstanceConstant>(
+		Package, *GetPackageObjectName(PackageName), RF_Public | RF_Standalone | RF_Transactional);
+	::lilToon::Host::WriteMaterialInstance(Definition, *Material);
+	FAssetRegistryModule::AssetCreated(Material);
 	Package->MarkPackageDirty();
-	AddGeneratedAsset(Context, TEXT("lilToonMaterialInstance"), FString(), SourceLabel, MaterialInstance);
-
-	const FString UEStandardPackageName = MakeLongPackagePath(
-		Context.DestinationRoot,
-		TEXT("Materials"),
-		TEXT("MI_"),
-		AssetName + TEXT("_UEStandard"));
-	UPackage* UEStandardPackage = CreatePackage(*UEStandardPackageName);
-	UMaterialInstanceConstant* UEStandardMaterial = NewObject<UMaterialInstanceConstant>(
-		UEStandardPackage,
-		*GetPackageObjectName(UEStandardPackageName),
-		RF_Public | RF_Standalone | RF_Transactional);
-	if (UEStandardMaterial)
-	{
-		UEStandardMaterial->SetParentEditorOnly(Prior.bFoundUEStandard ? Prior.UEStandardParent.Get() : UEStandardParent);
-		UlilToonMaterialInstance::ApplyUEStandardParameterOverrides(UEStandardMaterial, Params);
-		::lilToon::Editor::FinalizeUEStandardMaterialInterfaceForRendering(UEStandardMaterial);
-		Context.FinalizedRenderMaterials.Add(UEStandardMaterial);
-		FAssetRegistryModule::AssetCreated(UEStandardMaterial);
-		UEStandardPackage->MarkPackageDirty();
-		OutUEStandardMaterial = UEStandardMaterial;
-		Context.UEStandardMaterialsBylilToonMaterial.Add(MaterialInstance, UEStandardMaterial);
-		AddGeneratedAsset(Context, TEXT("UEStandardMaterialInstance"), FString(), SourceLabel, UEStandardMaterial);
-	}
-	return MaterialInstance;
+	AddGeneratedAsset(Context, TEXT("MaterialInstance"), FString(), SourceLabel, Material);
+	return Material;
 }
 
-UlilToonMaterialInstance* GetOrCreateInvisibleMaterial(FlilToonUnityPackageImportContext& Context)
+UMaterialInstanceConstant* GetOrCreateInvisibleMaterial(FlilToonUnityPackageImportContext& Context)
 {
-	if (Context.InvisibleMaterial)
+	if (!Context.InvisibleMaterial)
 	{
-		return Context.InvisibleMaterial;
+		FlilToonMaterialDefinition Definition;
+		Definition.Main.bInvisible = true;
+		Definition.RenderState.BlendMode = ElilToonBlendMode::Cutout;
+		Definition.Outline.bUseOutline = false;
+		Definition.Lighting.bUseShadow = false;
+		Context.InvisibleMaterial = CreateGeneratedMaterial(Context, TEXT("lilToon_Invisible"), TEXT("Generated/InvisibleRendererSlot"), Definition);
 	}
-	UMaterialInterface* UEStandardMaterial = nullptr;
-	Context.InvisibleMaterial = CreateGeneratedlilToonMaterial(
-		Context,
-		TEXT("lilToon_Invisible"),
-		TEXT("Generated/InvisibleRendererSlot"),
-		[](FlilToonMaterialDefinition& Params)
-		{
-			Params.Main.bInvisible = true;
-			Params.Main.BaseColor = FLinearColor::Transparent;
-			Params.RenderState.BlendMode = ElilToonBlendMode::Cutout;
-			Params.Main.AlphaCutoff = 0.5f;
-			Params.Outline.bUseOutline = false;
-			Params.Lighting.bUseShadow = false;
-		},
-		UEStandardMaterial);
 	return Context.InvisibleMaterial;
 }
 
-UlilToonMaterialInstance* GetOrCreateUnityDefaultMaterial(FlilToonUnityPackageImportContext& Context)
+UMaterialInstanceConstant* GetOrCreateUnityDefaultMaterial(FlilToonUnityPackageImportContext& Context)
 {
-	if (Context.UnityDefaultMaterial)
+	if (!Context.UnityDefaultMaterial)
 	{
-		return Context.UnityDefaultMaterial;
+		// Unity's built-in default diffuse Material: opaque white.
+		FlilToonMaterialDefinition Definition;
+		Definition.Outline.bUseOutline = false;
+		Context.UnityDefaultMaterial = CreateGeneratedMaterial(Context, TEXT("Unity_DefaultMaterial"), TEXT("Generated/UnityDefaultMaterial"), Definition);
 	}
-	// Unity's built-in default diffuse Material: opaque white.
-	UMaterialInterface* UEStandardMaterial = nullptr;
-	Context.UnityDefaultMaterial = CreateGeneratedlilToonMaterial(
-		Context,
-		TEXT("Unity_DefaultMaterial"),
-		TEXT("Generated/UnityDefaultMaterial"),
-		[](FlilToonMaterialDefinition& Params)
-		{
-			Params.Main.BaseColor = FLinearColor::White;
-			Params.RenderState.BlendMode = ElilToonBlendMode::Opaque;
-			Params.Outline.bUseOutline = false;
-		},
-		UEStandardMaterial);
 	return Context.UnityDefaultMaterial;
 }
 
@@ -205,7 +127,7 @@ TArray<UMaterialInterface*> ResolveRendererMaterials(FlilToonUnityPackageImportC
 	{
 		for (const FUnityObjectRefLite& MaterialRef : Renderer->Materials)
 		{
-			if (UlilToonMaterialInstance* Material = FindImportedMaterialByRef(Context, MaterialRef))
+			if (UMaterialInstanceConstant* Material = FindImportedMaterialByRef(Context, MaterialRef))
 			{
 				Materials.Add(Material);
 			}
@@ -274,7 +196,7 @@ UMaterialInterface* ResolveMaterialBySlotName(FlilToonUnityPackageImportContext&
 
 	for (const FString& CandidateKey : CandidateKeys)
 	{
-		if (UlilToonMaterialInstance* const* Material = Context.MaterialsByName.Find(CandidateKey))
+		if (UMaterialInstanceConstant* const* Material = Context.MaterialsByName.Find(CandidateKey))
 		{
 			return *Material;
 		}
@@ -349,7 +271,7 @@ UMaterialInterface* ResolveModelMaterialRemapBySlotName(
 			{
 				*OutMaterialGuid = MaterialRef->Guid;
 			}
-			if (UlilToonMaterialInstance* Material = FindImportedMaterialByRef(Context, *MaterialRef))
+			if (UMaterialInstanceConstant* Material = FindImportedMaterialByRef(Context, *MaterialRef))
 			{
 				return Material;
 			}
@@ -432,14 +354,8 @@ bool ContainsTransparentSlotName(const TArray<FString>& SlotNames)
 
 bool IslilToonMaterialTransparentLike(const UMaterialInterface* Material)
 {
-	const UlilToonMaterialInstance* lilToonMaterial = UlilToonMaterialInstance::FindlilToonMaterial(Material);
-	if (!lilToonMaterial)
-	{
-		return false;
-	}
-
-	const FlilToonMaterialDefinition& EffectiveParameters = lilToonMaterial->GetMaterialDefinitionRef();
-	return IsUnityTransparentLikeBlendMode(EffectiveParameters.RenderState.BlendMode);
+	FLinearColor State;
+	return Material && Material->GetVectorParameterValue(FMaterialParameterInfo(::lilToon::Host::State::Render), State) && State.R > 1.5f && State.R < 2.5f;
 }
 
 EUnityMaterialSemanticFamily GetUnityMaterialSemanticFamily(const FString& LookupKey)
@@ -590,7 +506,7 @@ int32 ScoreMaterialForSlot(
 	const FString SlotKey = NormalizeMaterialLookupKey(SlotName);
 	// An external material is a placeholder or another import's asset depending on import
 	// order, and their names differ, so its name never scores.
-	if (SlotKey.IsEmpty() || !Material || IsExternalUnityReferenceObject(Context, Material))
+	if (SlotKey.IsEmpty() || !Material)
 	{
 		return 0;
 	}
@@ -1044,7 +960,7 @@ void GatherPrefabVariantTokens(const TArray<FUnityPrefabRendererData*>& Renderer
 	}
 }
 
-UlilToonMaterialInstance* FindMaterialByBaseNameAndVariant(
+UMaterialInstanceConstant* FindMaterialByBaseNameAndVariant(
 	FlilToonUnityPackageImportContext& Context,
 	const FString& BaseName,
 	const TArray<FString>& VariantTokens)
@@ -1057,12 +973,12 @@ UlilToonMaterialInstance* FindMaterialByBaseNameAndVariant(
 
 	for (const FString& Token : VariantTokens)
 	{
-		if (UlilToonMaterialInstance* const* Material = Context.MaterialsByName.Find(BaseKey + TEXT("_") + Token))
+		if (UMaterialInstanceConstant* const* Material = Context.MaterialsByName.Find(BaseKey + TEXT("_") + Token))
 		{
 			return *Material;
 		}
 	}
-	if (UlilToonMaterialInstance* const* Material = Context.MaterialsByName.Find(BaseKey))
+	if (UMaterialInstanceConstant* const* Material = Context.MaterialsByName.Find(BaseKey))
 	{
 		return *Material;
 	}
@@ -1163,7 +1079,7 @@ UMaterialInterface* ResolveSemanticFallbackMaterialForSlot(
 
 	for (const FString& BaseName : SemanticBases)
 	{
-		if (UlilToonMaterialInstance* Material = FindMaterialByBaseNameAndVariant(Context, BaseName, VariantTokens))
+		if (UMaterialInstanceConstant* Material = FindMaterialByBaseNameAndVariant(Context, BaseName, VariantTokens))
 		{
 			OutReason = FString::Printf(TEXT("%s semantic fallback"), *BaseName);
 			return Material;

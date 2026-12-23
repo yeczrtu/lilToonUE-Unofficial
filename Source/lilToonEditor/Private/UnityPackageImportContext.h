@@ -3,7 +3,7 @@
 #include "UnityPrefabTypes.h"
 #include "UnityFbxTypes.h"
 #include "UnityInitialStateAnimationBuilder.h"
-#include "lilToonTypes.h"
+#include "lilToonMaterialDefinition.h"
 #include "lilToonUnityPackageImporter.h"
 #include "UObject/GCObject.h"
 #include "UObject/ObjectPtr.h"
@@ -14,11 +14,7 @@ class USkeletalMesh;
 class UStaticMesh;
 class UTexture2D;
 class UTextureCube;
-class UlilToonMaterialInstance;
 class UlilToonUnityPackageImportReport;
-class UlilToonUnityPackageImportSession;
-class UlilToonVrcAvatarDescriptorData;
-class FUnityExternalReferenceState;
 
 /** Immutable destination selected during preflight for an AssetImportTask output. */
 struct FPlannedAssetDestination
@@ -36,6 +32,13 @@ inline FString MakePlannedAssetDestinationKey(const FString& UnityGuid, const FS
 {
 	return UnityGuid.ToLower() + TEXT("|") + ObjectName.ToLower();
 }
+
+/** A mesh section that repeats another slot's triangles for one more material. */
+struct FUnityAdditionalDrawSlot
+{
+	int32 SourceSlotIndex = INDEX_NONE;
+	int32 SlotIndex = INDEX_NONE;
+};
 
 struct FlilToonUnityPackageImportContext : public FGCObject
 {
@@ -64,8 +67,6 @@ struct FlilToonUnityPackageImportContext : public FGCObject
 	FString WorkRoot;
 
 	TObjectPtr<UlilToonUnityPackageImportReport> Report = nullptr;
-	TObjectPtr<UlilToonUnityPackageImportSession> Session = nullptr;
-	TObjectPtr<UlilToonVrcAvatarDescriptorData> AvatarDescriptor = nullptr;
 
 	TArray<FUnityPackageFileEntry> Entries;
 	TMap<FString, FUnityPackageFileEntry*> EntriesByGuid;
@@ -79,18 +80,14 @@ struct FlilToonUnityPackageImportContext : public FGCObject
 	TMap<USkeletalMesh*, TArray<FUnityInitialStateAnimation>> InitialStateAnimationsByMesh;
 
 	TMap<FString, TArray<UStaticMesh*>> StaticMeshesByGuid;
-	/** Material and texture references outside the package; the material translator resolves them through a const context. */
-	mutable TSharedPtr<FUnityExternalReferenceState> ExternalReferences;
 	/** lilToon instance of the main Material of each Unity GUID (fileID 2100000 for a .mat). */
-	TMap<FString, UlilToonMaterialInstance*> MaterialsByGuid;
+	TMap<FString, UMaterialInstanceConstant*> MaterialsByGuid;
 	/** lilToon instance by exact Unity object identity, see MakeUnityObjectKey. */
-	TMap<FString, UlilToonMaterialInstance*> MaterialsByObjectKey;
+	TMap<FString, UMaterialInstanceConstant*> MaterialsByObjectKey;
 	/** Materials Unity's ModelImporter generates (embedded or Default-Material) by model GUID and FBX material name. */
 	// A list, not a map: FBX material names are case-sensitive and FString keys are not.
-	TMap<FString, TArray<TPair<FString, UlilToonMaterialInstance*>>> ModelGeneratedMaterialsByGuid;
-	TMap<FString, UlilToonMaterialInstance*> MaterialsByName;
-	TMap<FString, UMaterialInstanceConstant*> UEStandardMaterialsByGuid;
-	TMap<UlilToonMaterialInstance*, UMaterialInterface*> UEStandardMaterialsBylilToonMaterial;
+	TMap<FString, TArray<TPair<FString, UMaterialInstanceConstant*>>> ModelGeneratedMaterialsByGuid;
+	TMap<FString, UMaterialInstanceConstant*> MaterialsByName;
 	TMap<FString, TMap<FString, FUnityObjectRefLite>> ModelMaterialRemapsByGuid;
 	/**
 	 * externalObjects Material remaps in .meta order. Unity matches the FBX
@@ -140,8 +137,6 @@ struct FlilToonUnityPackageImportContext : public FGCObject
 	TMap<USkeletalMesh*, FString> SkeletalSlotProvenanceNameNotes;
 	/** Slots filled by the guessing fallback, each reported once (MaterialSlotGuessed). */
 	TSet<FString> ReportedGuessedMaterialSlots;
-	/** Mesh, material and ID Mask source combinations whose unavailable input was reported. */
-	TSet<FString> ReportedIDMaskInputAvailability;
 	/** Exact compact source graph captured while translated Interchange nodes exist. */
 	TMap<USkeletalMesh*, FUnityImportedSkeletalMeshSourceGraph> ImportedSkeletalMeshSourceGraphsBySkeletalMesh;
 	/** The same capture for StaticMesh products: which FBX meshes each one was built from. */
@@ -160,11 +155,10 @@ struct FlilToonUnityPackageImportContext : public FGCObject
 	TMap<USkeletalMesh*, TArray<UMaterialInterface*>> CanonicalSkeletalMeshAssetMaterials;
 	TMap<USkeletalMesh*, TArray<UMaterialInterface*>> AssignedSkeletalMeshAssetMaterials;
 	TMap<UStaticMesh*, TArray<UMaterialInterface*>> AssignedStaticMeshAssetMaterials;
-	/** Materials finalized for rendering in this import; the importer does not change them afterwards. */
-	TSet<UMaterialInterface*> FinalizedRenderMaterials;
-	TObjectPtr<UlilToonMaterialInstance> InvisibleMaterial = nullptr;
+	TMap<UObject*, TArray<FUnityAdditionalDrawSlot>> AdditionalDrawSlotsByMesh;
+	TObjectPtr<UMaterialInstanceConstant> InvisibleMaterial = nullptr;
 	/** Stands for Unity's built-in default diffuse Material (Material Creation Mode None, built-in references). */
-	TObjectPtr<UlilToonMaterialInstance> UnityDefaultMaterial = nullptr;
+	TObjectPtr<UMaterialInstanceConstant> UnityDefaultMaterial = nullptr;
 	TArray<FUnityMaterialData> UnityMaterials;
 	/** Shader assets below Options.UnityShaderSearchDirectories by GUID: absolute file and Unity-style path. Built on first use. */
 	TMap<FString, TPair<FString, FString>> SearchDirectoryShadersByGuid;
@@ -185,15 +179,7 @@ struct FlilToonUnityPackageImportContext : public FGCObject
 	TArray<TFunction<void()>> RollbackActions;
 	/** GUID + requested object name -> preflight-fixed AssetImportTask destination. */
 	TMap<FString, FPlannedAssetDestination> PlannedImportedAssetDestinations;
-	ElilToonRenderPipeline ProjectRenderPipeline = ElilToonRenderPipeline::BuiltIn;
-	float ReferenceIlluminanceLux = 3.14f;
-	ElilToonMaterialRenderPipeline SourceRenderPipeline = ElilToonMaterialRenderPipeline::ProjectDefault;
-	bool bSourceLightsUseLinearIntensity = false;
-	bool bSourceLightsUseLinearIntensityDetected = false;
-	FString SourceRenderPipelineAssetGuid;
-	FString SourceRenderPipelineDetection;
 	ElilToonSourceUnityColorSpace SourceUnityColorSpace = ElilToonSourceUnityColorSpace::Linear;
-	bool bPreferGammaFallbackWhenProjectSettingsMissing = false;
 	bool bSourceUnityColorSpaceDetectedFromProjectSettings = false;
 };
 

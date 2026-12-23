@@ -1,5 +1,4 @@
 #include "UnityPackageImportContext.h"
-#include "UnityExternalReferences.h"
 #include "UnityPackageArchiveReader.h"
 #include "UObject/SoftObjectPath.h"
 
@@ -10,8 +9,8 @@
 #include "Engine/TextureCube.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialInterface.h"
-#include "lilToonMaterialInstance.h"
-#include "lilToonUnityPackageImportData.h"
+#include "Materials/MaterialInstanceConstant.h"
+#include "lilToonImportReport.h"
 #include "UObject/UObjectGlobals.h"
 #include "ObjectTools.h"
 
@@ -36,8 +35,6 @@ UE::lilToon::UnityPackage::FImportPlan::~FImportPlan()
 void FlilToonUnityPackageImportContext::AddReferencedObjects(FReferenceCollector& Collector)
 {
 	AddImportReference(Collector, Report.Get());
-	AddImportReference(Collector, Session.Get());
-	AddImportReference(Collector, AvatarDescriptor.Get());
 	AddImportReference(Collector, InvisibleMaterial.Get());
 	AddImportReference(Collector, UnityDefaultMaterial.Get());
 
@@ -67,33 +64,24 @@ void FlilToonUnityPackageImportContext::AddReferencedObjects(FReferenceCollector
 			AddImportReference(Collector, Object);
 		}
 	}
-	for (const TPair<FString, UlilToonMaterialInstance*>& Pair : MaterialsByGuid)
+	for (const TPair<FString, UMaterialInstanceConstant*>& Pair : MaterialsByGuid)
 	{
 		AddImportReference(Collector, Pair.Value);
 	}
-	for (const TPair<FString, UlilToonMaterialInstance*>& Pair : MaterialsByName)
+	for (const TPair<FString, UMaterialInstanceConstant*>& Pair : MaterialsByName)
 	{
 		AddImportReference(Collector, Pair.Value);
 	}
-	for (const TPair<FString, UlilToonMaterialInstance*>& Pair : MaterialsByObjectKey)
+	for (const TPair<FString, UMaterialInstanceConstant*>& Pair : MaterialsByObjectKey)
 	{
 		AddImportReference(Collector, Pair.Value);
 	}
-	for (const TPair<FString, TArray<TPair<FString, UlilToonMaterialInstance*>>>& ModelPair : ModelGeneratedMaterialsByGuid)
+	for (const TPair<FString, TArray<TPair<FString, UMaterialInstanceConstant*>>>& ModelPair : ModelGeneratedMaterialsByGuid)
 	{
-		for (const TPair<FString, UlilToonMaterialInstance*>& Pair : ModelPair.Value)
+		for (const TPair<FString, UMaterialInstanceConstant*>& Pair : ModelPair.Value)
 		{
 			AddImportReference(Collector, Pair.Value);
 		}
-	}
-	for (const TPair<FString, UMaterialInstanceConstant*>& Pair : UEStandardMaterialsByGuid)
-	{
-		AddImportReference(Collector, Pair.Value);
-	}
-	for (const TPair<UlilToonMaterialInstance*, UMaterialInterface*>& Pair : UEStandardMaterialsBylilToonMaterial)
-	{
-		AddImportReference(Collector, Pair.Key);
-		AddImportReference(Collector, Pair.Value);
 	}
 	for (const TPair<USkeletalMesh*, TArray<UMaterialInterface*>>& Pair : CanonicalSkeletalMeshAssetMaterials)
 	{
@@ -139,10 +127,6 @@ void FlilToonUnityPackageImportContext::AddReferencedObjects(FReferenceCollector
 	{
 		AddImportReference(Collector, Object);
 	}
-	if (ExternalReferences)
-	{
-		AddExternalUnityReferenceObjects(*ExternalReferences, Collector);
-	}
 }
 
 void FlilToonUnityPackageImportContext::TrackCreatedAsset(UObject* Asset)
@@ -163,9 +147,8 @@ void FlilToonUnityPackageImportContext::RecordGeneratedAsset(
 
 	FlilToonUnityPackageGeneratedAsset& Generated = Report->GeneratedAssets.AddDefaulted_GetRef();
 	Generated.Role = Role;
-	Generated.UnityGuid = UnityGuid;
 	Generated.UnityPath = UnityPath;
-	Generated.UEAssetPath = FSoftObjectPath(Asset);
+	Generated.AssetPath = FSoftObjectPath(Asset);
 	TrackCreatedAsset(Asset);
 }
 

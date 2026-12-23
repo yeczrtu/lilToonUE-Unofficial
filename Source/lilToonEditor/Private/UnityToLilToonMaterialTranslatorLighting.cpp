@@ -8,9 +8,8 @@
 
 #include "Engine/Texture2D.h"
 #include "Engine/TextureCube.h"
-#include "lilToonCompiledMaterial.h"
 #include "lilToonMaterialDefinition.h"
-#include "lilToonUnityPackageImportData.h"
+#include "lilToonImportReport.h"
 #include "lilToonUnityRenderState.h"
 #include "UObject/UObjectGlobals.h"
 
@@ -21,48 +20,23 @@
 
 namespace UE::lilToon::UnityMaterial::Private
 {
-namespace
+void TranslateLightLimits(FUnityMaterialData& UnityMaterial, FlilToonMaterialDefinition& Params)
 {
-FString DescribeUnresolvedUnityTextureCube(const FlilToonUnityPackageImportContext& Context, const FString& Guid)
-{
-	if (const FString* Issue = Context.TextureCubeIssuesByGuid.Find(Guid))
-	{
-		return *Issue;
-	}
-	FUnityPackageFileEntry* const* Entry = Context.EntriesByGuid.Find(Guid);
-	if (!Entry || !*Entry)
-	{
-		return FString::Printf(TEXT("The package does not contain the texture (GUID %s)."), *Guid);
-	}
-	if ((*Entry)->Extension == TEXT("cubemap"))
-	{
-		return FString::Printf(
-			TEXT("%s is a legacy Cubemap asset; only long-lat .hdr and .exr Cube textures become a UTextureCube."),
-			*(*Entry)->UnityPath);
-	}
-	if (Context.TexturesByGuid.Contains(Guid))
-	{
-		return FString::Printf(TEXT("%s is a 2D texture in Unity (its TextureImporter shape is not Cube)."), *(*Entry)->UnityPath);
-	}
-	return FString::Printf(
-		TEXT("%s is not a Cube texture the importer converts; only long-lat .hdr and .exr Cube textures become a UTextureCube."),
-		*(*Entry)->UnityPath);
-}
+	Params.Lighting.LightDirectionOverride = ResolveColor(UnityMaterial, TEXT("_LightDirectionOverride"), Params.Lighting.LightDirectionOverride);
+	Params.Lighting.AsUnlit = ResolveFloat(UnityMaterial, TEXT("_AsUnlit"), Params.Lighting.AsUnlit);
+	Params.Lighting.MonochromeLighting = ResolveFloat(UnityMaterial, TEXT("_MonochromeLighting"), Params.Lighting.MonochromeLighting);
+	Params.Lighting.LightMinLimit = ResolveFloat(UnityMaterial, TEXT("_LightMinLimit"), Params.Lighting.LightMinLimit);
+	Params.Lighting.LightMaxLimit = ResolveFloat(UnityMaterial, TEXT("_LightMaxLimit"), Params.Lighting.LightMaxLimit);
+	Params.Lighting.AAStrength = ResolveFloat(UnityMaterial, TEXT("_AAStrength"), Params.Lighting.AAStrength);
 }
 
 void TranslateShadow(const FlilToonUnityPackageImportContext& Context, FUnityMaterialData& UnityMaterial, FlilToonMaterialDefinition& Params)
 {
 	Params.Lighting.bUseShadow = ResolvelilToonBool(UnityMaterial, TEXT("_UseShadow"), Params.Lighting.bUseShadow);
-	Params.Lighting.ShadowCasterBias = ResolveFloat(
-		UnityMaterial,
-		TEXT("_lilShadowCasterBias"),
-		Params.Lighting.ShadowCasterBias);
 	Params.Lighting.ShadowColor1 = ResolveMaterialColor(UnityMaterial, TEXT("_ShadowColor"), Params.Lighting.ShadowColor1);
 	Params.Lighting.ShadowColor2 = ResolveMaterialColor(UnityMaterial, TEXT("_Shadow2ndColor"), Params.Lighting.ShadowColor2);
 	Params.Lighting.ShadowColor3 = ResolveMaterialColor(UnityMaterial, TEXT("_Shadow3rdColor"), Params.Lighting.ShadowColor3);
 	Params.Lighting.ShadowColorType = static_cast<ElilToonShadowColorType>(FMath::Clamp(FMath::RoundToInt(ResolveFloat(UnityMaterial, TEXT("_ShadowColorType"), static_cast<float>(Params.Lighting.ShadowColorType))), 0, 1));
-	// _Ramp is declared for other tools; lilToon's passes never sample it.
-	MarkUnityPropertiesUsed(UnityMaterial, { TEXT("_Ramp") });
 	Params.Lighting.ShadowColorTex = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_ShadowColorTex"));
 	Params.Lighting.Shadow2ndColorTex = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_Shadow2ndColorTex"));
 	Params.Lighting.Shadow3rdColorTex = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_Shadow3rdColorTex"));
@@ -98,36 +72,15 @@ void TranslateShadow(const FlilToonUnityPackageImportContext& Context, FUnityMat
 	Params.Lighting.bShadowPostAO = ResolveFloat(UnityMaterial, TEXT("_ShadowPostAO"), Params.Lighting.bShadowPostAO ? 1.0f : 0.0f) > 0.5f;
 
 	Params.Lighting.bUseRimShade = ResolvelilToonBool(UnityMaterial, TEXT("_UseRimShade"), Params.Lighting.bUseRimShade);
-	Params.Lighting.RimShadeColor = ResolveMaterialColor(UnityMaterial, TEXT("_RimShadeColor"), Params.Lighting.RimShadeColor);
-	Params.Lighting.RimShadeMask = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_RimShadeMask"));
-	Params.Lighting.RimShadeNormalStrength = ResolveFloat(UnityMaterial, TEXT("_RimShadeNormalStrength"), Params.Lighting.RimShadeNormalStrength);
-	Params.Lighting.RimShadeBorder = ResolveFloat(UnityMaterial, TEXT("_RimShadeBorder"), Params.Lighting.RimShadeBorder);
-	Params.Lighting.RimShadeBlur = ResolveFloat(UnityMaterial, TEXT("_RimShadeBlur"), Params.Lighting.RimShadeBlur);
-	Params.Lighting.RimShadeFresnelPower = ResolveFloat(UnityMaterial, TEXT("_RimShadeFresnelPower"), Params.Lighting.RimShadeFresnelPower);
 
 	Params.Normal.bUseBumpMap = ResolvelilToonBool(UnityMaterial, TEXT("_UseBumpMap"), Params.Normal.bUseBumpMap);
 	Params.Normal.NormalMap = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_BumpMap"));
 	Params.Normal.NormalMap_ST = ResolveST(UnityMaterial, TEXT("_BumpMap"));
 	Params.Normal.NormalMapScale = ResolveFloat(UnityMaterial, TEXT("_BumpScale"), Params.Normal.NormalMapScale);
 	Params.Normal.bUseBump2ndMap = ResolvelilToonBool(UnityMaterial, TEXT("_UseBump2ndMap"), Params.Normal.bUseBump2ndMap);
-	Params.Normal.NormalMap2nd = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_Bump2ndMap"));
-	Params.Normal.NormalMap2nd_ST = ResolveST(UnityMaterial, TEXT("_Bump2ndMap"));
-	Params.Normal.NormalMap2ndUVMode = ConvertUVMode(ResolveFloat(UnityMaterial, TEXT("_Bump2ndMap_UVMode"), static_cast<float>(Params.Normal.NormalMap2ndUVMode)), 3);
-	Params.Normal.NormalMap2ndScale = ResolveFloat(UnityMaterial, TEXT("_Bump2ndScale"), Params.Normal.NormalMap2ndScale);
-	Params.Normal.NormalMap2ndScaleMask = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_Bump2ndScaleMask"));
-	Params.Normal.NormalMap2ndScaleMask_ST = ResolveST(UnityMaterial, TEXT("_Bump2ndScaleMask"));
 
 	Params.Normal.bUseParallax = ResolvelilToonBool(UnityMaterial, TEXT("_UseParallax"), Params.Normal.bUseParallax);
-	Params.Normal.bUsePOM = ResolvelilToonBool(UnityMaterial, TEXT("_UsePOM"), Params.Normal.bUsePOM);
-	Params.Normal.ParallaxMap = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_ParallaxMap"));
-	Params.Normal.Parallax = ResolveFloat(UnityMaterial, TEXT("_Parallax"), Params.Normal.Parallax);
-	Params.Normal.ParallaxOffset = ResolveFloat(UnityMaterial, TEXT("_ParallaxOffset"), Params.Normal.ParallaxOffset);
-	Params.Lighting.DistanceFadeMode = ConvertDistanceFadeMode(ResolveFloat(UnityMaterial, TEXT("_DistanceFadeMode"), static_cast<float>(Params.Lighting.DistanceFadeMode)));
-	Params.Lighting.DistanceFade = ResolveUnityDistanceFade(UnityMaterial, TEXT("_DistanceFade"), Params.Lighting.DistanceFade);
-	Params.Lighting.DistanceFadeColor = ResolveMaterialColor(UnityMaterial, TEXT("_DistanceFadeColor"), Params.Lighting.DistanceFadeColor);
-	Params.Lighting.DistanceFadeRimColor = ResolveMaterialColor(UnityMaterial, TEXT("_DistanceFadeRimColor"), Params.Lighting.DistanceFadeRimColor);
-	Params.Lighting.DistanceFadeRimFresnelPower = ResolveFloat(UnityMaterial, TEXT("_DistanceFadeRimFresnelPower"), Params.Lighting.DistanceFadeRimFresnelPower);
-
+	Params.Lighting.DistanceFade = ResolveColor(UnityMaterial, TEXT("_DistanceFade"), Params.Lighting.DistanceFade);
 }
 
 void TranslateMatCap(const FlilToonUnityPackageImportContext& Context, FUnityMaterialData& UnityMaterial, FlilToonMaterialDefinition& Params)
@@ -135,10 +88,8 @@ void TranslateMatCap(const FlilToonUnityPackageImportContext& Context, FUnityMat
 	Params.MatCap.bUseMatCap = ResolveFeatureToggleWithTextureFallback(UnityMaterial, TEXT("_UseMatCap"), false, { TEXT("_MatCapTex") });
 	Params.MatCap.MatCapTex = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_MatCapTex"));
 	Params.MatCap.MatCapTex_ST = ResolveST(UnityMaterial, TEXT("_MatCapTex"));
-	Params.MatCap.MatCapBlendUV1 = ResolveColor(UnityMaterial, TEXT("_MatCapBlendUV1"), Params.MatCap.MatCapBlendUV1);
 	Params.MatCap.bMatCapZRotCancel = ResolvelilToonBool(UnityMaterial, TEXT("_MatCapZRotCancel"), Params.MatCap.bMatCapZRotCancel);
 	Params.MatCap.bMatCapPerspective = ResolvelilToonBool(UnityMaterial, TEXT("_MatCapPerspective"), Params.MatCap.bMatCapPerspective);
-	Params.MatCap.MatCapVRParallaxStrength = ResolveFloat(UnityMaterial, TEXT("_MatCapVRParallaxStrength"), Params.MatCap.MatCapVRParallaxStrength);
 	Params.MatCap.MatCapLod = ResolveFloat(UnityMaterial, TEXT("_MatCapLod"), Params.MatCap.MatCapLod);
 	Params.MatCap.MatCapColor = ResolveMaterialColor(UnityMaterial, TEXT("_MatCapColor"), Params.MatCap.MatCapColor);
 	Params.MatCap.MatCapBlend = ResolveFloat(UnityMaterial, TEXT("_MatCapBlend"), Params.MatCap.MatCapBlend);
@@ -163,60 +114,13 @@ void TranslateMatCap(const FlilToonUnityPackageImportContext& Context, FUnityMat
 	Params.MatCap.bMatCapBackfaceMask = ResolvelilToonBool(UnityMaterial, TEXT("_MatCapBackfaceMask"), Params.MatCap.bMatCapBackfaceMask);
 	Params.MatCap.MatCapNormalStrength = ResolveFloat(UnityMaterial, TEXT("_MatCapNormalStrength"), Params.MatCap.MatCapNormalStrength);
 	Params.MatCap.bMatCapCustomNormal = ResolvelilToonBool(UnityMaterial, TEXT("_MatCapCustomNormal"), Params.MatCap.bMatCapCustomNormal);
-	Params.MatCap.MatCapBumpMap = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_MatCapBumpMap"));
-	Params.MatCap.MatCapBumpMap_ST = ResolveST(UnityMaterial, TEXT("_MatCapBumpMap"));
-	Params.MatCap.MatCapBumpScale = ResolveFloat(UnityMaterial, TEXT("_MatCapBumpScale"), Params.MatCap.MatCapBumpScale);
 
 	Params.MatCap.bUseMatCap2nd = ResolveFeatureToggleWithTextureFallback(UnityMaterial, TEXT("_UseMatCap2nd"), false, { TEXT("_MatCap2ndTex") });
-	Params.MatCap.MatCap2ndTex = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_MatCap2ndTex"));
-	Params.MatCap.MatCap2ndTex_ST = ResolveST(UnityMaterial, TEXT("_MatCap2ndTex"));
-	Params.MatCap.MatCap2ndBlendUV1 = ResolveColor(UnityMaterial, TEXT("_MatCap2ndBlendUV1"), Params.MatCap.MatCap2ndBlendUV1);
-	Params.MatCap.bMatCap2ndZRotCancel = ResolvelilToonBool(UnityMaterial, TEXT("_MatCap2ndZRotCancel"), Params.MatCap.bMatCap2ndZRotCancel);
-	Params.MatCap.bMatCap2ndPerspective = ResolvelilToonBool(UnityMaterial, TEXT("_MatCap2ndPerspective"), Params.MatCap.bMatCap2ndPerspective);
-	Params.MatCap.MatCap2ndVRParallaxStrength = ResolveFloat(UnityMaterial, TEXT("_MatCap2ndVRParallaxStrength"), Params.MatCap.MatCap2ndVRParallaxStrength);
-	Params.MatCap.MatCap2ndLod = ResolveFloat(UnityMaterial, TEXT("_MatCap2ndLod"), Params.MatCap.MatCap2ndLod);
-	Params.MatCap.MatCap2ndColor = ResolveMaterialColor(UnityMaterial, TEXT("_MatCap2ndColor"), Params.MatCap.MatCap2ndColor);
-	Params.MatCap.MatCap2ndBlend = ResolveFloat(UnityMaterial, TEXT("_MatCap2ndBlend"), Params.MatCap.MatCap2ndBlend);
-	Params.MatCap.MatCap2ndBlendMask = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_MatCap2ndBlendMask"));
-	Params.MatCap.MatCap2ndBlendMask_ST = ResolveST(UnityMaterial, TEXT("_MatCap2ndBlendMask"));
-	Params.MatCap.MatCap2ndBlendMode = ConvertBlendOperation(ResolveFloat(UnityMaterial, TEXT("_MatCap2ndBlendMode"), static_cast<float>(Params.MatCap.MatCap2ndBlendMode)));
-	Params.MatCap.MatCap2ndEnableLighting = ResolveFloat(UnityMaterial, TEXT("_MatCap2ndEnableLighting"), Params.MatCap.MatCap2ndEnableLighting);
-	Params.MatCap.MatCap2ndShadowMask = ResolveFloat(UnityMaterial, TEXT("_MatCap2ndShadowMask"), Params.MatCap.MatCap2ndShadowMask);
-	Params.MatCap.bMatCap2ndApplyTransparency = ResolvelilToonBool(UnityMaterial, TEXT("_MatCap2ndApplyTransparency"), Params.MatCap.bMatCap2ndApplyTransparency);
-	Params.MatCap.MatCap2ndMainStrength = ResolveFloat(UnityMaterial, TEXT("_MatCap2ndMainStrength"), Params.MatCap.MatCap2ndMainStrength);
-	Params.MatCap.bMatCap2ndBackfaceMask = ResolvelilToonBool(UnityMaterial, TEXT("_MatCap2ndBackfaceMask"), Params.MatCap.bMatCap2ndBackfaceMask);
-	Params.MatCap.MatCap2ndNormalStrength = ResolveFloat(UnityMaterial, TEXT("_MatCap2ndNormalStrength"), Params.MatCap.MatCap2ndNormalStrength);
-	Params.MatCap.bMatCap2ndCustomNormal = ResolvelilToonBool(UnityMaterial, TEXT("_MatCap2ndCustomNormal"), Params.MatCap.bMatCap2ndCustomNormal);
-	Params.MatCap.MatCap2ndBumpMap = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_MatCap2ndBumpMap"));
-	Params.MatCap.MatCap2ndBumpMap_ST = ResolveST(UnityMaterial, TEXT("_MatCap2ndBumpMap"));
-	Params.MatCap.MatCap2ndBumpScale = ResolveFloat(UnityMaterial, TEXT("_MatCap2ndBumpScale"), Params.MatCap.MatCap2ndBumpScale);
 
 	Params.Reflection.bUseAnisotropy = ResolvelilToonBool(UnityMaterial, TEXT("_UseAnisotropy"), Params.Reflection.bUseAnisotropy);
-	Params.Reflection.AnisotropyTangentMap = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_AnisotropyTangentMap"));
-	Params.Reflection.AnisotropyTangentMap_ST = ResolveST(UnityMaterial, TEXT("_AnisotropyTangentMap"));
-	Params.Reflection.AnisotropyScale = ResolveFloat(UnityMaterial, TEXT("_AnisotropyScale"), Params.Reflection.AnisotropyScale);
-	Params.Reflection.AnisotropyScaleMask = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_AnisotropyScaleMask"));
-	Params.Reflection.AnisotropyScaleMask_ST = ResolveST(UnityMaterial, TEXT("_AnisotropyScaleMask"));
-	Params.Reflection.AnisotropyTangentWidth = ResolveFloat(UnityMaterial, TEXT("_AnisotropyTangentWidth"), Params.Reflection.AnisotropyTangentWidth);
-	Params.Reflection.AnisotropyBitangentWidth = ResolveFloat(UnityMaterial, TEXT("_AnisotropyBitangentWidth"), Params.Reflection.AnisotropyBitangentWidth);
-	Params.Reflection.AnisotropyShift = ResolveFloat(UnityMaterial, TEXT("_AnisotropyShift"), Params.Reflection.AnisotropyShift);
-	Params.Reflection.AnisotropyShiftNoiseScale = ResolveFloat(UnityMaterial, TEXT("_AnisotropyShiftNoiseScale"), Params.Reflection.AnisotropyShiftNoiseScale);
-	Params.Reflection.AnisotropySpecularStrength = ResolveFloat(UnityMaterial, TEXT("_AnisotropySpecularStrength"), Params.Reflection.AnisotropySpecularStrength);
-	Params.Reflection.Anisotropy2ndTangentWidth = ResolveFloat(UnityMaterial, TEXT("_Anisotropy2ndTangentWidth"), Params.Reflection.Anisotropy2ndTangentWidth);
-	Params.Reflection.Anisotropy2ndBitangentWidth = ResolveFloat(UnityMaterial, TEXT("_Anisotropy2ndBitangentWidth"), Params.Reflection.Anisotropy2ndBitangentWidth);
-	Params.Reflection.Anisotropy2ndShift = ResolveFloat(UnityMaterial, TEXT("_Anisotropy2ndShift"), Params.Reflection.Anisotropy2ndShift);
-	Params.Reflection.Anisotropy2ndShiftNoiseScale = ResolveFloat(UnityMaterial, TEXT("_Anisotropy2ndShiftNoiseScale"), Params.Reflection.Anisotropy2ndShiftNoiseScale);
-	Params.Reflection.Anisotropy2ndSpecularStrength = ResolveFloat(UnityMaterial, TEXT("_Anisotropy2ndSpecularStrength"), Params.Reflection.Anisotropy2ndSpecularStrength);
-	Params.Reflection.AnisotropyShiftNoiseMask = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_AnisotropyShiftNoiseMask"));
-	Params.Reflection.AnisotropyShiftNoiseMask_ST = ResolveST(UnityMaterial, TEXT("_AnisotropyShiftNoiseMask"));
-	Params.Reflection.bAnisotropy2Reflection = ResolvelilToonBool(UnityMaterial, TEXT("_Anisotropy2Reflection"), Params.Reflection.bAnisotropy2Reflection);
-	Params.Reflection.bAnisotropy2MatCap = ResolvelilToonBool(UnityMaterial, TEXT("_Anisotropy2MatCap"), Params.Reflection.bAnisotropy2MatCap);
-	Params.Reflection.bAnisotropy2MatCap2nd = ResolvelilToonBool(UnityMaterial, TEXT("_Anisotropy2MatCap2nd"), Params.Reflection.bAnisotropy2MatCap2nd);
-
 }
 
 void TranslateRimBacklightReflection(FlilToonUnityPackageImportContext& Context, FUnityMaterialData& UnityMaterial, FlilToonMaterialDefinition& Params)
-
 {
 	Params.Rim.bUseRim = ResolveFloat(UnityMaterial, TEXT("_UseRim"), 0.0f) > 0.5f;
 	Params.Rim.RimColorTex = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_RimColorTex"));
@@ -226,7 +130,6 @@ void TranslateRimBacklightReflection(FlilToonUnityPackageImportContext& Context,
 	Params.Rim.RimNormalStrength = ResolveFloat(UnityMaterial, TEXT("_RimNormalStrength"), Params.Rim.RimNormalStrength);
 	Params.Rim.RimMainStrength = ResolveFloat(UnityMaterial, TEXT("_RimMainStrength"), Params.Rim.RimMainStrength);
 	Params.Rim.bRimBackfaceMask = ResolvelilToonBool(UnityMaterial, TEXT("_RimBackfaceMask"), Params.Rim.bRimBackfaceMask);
-	Params.Rim.RimVRParallaxStrength = ResolveFloat(UnityMaterial, TEXT("_RimVRParallaxStrength"), Params.Rim.RimVRParallaxStrength);
 	Params.Rim.RimPower = ResolveFloat(UnityMaterial, TEXT("_RimFresnelPower"), Params.Rim.RimPower);
 	Params.Rim.RimBorder = ResolveFloat(UnityMaterial, TEXT("_RimBorder"), Params.Rim.RimBorder);
 	Params.Rim.RimBlur = ResolveFloat(UnityMaterial, TEXT("_RimBlur"), Params.Rim.RimBlur);
@@ -240,67 +143,8 @@ void TranslateRimBacklightReflection(FlilToonUnityPackageImportContext& Context,
 	Params.Rim.RimIndirBlur = ResolveFloat(UnityMaterial, TEXT("_RimIndirBlur"), Params.Rim.RimIndirBlur);
 	Params.Rim.RimBlendMode = ConvertBlendOperation(ResolveFloat(UnityMaterial, TEXT("_RimBlendMode"), static_cast<float>(Params.Rim.RimBlendMode)));
 
-	Params.Lighting.EnvRimBorder = ResolveFloat(UnityMaterial, TEXT("_EnvRimBorder"), Params.Lighting.EnvRimBorder);
-	Params.Lighting.EnvRimBlur = ResolveFloat(UnityMaterial, TEXT("_EnvRimBlur"), Params.Lighting.EnvRimBlur);
-
 	Params.Lighting.bUseBacklight = ResolveFloat(UnityMaterial, TEXT("_UseBacklight"), 0.0f) > 0.5f;
-	Params.Lighting.BacklightColor = ResolveMaterialColor(UnityMaterial, TEXT("_BacklightColor"), Params.Lighting.BacklightColor);
-	Params.Lighting.BacklightColorTex = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_BacklightColorTex"));
-	Params.Lighting.BacklightColorTex_ST = ResolveST(UnityMaterial, TEXT("_BacklightColorTex"));
-	Params.Lighting.BacklightMainStrength = ResolveFloat(UnityMaterial, TEXT("_BacklightMainStrength"), Params.Lighting.BacklightMainStrength);
-	Params.Lighting.BacklightNormalStrength = ResolveFloat(UnityMaterial, TEXT("_BacklightNormalStrength"), Params.Lighting.BacklightNormalStrength);
-	Params.Lighting.BacklightBorder = ResolveFloat(UnityMaterial, TEXT("_BacklightBorder"), Params.Lighting.BacklightBorder);
-	Params.Lighting.BacklightBlur = ResolveFloat(UnityMaterial, TEXT("_BacklightBlur"), Params.Lighting.BacklightBlur);
-	Params.Lighting.BacklightDirectivity = ResolveFloat(UnityMaterial, TEXT("_BacklightDirectivity"), Params.Lighting.BacklightDirectivity);
-	Params.Lighting.BacklightViewStrength = ResolveFloat(UnityMaterial, TEXT("_BacklightViewStrength"), Params.Lighting.BacklightViewStrength);
-	Params.Lighting.bBacklightReceiveShadow = ResolveFloat(UnityMaterial, TEXT("_BacklightReceiveShadow"), Params.Lighting.bBacklightReceiveShadow ? 1.0f : 0.0f) > 0.5f;
-	Params.Lighting.bBacklightBackfaceMask = ResolveFloat(UnityMaterial, TEXT("_BacklightBackfaceMask"), Params.Lighting.bBacklightBackfaceMask ? 1.0f : 0.0f) > 0.5f;
 
 	Params.Reflection.bUseReflection = ResolvelilToonBool(UnityMaterial, TEXT("_UseReflection"), Params.Reflection.bUseReflection);
-	Params.Reflection.ReflectionColor = ResolveMaterialColor(UnityMaterial, TEXT("_ReflectionColor"), Params.Reflection.ReflectionColor);
-	Params.Reflection.ReflectionColorTex = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_ReflectionColorTex"));
-	Params.Reflection.ReflectionColorTex_ST = ResolveST(UnityMaterial, TEXT("_ReflectionColorTex"));
-	Params.Reflection.ReflectionCubeTex = ResolveTextureCubeAndMark(Context, UnityMaterial, TEXT("_ReflectionCubeTex"));
-	// lilToon serializes the slot even when it is empty; only a referenced Cube that did not
-	// become a UTextureCube needs a warning.
-	const FUnityTexEnvLite* ReflectionCubeTexEnv = UnityMaterial.Textures.Find(TEXT("_ReflectionCubeTex"));
-	if (ReflectionCubeTexEnv && ReflectionCubeTexEnv->Texture.IsValid() && !Params.Reflection.ReflectionCubeTex)
-	{
-		const FString& CubeGuid = ReflectionCubeTexEnv->Texture.Guid;
-		FUnityPackageFileEntry* const* CubeEntry = Context.EntriesByGuid.Find(CubeGuid);
-		AddDiagnostic(
-			Context,
-			ElilToonUnityPackageDiagnosticSeverity::Warning,
-			TEXT("ReflectionCubeUnsupported"),
-			FString::Printf(
-				TEXT("%s: _ReflectionCubeTex は TextureCube として import できなかったため、UE scene reflection fallback を使用します。%s"),
-				*UnityMaterial.Name,
-				*DescribeUnresolvedUnityTextureCube(Context, CubeGuid)),
-			CubeGuid,
-			CubeEntry && *CubeEntry ? (*CubeEntry)->UnityPath : FString());
-	}
-	Params.Reflection.ReflectionCubeColor = ResolveMaterialColor(UnityMaterial, TEXT("_ReflectionCubeColor"), Params.Reflection.ReflectionCubeColor);
-	Params.Reflection.bReflectionCubeOverride = ResolvelilToonBool(UnityMaterial, TEXT("_ReflectionCubeOverride"), Params.Reflection.bReflectionCubeOverride);
-	Params.Reflection.ReflectionCubeEnableLighting = ResolveFloat(UnityMaterial, TEXT("_ReflectionCubeEnableLighting"), Params.Reflection.ReflectionCubeEnableLighting);
-	Params.Reflection.bApplyReflection = ResolvelilToonBool(UnityMaterial, TEXT("_ApplyReflection"), Params.Reflection.bApplyReflection);
-	Params.Reflection.ReflectionBlendMode = ConvertBlendOperation(ResolveFloat(UnityMaterial, TEXT("_ReflectionBlendMode"), static_cast<float>(Params.Reflection.ReflectionBlendMode)));
-	Params.Reflection.ReflectionNormalStrength = ResolveFloat(UnityMaterial, TEXT("_ReflectionNormalStrength"), Params.Reflection.ReflectionNormalStrength);
-	Params.Reflection.bReflectionApplyTransparency = ResolvelilToonBool(UnityMaterial, TEXT("_ReflectionApplyTransparency"), Params.Reflection.bReflectionApplyTransparency);
-	Params.Reflection.bApplySpecular = ResolvelilToonBool(UnityMaterial, TEXT("_ApplySpecular"), Params.Reflection.bApplySpecular);
-	Params.Reflection.bApplySpecularFA = ResolvelilToonBool(UnityMaterial, TEXT("_ApplySpecularFA"), Params.Reflection.bApplySpecularFA);
-	Params.Reflection.bSpecularToon = ResolvelilToonBool(UnityMaterial, TEXT("_SpecularToon"), Params.Reflection.bSpecularToon);
-	Params.Reflection.SpecularNormalStrength = ResolveFloat(UnityMaterial, TEXT("_SpecularNormalStrength"), Params.Reflection.SpecularNormalStrength);
-	Params.Reflection.SpecularBorder = ResolveFloat(UnityMaterial, TEXT("_SpecularBorder"), Params.Reflection.SpecularBorder);
-	Params.Reflection.SpecularBlur = ResolveFloat(UnityMaterial, TEXT("_SpecularBlur"), Params.Reflection.SpecularBlur);
-	Params.Reflection.Smoothness = ResolveFloat(UnityMaterial, TEXT("_Smoothness"), Params.Reflection.Smoothness);
-	Params.Reflection.SmoothnessTex = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_SmoothnessTex"));
-	Params.Reflection.SmoothnessTex_ST = ResolveST(UnityMaterial, TEXT("_SmoothnessTex"));
-	Params.Reflection.GSAAStrength = ResolveFloat(UnityMaterial, TEXT("_GSAAStrength"), Params.Reflection.GSAAStrength);
-	Params.Reflection.Metallic = ResolveFloat(UnityMaterial, TEXT("_Metallic"), Params.Reflection.Metallic);
-	Params.Reflection.MetallicGlossMap = ResolveTextureAndMark(Context, UnityMaterial, TEXT("_MetallicGlossMap"));
-	Params.Reflection.MetallicGlossMap_ST = ResolveST(UnityMaterial, TEXT("_MetallicGlossMap"));
-	Params.Reflection.Reflectance = ResolveFloat(UnityMaterial, TEXT("_Reflectance"), Params.Reflection.Reflectance);
-
 }
-
 }

@@ -8,7 +8,7 @@
 
 namespace UE::lilToon::UnityPackage::Private
 {
-UlilToonMaterialInstance* GetOrCreateInvisibleMaterial(FlilToonUnityPackageImportContext& Context);
+UMaterialInstanceConstant* GetOrCreateInvisibleMaterial(FlilToonUnityPackageImportContext& Context);
 
 TArray<UMaterialInterface*> ResolveRendererMaterials(FlilToonUnityPackageImportContext& Context, const FUnityPrefabRendererData* Renderer);
 

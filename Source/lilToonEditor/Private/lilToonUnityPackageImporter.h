@@ -14,13 +14,6 @@ struct FlilToonUnityPackageImportOptions
 	bool bCreatePreviewBlueprint = true;
 	/** Unity project folders searched for shaders the package does not bundle. */
 	TArray<FString> UnityShaderSearchDirectories;
-	/**
-	 * Binds material and texture references whose GUID is not in the package to
-	 * an earlier import's asset, or to a placeholder below UnityReferenceRoot that a
-	 * later import replaces with a redirector. The factory takes this from project settings.
-	 */
-	bool bResolveReferencesAcrossImports = false;
-	FString UnityReferenceRoot;
 };
 
 class FlilToonUnityPackageImporter;
@@ -53,8 +46,6 @@ struct FImportResult
 	UObject* PrimaryAsset = nullptr;
 	UlilToonUnityPackageImportReport* Report = nullptr;
 	TArray<UObject*> CreatedAssets;
-	/** Placeholder and redirector packages below the Unity reference root that this import created or changed. */
-	TArray<UPackage*> ModifiedReferencePackages;
 	FString Error;
 	/** True when a rollback could not delete every asset this import created. */
 	bool bMayHaveModifiedExistingAssets = false;

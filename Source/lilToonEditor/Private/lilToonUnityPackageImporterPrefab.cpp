@@ -1,5 +1,4 @@
 #include "lilToonUnityPackageImporterInternal.h"
-#include "lilToonCharacterShadowComponent.h"
 #include "UnityFbxAssetImporter.h"
 #include "UnityImportedReferencePose.h"
 #include "UnityInitialStateAnimationBuilder.h"
@@ -27,12 +26,11 @@
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "ReferenceSkeleton.h"
 #include "UObject/Package.h"
-#include "lilToonMaterialInstance.h"
-#include "lilToonUEStandardMaterial.h"
-#include "lilToonSkeletalMeshActor.h"
-#include "lilToonSkeletalMeshComponent.h"
-#include "lilToonStaticMeshComponent.h"
-#include "lilToonUnityPackageImportData.h"
+#include "Materials/MaterialInstanceConstant.h"
+#include "Animation/SkeletalMeshActor.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "lilToonImportReport.h"
 
 #include "lilToonUnityPackageImporterPrefabInternal.h"
 
@@ -144,7 +142,7 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 	const FName BlueprintName(*GetPackageObjectName(PackageName));
 
 	UBlueprint* Blueprint = FKismetEditorUtilities::CreateBlueprint(
-		AlilToonSkeletalMeshActor::StaticClass(),
+		ASkeletalMeshActor::StaticClass(),
 		Package,
 		BlueprintName,
 		BPTYPE_Normal,
@@ -161,20 +159,20 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 	// once every component exists, just before the Blueprint's only compile.
 	struct FPendingInitialState
 	{
-		UlilToonSkeletalMeshComponent* Component = nullptr;
+		USkeletalMeshComponent* Component = nullptr;
 		FUnityComponentInitialState State;
 	};
 	TArray<FPendingInitialState> PendingInitialStates;
 
-	UlilToonSkeletalMeshComponent* PrimaryComponentTemplate = nullptr;
+	USkeletalMeshComponent* PrimaryComponentTemplate = nullptr;
 	// CreateBlueprint compiled the new Blueprint, so its CDO exists. The compile after
 	// every component is added below propagates the CDO edits made here.
 	if (PrimarySkeletalMesh && Blueprint->GeneratedClass)
 	{
-		AlilToonSkeletalMeshActor* CDO = Cast<AlilToonSkeletalMeshActor>(Blueprint->GeneratedClass->GetDefaultObject());
-		if (CDO && CDO->GetlilToonSkeletalMeshComponent())
+		ASkeletalMeshActor* CDO = Cast<ASkeletalMeshActor>(Blueprint->GeneratedClass->GetDefaultObject());
+		if (CDO && CDO->GetSkeletalMeshComponent())
 		{
-			UlilToonSkeletalMeshComponent* Component = CDO->GetlilToonSkeletalMeshComponent();
+			USkeletalMeshComponent* Component = CDO->GetSkeletalMeshComponent();
 			PrimaryComponentTemplate = Component;
 			bool bHasCompleteDirectRendererInventory = true;
 			const TArray<FUnityPrefabRendererData*> PrimaryInstanceRenderers =
@@ -185,17 +183,12 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 					PrimaryRenderer,
 					PrimarySkeletalMesh,
 					&bHasCompleteDirectRendererInventory);
-			const TArray<UMaterialInterface*> Materials = ResolveSkeletalMeshMaterialsForPrefab(
+			TArray<UMaterialInterface*> Materials = ResolveSkeletalMeshMaterialsForPrefab(
 				Context,
 				PrimaryInstanceRenderers,
 				PrimarySkeletalMesh,
 				bHasCompleteDirectRendererInventory);
-			TArray<FlilToonAdditionalMaterialDrawBinding> AdditionalBindings =
-				ResolveSkeletalMeshAdditionalMaterialDrawBindingsForPrefab(
-					Context,
-					PrimaryInstanceRenderers,
-					PrimarySkeletalMesh,
-					bHasCompleteDirectRendererInventory);
+			AppendAdditionalDraws(Context, *PrimarySkeletalMesh, PrimarySkeletalMesh->GetMaterials().Num(), ResolveSkeletalAdditionalDraws(Context, PrimaryInstanceRenderers, PrimarySkeletalMesh, bHasCompleteDirectRendererInventory), Materials);
 			FPendingInitialState& InitialState = PendingInitialStates.AddDefaulted_GetRef();
 			InitialState.Component = Component;
 			ConfigurePreviewComponent(
@@ -215,10 +208,6 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 				HasSourceTypedStaticMeshProduct(
 					Context,
 					PrimaryRenderer->Mesh.Guid));
-			::FlilToonUnityPackageImporterPrefabComponentAccessor::
-				SetImportedAdditionalMaterialDrawBindings(
-					Component,
-					MoveTemp(AdditionalBindings));
 			InitialState.State.MorphWeights = ResolveInitialMorphDefaults(
 				Context,
 				PrimarySkeletalMesh,
@@ -231,7 +220,7 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 	struct FPreviewSkeletalAttachmentTarget
 	{
 		USCS_Node* Node = nullptr;
-		UlilToonSkeletalMeshComponent* Component = nullptr;
+		USkeletalMeshComponent* Component = nullptr;
 		USkeletalMesh* SkeletalMesh = nullptr;
 		FUnityPrefabRendererData* Renderer = nullptr;
 	};
@@ -247,7 +236,7 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 		&MakeAttachmentTargetKey](
 		FUnityPrefabRendererData* Renderer,
 		USkeletalMesh* SkeletalMesh,
-		UlilToonSkeletalMeshComponent* Component,
+		USkeletalMeshComponent* Component,
 		USCS_Node* Node,
 		const TArray<FUnityPrefabRendererData*>& InstanceRenderers)
 	{
@@ -374,18 +363,18 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 					RendererSkeletalMesh->GetName());
 				const FName ComponentName = MakeUniqueObjectName(
 					Blueprint,
-					UlilToonSkeletalMeshComponent::StaticClass(),
+					USkeletalMeshComponent::StaticClass(),
 					*ComponentNameString);
 				USCS_Node* Node = Blueprint->SimpleConstructionScript->CreateNode(
-					UlilToonSkeletalMeshComponent::StaticClass(),
+					USkeletalMeshComponent::StaticClass(),
 					ComponentName);
 				if (!Node)
 				{
 					continue;
 				}
 
-				UlilToonSkeletalMeshComponent* ComponentTemplate =
-					Cast<UlilToonSkeletalMeshComponent>(Node->ComponentTemplate);
+				USkeletalMeshComponent* ComponentTemplate =
+					Cast<USkeletalMeshComponent>(Node->ComponentTemplate);
 				if (!ComponentTemplate)
 				{
 					continue;
@@ -400,18 +389,13 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 						Renderer,
 						RendererSkeletalMesh,
 						&bHasCompleteDirectRendererInventory);
-				const TArray<UMaterialInterface*> Materials =
+				TArray<UMaterialInterface*> Materials =
 					ResolveSkeletalMeshMaterialsForPrefab(
 						Context,
 						InstanceRenderers,
 						RendererSkeletalMesh,
 						bHasCompleteDirectRendererInventory);
-				TArray<FlilToonAdditionalMaterialDrawBinding> AdditionalBindings =
-					ResolveSkeletalMeshAdditionalMaterialDrawBindingsForPrefab(
-						Context,
-						InstanceRenderers,
-						RendererSkeletalMesh,
-						bHasCompleteDirectRendererInventory);
+				AppendAdditionalDraws(Context, *RendererSkeletalMesh, RendererSkeletalMesh->GetMaterials().Num(), ResolveSkeletalAdditionalDraws(Context, InstanceRenderers, RendererSkeletalMesh, bHasCompleteDirectRendererInventory), Materials);
 				const FString ComponentReportLabel = AvatarName + TEXT("/") +
 					RendererLabel + TEXT("/") + RendererSkeletalMesh->GetName();
 				FPendingInitialState& InitialState = PendingInitialStates.AddDefaulted_GetRef();
@@ -432,10 +416,6 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 					Renderer,
 					true,
 					PrimaryRenderer);
-				::FlilToonUnityPackageImporterPrefabComponentAccessor::
-					SetImportedAdditionalMaterialDrawBindings(
-						ComponentTemplate,
-						MoveTemp(AdditionalBindings));
 				InitialState.State.MorphWeights = ResolveInitialMorphDefaults(
 					Context,
 					RendererSkeletalMesh,
@@ -492,14 +472,14 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 			}
 
 			const FString ComponentNameString = MakeSafeObjectName(TEXT("lilToonStatic_") + (Renderer->RendererPath.IsEmpty() ? Renderer->Name : Renderer->RendererPath));
-			const FName ComponentName = MakeUniqueObjectName(Blueprint, UlilToonStaticMeshComponent::StaticClass(), *ComponentNameString);
-			USCS_Node* Node = Blueprint->SimpleConstructionScript->CreateNode(UlilToonStaticMeshComponent::StaticClass(), ComponentName);
+			const FName ComponentName = MakeUniqueObjectName(Blueprint, UStaticMeshComponent::StaticClass(), *ComponentNameString);
+			USCS_Node* Node = Blueprint->SimpleConstructionScript->CreateNode(UStaticMeshComponent::StaticClass(), ComponentName);
 			if (!Node)
 			{
 				continue;
 			}
 
-			UlilToonStaticMeshComponent* ComponentTemplate = Cast<UlilToonStaticMeshComponent>(Node->ComponentTemplate);
+			UStaticMeshComponent* ComponentTemplate = Cast<UStaticMeshComponent>(Node->ComponentTemplate);
 			if (!ComponentTemplate)
 			{
 				continue;
@@ -507,13 +487,8 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 
 			const TArray<FUnityPrefabRendererData*> InstanceRenderers =
 				GatherPreviewRenderersForInstance(Renderers, RendererInstanceIdentities, Renderer);
-			const TArray<UMaterialInterface*> Materials = ResolveStaticMeshMaterials(Context, Renderer, RendererStaticMesh);
-			TArray<FlilToonAdditionalMaterialDrawBinding> AdditionalBindings =
-				ResolveStaticMeshAdditionalMaterialDrawBindingsForPrefab(
-					Context,
-					InstanceRenderers,
-					Renderer,
-					RendererStaticMesh);
+			TArray<UMaterialInterface*> Materials = ResolveStaticMeshMaterials(Context, Renderer, RendererStaticMesh);
+			AppendAdditionalDraws(Context, *RendererStaticMesh, RendererStaticMesh->GetStaticMaterials().Num(), ResolveStaticAdditionalDraws(Context, InstanceRenderers, Renderer, RendererStaticMesh), Materials);
 			ConfigurePreviewStaticComponent(
 				Context,
 				ComponentTemplate,
@@ -528,10 +503,6 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 				Renderer,
 				true,
 				PrimaryRenderer);
-			::FlilToonUnityPackageImporterPrefabComponentAccessor::
-				SetImportedAdditionalMaterialDrawBindings(
-					ComponentTemplate,
-					MoveTemp(AdditionalBindings));
 			if (Renderer->bHasPrefabAttachmentTransform)
 			{
 				PendingRendererAttachments.Add(
@@ -726,7 +697,6 @@ UBlueprint* CreatePreviewBlueprintForPrefab(FlilToonUnityPackageImportContext& C
 	AddGeneratedAsset(Context, TEXT("PreviewBlueprint"), UnityGuid, UnityPath, Blueprint);
 	if (!UnityGuid.IsEmpty())
 	{
-		AddGuidMapping(Context, UnityGuid, UnityPath, GetPrefabAssetHash(Renderers), Blueprint);
 	}
 	return Blueprint;
 }
@@ -827,25 +797,6 @@ TArray<UBlueprint*> CreatePreviewBlueprints(
 	}
 
 	return Blueprints;
-}
-
-void FinalizeDescriptor(FlilToonUnityPackageImportContext& Context)
-{
-	if (!Context.AvatarDescriptor)
-	{
-		return;
-	}
-
-	if (FUnityPrefabRendererData* Renderer = FindBestRenderer(Context))
-	{
-		if (Renderer->Source)
-		{
-			Context.AvatarDescriptor->SourcePrefabGuid = Renderer->Source->UnityGuid;
-			Context.AvatarDescriptor->SourcePrefabPath = Renderer->Source->UnityPath;
-		}
-	}
-
-	AddGeneratedAsset(Context, TEXT("VrcAvatarDescriptorData"), Context.AvatarDescriptor->SourcePrefabGuid, Context.AvatarDescriptor->SourcePrefabPath, Context.AvatarDescriptor);
 }
 
 }

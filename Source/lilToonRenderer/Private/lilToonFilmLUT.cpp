@@ -1,5 +1,6 @@
 #include "lilToonFilmLUT.h"
 
+#include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
 #include "HAL/IConsoleManager.h"
 #include "RenderGraphBuilder.h"
@@ -8,8 +9,6 @@
 #include "SceneRendering.h"
 #include "ShaderParameterStruct.h"
 #include "SystemTextures.h"
-#include "lilToonCompositePass.h"
-#include "lilToonPlatformSupport.h"
 
 namespace
 {
@@ -89,7 +88,7 @@ public:
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return lilToon::Platform::SupportsDedicatedRendering(Parameters.Platform);
+		return IsPCPlatform(Parameters.Platform) && IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM6);
 	}
 
 	static void ModifyCompilationEnvironment(
@@ -117,7 +116,6 @@ struct FFilmLUTGraphCache
 	struct FEntry
 	{
 		const FViewInfo* View = nullptr;
-		bool bPerPixel = false;
 		FRDGTextureRef LUT = nullptr;
 	};
 	TArray<FEntry, TInlineAllocator<4>> Entries;
@@ -131,14 +129,6 @@ namespace lilToon::Renderer::Private
 {
 namespace
 {
-// The tonemapper's LUT resolution, so the forward model interpolates on the same grid.
-int32 GetlilToonFilmLUTSize()
-{
-	static const IConsoleVariable* LUTSize = IConsoleManager::Get().FindConsoleVariable(TEXT("r.LUT.Size"));
-	const int32 Size = LUTSize ? LUTSize->GetInt() : 32;
-	return FMath::Clamp(Size, 8, 64);
-}
-
 void SetNeutralColorGrading(FlilToonFilmLUTCS::FParameters& Parameters)
 {
 	// Multipliers of one and offsets of zero make every color correction region the
@@ -164,19 +154,27 @@ void SetNeutralColorGrading(FlilToonFilmLUTCS::FParameters& Parameters)
 }
 }
 
-FRDGTextureRef GetlilToonFilmLUT(FRDGBuilder& GraphBuilder, const FViewInfo& View, bool bPerPixel)
+// The tonemapper's LUT resolution, so the forward model interpolates on the same grid.
+int32 GetlilToonFilmLUTSize()
+{
+	static const IConsoleVariable* LUTSize = IConsoleManager::Get().FindConsoleVariable(TEXT("r.LUT.Size"));
+	const int32 Size = LUTSize ? LUTSize->GetInt() : 32;
+	return FMath::Clamp(Size, 8, 64);
+}
+
+FRDGTextureRef GetlilToonFilmLUT(FRDGBuilder& GraphBuilder, const FViewInfo& View)
 {
 	FFilmLUTGraphCache& Cache = GraphBuilder.Blackboard.GetOrCreate<FFilmLUTGraphCache>();
 	for (const FFilmLUTGraphCache::FEntry& Entry : Cache.Entries)
 	{
-		if (Entry.View == &View && Entry.bPerPixel == bPerPixel) return Entry.LUT;
+		if (Entry.View == &View) return Entry.LUT;
 	}
 
 	const int32 Size = GetlilToonFilmLUTSize();
 	FRDGTextureRef LUT = GraphBuilder.CreateTexture(
-		FRDGTextureDesc::Create3D(FIntVector(Size, Size, Size), bPerPixel ? PF_FloatRGBA : PF_A32B32G32R32F, FClearValueBinding::None,
+		FRDGTextureDesc::Create3D(FIntVector(Size, Size, Size), PF_A32B32G32R32F, FClearValueBinding::None,
 			TexCreate_ShaderResource | TexCreate_UAV),
-		bPerPixel ? TEXT("lilToon.FilmLUT.PerPixel") : TEXT("lilToon.FilmLUT"));
+		TEXT("lilToon.FilmLUT"));
 
 	auto* Parameters = GraphBuilder.AllocParameters<FlilToonFilmLUTCS::FParameters>();
 	FMemory::Memzero(*Parameters);
@@ -185,11 +183,9 @@ FRDGTextureRef GetlilToonFilmLUT(FRDGBuilder& GraphBuilder, const FViewInfo& Vie
 
 	// The stages the compensation inverts: the view's film curve and its tone stages.
 	const FPostProcessSettings& Settings = View.FinalPostProcessSettings;
-	const FlilToonTonemapCompensationInputs Inputs =
-		GatherlilToonTonemapCompensationInputs(View, ElilToonCompositeLocation::SceneIntegrated);
-	Parameters->BlueCorrection = Inputs.BlueCorrection;
-	Parameters->ExpandGamut = Inputs.ExpandGamut;
-	Parameters->ToneCurveAmount = Inputs.ToneCurveAmount;
+	Parameters->BlueCorrection = FMath::Clamp(Settings.BlueCorrection, 0.0f, 1.0f);
+	Parameters->ExpandGamut = FMath::Max(Settings.ExpandGamut, 0.0f);
+	Parameters->ToneCurveAmount = FMath::Clamp(Settings.ToneCurveAmount, 0.0f, 1.0f);
 	Parameters->FilmSlope = Settings.FilmSlope;
 	Parameters->FilmToe = Settings.FilmToe;
 	Parameters->FilmShoulder = Settings.FilmShoulder;
@@ -224,17 +220,16 @@ FRDGTextureRef GetlilToonFilmLUT(FRDGBuilder& GraphBuilder, const FViewInfo& Vie
 		Parameters,
 		FIntVector(Groups, Groups, Groups));
 
-	Cache.Entries.Add({&View, bPerPixel, LUT});
+	Cache.Entries.Add({&View, LUT});
 	return LUT;
 }
 
 void SetlilToonFilmLUTParameters(
 	FRDGBuilder& GraphBuilder,
 	const FViewInfo& View,
-	FlilToonFilmLUTParameters& OutParameters,
-	bool bPerPixel)
+	FlilToonFilmLUTParameters& OutParameters)
 {
-	FRDGTextureRef LUT = GetlilToonFilmLUT(GraphBuilder, View, bPerPixel);
+	FRDGTextureRef LUT = GetlilToonFilmLUT(GraphBuilder, View);
 	OutParameters.TonemapCompFilmLUT = LUT;
 	OutParameters.TonemapCompFilmLUTSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 	OutParameters.TonemapCompFilmLUTSize = static_cast<float>(LUT->Desc.Depth);

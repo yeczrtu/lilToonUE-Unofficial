@@ -23,9 +23,8 @@
 #include "StaticMeshResources.h"
 #include "UObject/Package.h"
 #include "lilToonMaterialDefinition.h"
-#include "lilToonMaterialInstance.h"
-#include "lilToonUEStandardMaterial.h"
-#include "lilToonUnityPackageImportData.h"
+#include "Materials/MaterialInstanceConstant.h"
+#include "lilToonImportReport.h"
 #include <initializer_list>
 
 #include "UnityMaterialSlotResolverShared.h"

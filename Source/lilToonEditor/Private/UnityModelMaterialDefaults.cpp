@@ -1,5 +1,4 @@
 #include "UnityModelMaterialDefaults.h"
-#include "UnityExternalReferences.h"
 
 #include "UnityFbxAssetImporter.h"
 #include "UnityMaterialParser.h"
@@ -10,7 +9,7 @@
 #include "UnityShaderResolver.h"
 #include "UnityTextureAssetImporter.h"
 #include "UnityYamlPrimitives.h"
-#include "lilToonMaterialInstance.h"
+#include "Materials/MaterialInstanceConstant.h"
 #include "Misc/Paths.h"
 
 using namespace UE::lilToon::UnityPackage::Private;
@@ -321,18 +320,18 @@ FString MakeUnityLegacyMaterialName(
 	}
 }
 
-UlilToonMaterialInstance* FindGeneratedModelMaterial(
+UMaterialInstanceConstant* FindGeneratedModelMaterial(
 	const FlilToonUnityPackageImportContext& Context,
 	const FString& ModelGuid,
 	const FString& Name)
 {
-	const TArray<TPair<FString, UlilToonMaterialInstance*>>* Generated =
+	const TArray<TPair<FString, UMaterialInstanceConstant*>>* Generated =
 		Context.ModelGeneratedMaterialsByGuid.Find(ModelGuid.ToLower());
 	if (!Generated)
 	{
 		return nullptr;
 	}
-	for (const TPair<FString, UlilToonMaterialInstance*>& Pair : *Generated)
+	for (const TPair<FString, UMaterialInstanceConstant*>& Pair : *Generated)
 	{
 		if (Pair.Key.Equals(Name, ESearchCase::CaseSensitive))
 		{
@@ -579,14 +578,14 @@ void PlanUnityModelGeneratedMaterials(FlilToonUnityPackageImportContext& Context
 	}
 }
 
-UlilToonMaterialInstance* FindUnityModelDefaultMaterial(
+UMaterialInstanceConstant* FindUnityModelDefaultMaterial(
 	FlilToonUnityPackageImportContext& Context,
 	const FString& ModelGuid,
 	const FString& FbxMaterialName,
 	FString* OutDetail)
 {
 	const FUnityModelMaterialDecision Decision = DecideUnityModelMaterial(Context, ModelGuid, FbxMaterialName);
-	UlilToonMaterialInstance* Material = nullptr;
+	UMaterialInstanceConstant* Material = nullptr;
 	FString Detail = Decision.Detail;
 	switch (Decision.Rule)
 	{
@@ -656,7 +655,7 @@ bool ResolveUnityModelMaterialSubassetName(
 	return false;
 }
 
-UlilToonMaterialInstance* FindImportedMaterialByRef(
+UMaterialInstanceConstant* FindImportedMaterialByRef(
 	FlilToonUnityPackageImportContext& Context,
 	const FUnityObjectRefLite& Reference,
 	FString* OutDetail,
@@ -667,14 +666,14 @@ UlilToonMaterialInstance* FindImportedMaterialByRef(
 		if (OutDetail) { *OutDetail = TEXT("The reference is empty (None)."); }
 		return nullptr;
 	}
-	if (UlilToonMaterialInstance* const* Exact =
+	if (UMaterialInstanceConstant* const* Exact =
 		Context.MaterialsByObjectKey.Find(MakeUnityObjectKey(Reference.Guid, Reference.FileId)))
 	{
 		return *Exact;
 	}
 	if (Reference.FileId == 0)
 	{
-		if (UlilToonMaterialInstance* const* Main = Context.MaterialsByGuid.Find(Reference.Guid.ToLower()))
+		if (UMaterialInstanceConstant* const* Main = Context.MaterialsByGuid.Find(Reference.Guid.ToLower()))
 		{
 			return *Main;
 		}
@@ -698,7 +697,7 @@ UlilToonMaterialInstance* FindImportedMaterialByRef(
 		{
 			return GetOrCreateUnityDefaultMaterial(Context);
 		}
-		if (UlilToonMaterialInstance* Generated = FindGeneratedModelMaterial(Context, Reference.Guid, FbxMaterialName))
+		if (UMaterialInstanceConstant* Generated = FindGeneratedModelMaterial(Context, Reference.Guid, FbxMaterialName))
 		{
 			return Generated;
 		}
@@ -710,15 +709,6 @@ UlilToonMaterialInstance* FindImportedMaterialByRef(
 				LexToString(Decision.Rule));
 		}
 		return nullptr;
-	}
-	// Another import's Material, or a placeholder until one provides it (null when the option is off).
-	if (UlilToonMaterialInstance* External = ResolveExternalUnityMaterial(
-			Context,
-			Reference,
-			FString::Printf(TEXT("%s %s"), bAdditionalDraw ? TEXT("Additional draw material") : TEXT("Material reference"), *Reference.Guid),
-			bAdditionalDraw))
-	{
-		return External;
 	}
 	if (OutDetail)
 	{

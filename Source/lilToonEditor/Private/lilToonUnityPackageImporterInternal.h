@@ -14,30 +14,6 @@ namespace UE::lilToon::UnityPackage::Private
 {
 FString GetEnumValueName(const UEnum* Enum, int64 Value);
 
-struct FPriorUnityMaterialCandidate
-{
-	FString UnityGuid;
-	FString UnityPath;
-	FSoftObjectPath MaterialPath;
-	FString ReportPath;
-	FDateTime ImportedAtUtc;
-	FSoftObjectPath UEStandardMaterialPath;
-};
-
-struct FPriorUnityMaterialSettings
-{
-	bool bFoundSource = false;
-	bool bFoundUEStandard = false;
-	ElilToonMaterialRenderPipeline RenderPipeline = ElilToonMaterialRenderPipeline::ProjectDefault;
-	TStrongObjectPtr<UMaterialInterface> Parent;
-	TStrongObjectPtr<UMaterialInterface> UEStandardParent;
-};
-
-TArray<FPriorUnityMaterialCandidate> FindPriorMaterialSettingsCandidates(const FlilToonUnityPackageImportContext& Context);
-FPriorUnityMaterialSettings FindPriorMaterialSettings(
-	FlilToonUnityPackageImportContext& Context, const FString& UnityGuid, const FString& UnityPath,
-	const TArray<FPriorUnityMaterialCandidate>& Candidates);
-
 
 bool CreateMaterialAssets(
 	FlilToonUnityPackageImportContext& Context,
@@ -49,18 +25,6 @@ TArray<UBlueprint*> CreatePreviewBlueprints(
 	FlilToonImportProgress EnterProgress,
 	float WorkBudget,
 	bool& bOutOperationCanceled);
-
-void FinalizeDescriptor(FlilToonUnityPackageImportContext& Context);
-
-FLinearColor FindUnitySerializedColor(
-	const FUnityMaterialData& Material,
-	std::initializer_list<const TCHAR*> Keys,
-	const FLinearColor& DefaultValue);
-
-/** Applies the importer's color-space policy to a serialized Unity color; alpha is unchanged. */
-FLinearColor ConvertUnitySerializedColorToLinear(
-	const FlilToonUnityPackageImportContext& Context,
-	const FLinearColor& Color);
 
 FString ResolveCollisionFreeSafeDestinationRoot(
 	const FString& RequestedRoot,

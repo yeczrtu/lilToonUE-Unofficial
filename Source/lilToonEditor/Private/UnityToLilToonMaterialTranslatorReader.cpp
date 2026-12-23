@@ -1,7 +1,6 @@
 
 #include "UnityToLilToonMaterialTranslator.h"
 
-#include "UnityExternalReferences.h"
 #include "UnitylilToonShaders.h"
 #include "UnityPackageDiagnostics.h"
 #include "UnityPackageImportContext.h"
@@ -10,9 +9,8 @@
 
 #include "Engine/Texture2D.h"
 #include "Engine/TextureCube.h"
-#include "lilToonCompiledMaterial.h"
 #include "lilToonMaterialDefinition.h"
-#include "lilToonUnityPackageImportData.h"
+#include "lilToonImportReport.h"
 #include "lilToonUnityRenderState.h"
 #include "UObject/UObjectGlobals.h"
 
@@ -44,28 +42,6 @@ UTexture2D* FindImportedTextureByGuid(const FlilToonUnityPackageImportContext& C
 	return nullptr;
 }
 
-/** The texture Unity samples for the property while its texture is missing: the default the shader declares. */
-EUnityExternalTextureDefault GetDeclaredTextureDefault(const FUnityMaterialData& Material, const FString& Key)
-{
-	const FUnitylilToonShader* Shader = Material.lilToonShader ? Material.lilToonShader->TableShader : nullptr;
-	if (!Shader)
-	{
-		return EUnityExternalTextureDefault::White;
-	}
-	for (const FUnitylilToonShaderProperty* Property : GetUnitylilToonShaderProperties(*Shader))
-	{
-		if (Property->TextureDefault && Key.Equals(Property->Name, ESearchCase::CaseSensitive))
-		{
-			const FString Default = Property->TextureDefault;
-			return Default == TEXT("bump") ? EUnityExternalTextureDefault::Bump
-				: Default == TEXT("black") ? EUnityExternalTextureDefault::Black
-				: Default == TEXT("gray") ? EUnityExternalTextureDefault::Gray
-				: EUnityExternalTextureDefault::White;
-		}
-	}
-	return EUnityExternalTextureDefault::White;
-}
-
 UTexture2D* ResolveTexture(const FlilToonUnityPackageImportContext& Context, const FUnityMaterialData& Material, const FString& Key)
 {
 	if (const FUnityTexEnvLite* TexEnv = Material.Textures.Find(Key))
@@ -76,11 +52,6 @@ UTexture2D* ResolveTexture(const FlilToonUnityPackageImportContext& Context, con
 		}
 		if (TexEnv->Texture.IsValid())
 		{
-			if (UTexture2D* ExternalTexture = ResolveExternalUnityTexture(
-				Context, TexEnv->Texture, GetDeclaredTextureDefault(Material, Key), Material.Name + TEXT(".") + Key))
-			{
-				return ExternalTexture;
-			}
 			Context.Report->MissingDependencies.AddUnique(FString::Printf(TEXT("%s -> %s"), *Key, *TexEnv->Texture.Guid));
 			// Report each material property once, even when fallback chains read it again.
 			const FString Dependency = FString::Printf(
@@ -124,7 +95,6 @@ float ResolveFloat(FUnityMaterialData& Material, const FString& Key, float Defau
 {
 	if (const float* Value = Material.Floats.Find(Key))
 	{
-		Material.UsedProperties.Add(Key);
 		return *Value;
 	}
 	return DefaultValue;
@@ -134,7 +104,6 @@ FLinearColor ResolveColor(FUnityMaterialData& Material, const FString& Key, cons
 {
 	if (const FLinearColor* Value = Material.Colors.Find(Key))
 	{
-		Material.UsedProperties.Add(Key);
 		return *Value;
 	}
 	return DefaultValue;
@@ -144,7 +113,6 @@ FLinearColor ResolveMaterialColor(FUnityMaterialData& Material, const FString& K
 {
 	if (const FLinearColor* Value = Material.Colors.Find(Key))
 	{
-		Material.UsedProperties.Add(Key);
 		return *Value;
 	}
 	return DefaultValue;
@@ -154,95 +122,9 @@ UTexture2D* ResolveTextureAndMark(const FlilToonUnityPackageImportContext& Conte
 {
 	if (Material.Textures.Contains(Key))
 	{
-		Material.UsedProperties.Add(Key);
 		return ResolveTexture(Context, Material, Key);
 	}
 	return nullptr;
-}
-
-UTextureCube* ResolveTextureCubeAndMark(
-	const FlilToonUnityPackageImportContext& Context,
-	FUnityMaterialData& Material,
-	const FString& Key)
-{
-	const FUnityTexEnvLite* TexEnv = Material.Textures.Find(Key);
-	if (!TexEnv)
-	{
-		return nullptr;
-	}
-
-	Material.UsedProperties.Add(Key);
-	if (TexEnv->Texture.Guid.IsEmpty())
-	{
-		return nullptr;
-	}
-
-	if (UTextureCube* const* TextureCube = Context.TextureCubesByGuid.Find(TexEnv->Texture.Guid))
-	{
-		return *TextureCube;
-	}
-	if (UObject* const* ImportedAsset = Context.ImportedAssetsByGuid.Find(TexEnv->Texture.Guid))
-	{
-		return Cast<UTextureCube>(*ImportedAsset);
-	}
-
-	return ResolveExternalUnityTextureCube(Context, TexEnv->Texture, Material.Name + TEXT(".") + Key);
-}
-
-void MarkUnityPropertiesUsed(FUnityMaterialData& Material, std::initializer_list<const TCHAR*> Keys)
-{
-	for (const TCHAR* Key : Keys)
-	{
-		const FString KeyString(Key);
-		if (Material.Textures.Contains(KeyString) || Material.Floats.Contains(KeyString) || Material.Colors.Contains(KeyString))
-		{
-			Material.UsedProperties.Add(KeyString);
-		}
-	}
-}
-
-void MarkDeferredlilToonProperties(
-	FlilToonUnityPackageImportContext& Context,
-	FUnityMaterialData& Material,
-	std::initializer_list<const TCHAR*> Keys,
-	const TCHAR* Reason)
-{
-	for (const TCHAR* Key : Keys)
-	{
-		const FString KeyString(Key);
-		if (Material.Textures.Contains(KeyString) || Material.Floats.Contains(KeyString) || Material.Colors.Contains(KeyString))
-		{
-			Material.UsedProperties.Add(KeyString);
-			Context.Report->DeferredlilToonProperties.AddUnique(FString::Printf(
-				TEXT("%s: %s (%s)"),
-				*Material.Name,
-				*KeyString,
-				Reason));
-		}
-	}
-}
-
-void MarkUnityGradientPropertiesUsed(
-	FUnityMaterialData& Material,
-	const TCHAR* ColorPrefix,
-	const TCHAR* AlphaPrefix,
-	const TCHAR* ColorCountKey,
-	const TCHAR* AlphaCountKey)
-{
-	MarkUnityPropertiesUsed(Material, { ColorCountKey, AlphaCountKey });
-	for (int32 Index = 0; Index < 8; ++Index)
-	{
-		const FString ColorKey = FString::Printf(TEXT("%s%d"), ColorPrefix, Index);
-		const FString AlphaKey = FString::Printf(TEXT("%s%d"), AlphaPrefix, Index);
-		if (Material.Colors.Contains(ColorKey) || Material.Floats.Contains(ColorKey) || Material.Textures.Contains(ColorKey))
-		{
-			Material.UsedProperties.Add(ColorKey);
-		}
-		if (Material.Colors.Contains(AlphaKey) || Material.Floats.Contains(AlphaKey) || Material.Textures.Contains(AlphaKey))
-		{
-			Material.UsedProperties.Add(AlphaKey);
-		}
-	}
 }
 
 bool ResolveFeatureToggleWithTextureFallback(

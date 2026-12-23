@@ -12,77 +12,24 @@
 	"IsBetaVersion": false,
 	"Installed": false,
 	"SupportedTargetPlatforms": [
-		"Win64",
-		"Android"
+		"Win64"
 	],
 	"Plugins": [
-		{
-			"Name": "AnimationData",
-			"Enabled": true
-		},
-		{
-			"Name": "ACLPlugin",
-			"Enabled": true
-		},
-		{
-			"Name": "ControlRig",
-			"Enabled": true
-		},
-		{
-			"Name": "ControlRigDynamics",
-			"Enabled": true
-		},
-		{
-			"Name": "IKRig",
-			"Enabled": true
-		},
 		{
 			"Name": "Interchange",
 			"Enabled": true,
 			"PlatformAllowList": [
 				"Win64"
 			]
-		},
-		{
-			"Name": "Niagara",
-			"Enabled": true
 		}
 	],
 	"Modules": [
-		{
-			"Name": "lilToonRuntime",
-			"Type": "Runtime",
-			"LoadingPhase": "PostConfigInit",
-			"PlatformAllowList": [
-				"Win64",
-				"Android"
-			]
-		},
-		{
-			"Name": "lilToonShaders",
-			"Type": "Runtime",
-			"LoadingPhase": "PostConfigInit",
-			"PlatformAllowList": [
-				"Win64",
-				"Android"
-			]
-		},
 		{
 			"Name": "lilToonRenderer",
 			"Type": "Runtime",
 			"LoadingPhase": "PostConfigInit",
 			"PlatformAllowList": [
-				"Win64",
-				"Android"
-			]
-		},
-		{
-			"Name": "lilToonControlRig",
-			"Type": "Runtime",
-			"LoadingPhase": "Default",
-			"PlatformAllowList": [
-				"Win64",
-				"Android"
+				"Win64"
 			]
 		},
 		{
@@ -96,14 +43,6 @@
 		{
 			"Name": "lilToonEditor",
 			"Type": "Editor",
-			"LoadingPhase": "Default",
-			"PlatformAllowList": [
-				"Win64"
-			]
-		},
-		{
-			"Name": "lilToonAnimationEditor",
-			"Type": "UncookedOnly",
 			"LoadingPhase": "Default",
 			"PlatformAllowList": [
 				"Win64"

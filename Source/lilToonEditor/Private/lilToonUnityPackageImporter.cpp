@@ -1,5 +1,4 @@
 #include "lilToonUnityPackageImporter.h"
-#include "lilToonUEStandardMaterial.h"
 #include "Materials/Material.h"
 #include "UnityShaderConversion.h"
 #include "UnityMaterialSlotResolver.h"
@@ -10,7 +9,6 @@
 
 #include "UnityPackageArchiveReader.h"
 #include "UnityAssetImportUtilities.h"
-#include "UnityExternalReferences.h"
 #include "UnityPackageDiagnostics.h"
 #include "UnityPackageImporterLog.h"
 #include "UnityPackageImportContext.h"
@@ -38,8 +36,7 @@
 #include "ObjectTools.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
-#include "lilToonRendererSettings.h"
-#include "lilToonUnityPackageImportData.h"
+#include "lilToonImportReport.h"
 
 DEFINE_LOG_CATEGORY(LoglilToonUnityPackageImporter);
 
@@ -62,35 +59,6 @@ FString GetEnumValueName(const UEnum* Enum, int64 Value)
 
 namespace
 {
-void CaptureRendererSettingsSummary(FlilToonUnityPackageImportContext& Context)
-{
-	if (!Context.Report)
-	{
-		return;
-	}
-
-	const UlilToonRendererSettings* Settings = GetDefault<UlilToonRendererSettings>();
-	if (!Settings)
-	{
-		return;
-	}
-
-	FlilToonUnityPackageRendererSettingsSummary& Summary = Context.Report->RendererSettingsSummary;
-	Summary.RenderPipeline = GetEnumValueName(StaticEnum<ElilToonRenderPipeline>(), static_cast<int64>(Settings->RenderPipeline));
-	Summary.ReferenceIlluminanceLux = Settings->ReferenceIlluminanceLux;
-	Summary.CompositeLocation = GetEnumValueName(StaticEnum<ElilToonCompositeLocation>(), static_cast<int64>(Settings->CompositeLocation));
-	Summary.AntiAliasing = GetEnumValueName(StaticEnum<ElilToonAAType>(), static_cast<int64>(Settings->AntiAliasing));
-	Summary.MainDirectionalLightIntensityScale = Settings->MainDirectionalLightIntensityScale;
-	Summary.AdditionalLightIntensityScale = Settings->AdditionalLightIntensityScale;
-	Summary.EnvironmentLightingPolicy = TEXT("Automatic: Lumen GI Volume when available, otherwise SkyLight SH. Selected per view at render time.");
-	Summary.EnvironmentSHBoost = Settings->EnvironmentSHBoost;
-	Summary.EnvironmentDirectStrength = Settings->EnvironmentDirectStrength;
-	Summary.EnvironmentIndirectStrength = Settings->EnvironmentIndirectStrength;
-	Summary.VisualParityNotes = Settings->CompositeLocation == ElilToonCompositeLocation::ReferenceColor
-		? TEXT("Reference Color composites lilToon after tonemapping in linear space and encodes it for the output automatically: sRGB for the viewport and SDR captures, linear for Movie Render Queue, HDR scene captures and linear EXR.")
-		: TEXT("Scene Integrated composites lilToon before tonemapping; the output encoding follows UE's tonemapper.");
-}
-
 bool ParseUnityYamlSources(
 	FlilToonUnityPackageImportContext& Context,
 	FlilToonImportProgress EnterProgress,
@@ -199,7 +167,6 @@ bool ParseUnityYamlSources(
 
 	ResolveUnityMaterialVariants(Context);
 	PlanUnityModelGeneratedMaterials(Context);
-	ResolveUnityPipelineSettings(Context);
 	SynthesizeUnityModelPrefabRenderers(Context);
 	ExpandPrefabVariants(Context);
 	return true;
@@ -228,21 +195,12 @@ void InitializeDataAssets(FlilToonUnityPackageImportContext& Context)
 		UEngine::CopyPropertiesForUnrelatedObjects(PreflightReport.Get(), PersistentReport);
 	}
 	Context.Report = PersistentReport;
-	Context.Session = CreateDataAsset<UlilToonUnityPackageImportSession>(Context, TEXT("Import"), TEXT("DA_"), BaseName + TEXT("_ImportSession"));
-	Context.AvatarDescriptor = CreateDataAsset<UlilToonVrcAvatarDescriptorData>(Context, TEXT("Import"), TEXT("DA_"), BaseName + TEXT("_VrcAvatarDescriptor"));
 
-	Context.Report->SourcePackagePath = SourcePackageDisplayName;
+	Context.Report->SourcePackage = SourcePackageDisplayName;
 	Context.Report->SourcePackageHash = Context.PackageHash;
 	Context.Report->DestinationRoot = Context.DestinationRoot;
-	Context.Report->RequestedDestinationRoot = Context.RequestedDestinationRoot;
 	Context.Report->ImportedAtUtc = FDateTime::UtcNow();
-	Context.Report->Session = Context.Session.Get();
 
-	Context.Session->SourcePackagePath = SourcePackageDisplayName;
-	Context.Session->SourcePackageHash = Context.PackageHash;
-	Context.Session->DestinationRoot = Context.DestinationRoot;
-	Context.Session->LastReport = Context.Report;
-	Context.Session->ImportedAtUtc = Context.Report->ImportedAtUtc;
 }
 
 bool ValidateImportPlan(const FlilToonUnityPackageImportContext& Context, FString& OutError)
@@ -261,11 +219,6 @@ bool ValidateImportPlan(const FlilToonUnityPackageImportContext& Context, FStrin
 			OutError = FString::Printf(TEXT("unitypackage contains an invalid manifest entry: %s."), *Entry.EntryId);
 			return false;
 		}
-	}
-	if (Context.Options.bResolveReferencesAcrossImports &&
-		!ValidateUnityReferenceRoot(Context.Options.UnityReferenceRoot, Context.DestinationRoot, OutError))
-	{
-		return false;
 	}
 	return true;
 }
@@ -472,8 +425,6 @@ void ReleaseCommittedObjectReferences(
 	UlilToonUnityPackageImportReport* PreservedReport)
 {
 	Context.Report = PreservedReport;
-	Context.Session = nullptr;
-	Context.AvatarDescriptor = nullptr;
 	Context.ImportedAssetsByGuid.Reset();
 	Context.TexturesByGuid.Reset();
 	Context.TextureCubesByGuid.Reset();
@@ -485,14 +436,10 @@ void ReleaseCommittedObjectReferences(
 	Context.MaterialsByName.Reset();
 	Context.MaterialsByObjectKey.Reset();
 	Context.ModelGeneratedMaterialsByGuid.Reset();
-	Context.UEStandardMaterialsByGuid.Reset();
-	Context.UEStandardMaterialsBylilToonMaterial.Reset();
 	Context.AssignedSkeletalMeshAssetMaterials.Reset();
 	Context.AssignedStaticMeshAssetMaterials.Reset();
-	Context.FinalizedRenderMaterials.Reset();
 	Context.InvisibleMaterial = nullptr;
 	Context.UnityDefaultMaterial = nullptr;
-	Context.ExternalReferences.Reset();
 	Context.ResetCreatedAssets(PreservedReport);
 }
 
@@ -563,8 +510,6 @@ public:
 			if (UWorld* World = Cast<UWorld>(Asset)) { World->DestroyWorld(false); }
 			AssetsToDelete.AddUnique(Asset);
 		}
-		// Placeholders this import created live outside the destination root.
-		const TArray<FSoftObjectPath> CreatedStubPaths = GetCreatedUnityReferenceStubPaths(Context);
 
 		ReleaseCommittedObjectReferences(Context, PreservedReport);
 		FRollbackResult Result;
@@ -584,13 +529,6 @@ public:
 			if (!ExistingAssetPaths.Contains(AssetPath) && AssetPath != PreservedReportPath)
 			{
 				Result.ResidualAssetPaths.Add(AssetPath.ToString());
-			}
-		}
-		for (const FSoftObjectPath& StubPath : CreatedStubPaths)
-		{
-			if (FAssetRegistryModule::GetRegistry().GetAssetByObjectPath(StubPath).IsValid())
-			{
-				Result.ResidualAssetPaths.AddUnique(StubPath.ToString());
 			}
 		}
 		Result.ResidualAssetPaths.Sort();
@@ -680,13 +618,6 @@ static bool PrepareImportPlan(
 	}
 	Context.DestinationRoot = FPackageName::IsValidLongPackageName(Context.Options.DestinationRoot) ? Context.Options.DestinationRoot : MakeDefaultDestinationRoot(SourcePackagePath);
 	Context.Report = NewObject<UlilToonUnityPackageImportReport>(GetTransientPackage());
-	if (const UlilToonRendererSettings* Settings = GetDefault<UlilToonRendererSettings>())
-	{
-		Context.ProjectRenderPipeline = Settings->RenderPipeline;
-		Context.ReferenceIlluminanceLux = Settings->ReferenceIlluminanceLux;
-		Context.SourceUnityColorSpace = Settings->UnityPackageFallbackSourceColorSpace;
-		Context.bPreferGammaFallbackWhenProjectSettingsMissing = Settings->bUnityPackagePreferGammaFallbackWhenProjectSettingsMissing;
-	}
 
 	auto EnterProgress = [&EnterProgressText](float Work, const TCHAR* Message)
 	{
@@ -775,8 +706,7 @@ static UObject* ExecuteImportPlan(
 	TArray<UObject*>& OutCreatedAssets,
 	FString& OutError,
 	UlilToonUnityPackageImportReport*& OutReport,
-	bool& bOutMayHaveModifiedExistingAssets,
-	TArray<UPackage*>& OutModifiedReferencePackages)
+	bool& bOutMayHaveModifiedExistingAssets)
 {
 	FlilToonUnityPackageImportContext& Context = *Plan.Context;
 	auto EnterProgress = [&EnterProgressText](float Work, const TCHAR* Message)
@@ -807,12 +737,6 @@ static UObject* ExecuteImportPlan(
 		OutError = Plan.ValidationError;
 		return nullptr;
 	}
-	TStrongObjectPtr<UMaterial> SharedParent(::lilToon::Editor::LoadUEStandardParentMaterial(OutError));
-	if (!SharedParent.IsValid())
-	{
-		return nullptr;
-	}
-
 	// Asset mutation starts here. Everything above is read/parse/resolve/validate
 	// work against staged files and a transient report only.
 	FCreatedAssetJournal CreatedAssetJournal(Context.DestinationRoot);
@@ -827,11 +751,6 @@ static UObject* ExecuteImportPlan(
 			Context.UnitySourceRoot.IsEmpty() ? TEXT("<package root>") : *Context.UnitySourceRoot,
 			*Context.DestinationRoot));
 	{
-		const FString SharedReferenceNote = Context.Options.bResolveReferencesAcrossImports
-			? FString::Printf(
-				TEXT(" Only unedited placeholders under the Unity Reference Root '%s' whose assets this import provides are replaced with redirectors."),
-				*Context.Options.UnityReferenceRoot)
-			: FString();
 		AddDiagnostic(
 			Context,
 			ElilToonUnityPackageDiagnosticSeverity::Info,
@@ -843,7 +762,7 @@ static UObject* ExecuteImportPlan(
 					*Context.DestinationRoot)
 				: FString::Printf(
 					TEXT("Preflight confirmed destination root '%s' is empty. No asset that existed before this import will be modified."),
-					*Context.DestinationRoot)) + SharedReferenceNote);
+					*Context.DestinationRoot)));
 	}
 	{
 		TMap<FString, int32> PlannedCountsByRole;
@@ -890,7 +809,6 @@ static UObject* ExecuteImportPlan(
 				Destination->UnityPath);
 		}
 	}
-	CaptureRendererSettingsSummary(Context);
 	auto AbortCommittedImport = [&Context, &CreatedAssetJournal, &OutCreatedAssets, &OutError, &OutReport, &bOutOperationCanceled, &bOutMayHaveModifiedExistingAssets](const FString& Reason) -> UObject*
 	{
 		const bool bPreserveFailureReport = !bOutOperationCanceled;
@@ -934,42 +852,10 @@ static UObject* ExecuteImportPlan(
 		OutReport = PreservedReport;
 		return nullptr;
 	};
-	ApplyUnityPackageColorSpaceFallbackPolicy(Context);
-	if (!Context.bSourceUnityColorSpaceDetectedFromProjectSettings)
+	if (Context.SourceUnityColorSpace == ElilToonSourceUnityColorSpace::Gamma)
 	{
-		AddDiagnosticWithActions(
-			Context,
-			ElilToonUnityPackageDiagnosticSeverity::Info,
-			TEXT("UnityProjectColorSpaceFallback"),
-			FString::Printf(
-				TEXT("Unity ProjectSettings color space was not included in the package; imported materials use fallback source color space: %s."),
-				Context.SourceUnityColorSpace == ElilToonSourceUnityColorSpace::Gamma ? TEXT("Gamma") : TEXT("Linear")),
-			{
-				TEXT("For Unity 2022.3 BRP comparison, check the source project Player > Other Settings > Color Space."),
-				TEXT("If the source Unity project uses Gamma, set lilToon Renderer > Importer > Unity Package > UnityPackageFallbackSourceColorSpace to Gamma and reimport."),
-				TEXT("If the source Unity project uses Linear, keep Linear.")
-			},
-			FString(),
-			FString());
-	}
-	if (Context.Session)
-	{
-		const TSharedRef<FJsonObject> ImportJson = MakeShared<FJsonObject>();
-		ImportJson->SetBoolField(TEXT("bImportMorphTargets"), Context.Options.bImportMorphTargets);
-		ImportJson->SetBoolField(TEXT("bTranslateMaterials"), Context.Options.bTranslateMaterials);
-		ImportJson->SetBoolField(TEXT("bCreatePreviewBlueprint"), Context.Options.bCreatePreviewBlueprint);
-		ImportJson->SetStringField(TEXT("SourceUnityColorSpace"), Context.SourceUnityColorSpace == ElilToonSourceUnityColorSpace::Gamma ? TEXT("Gamma") : TEXT("Linear"));
-		ImportJson->SetBoolField(TEXT("bSourceUnityColorSpaceDetectedFromProjectSettings"), Context.bSourceUnityColorSpaceDetectedFromProjectSettings);
-		ImportJson->SetStringField(TEXT("SourceRenderPipeline"), GetEnumValueName(StaticEnum<ElilToonMaterialRenderPipeline>(), static_cast<int64>(Context.SourceRenderPipeline)));
-		ImportJson->SetStringField(TEXT("SourceRenderPipelineAssetGuid"), Context.SourceRenderPipelineAssetGuid);
-		ImportJson->SetStringField(TEXT("SourceRenderPipelineDetection"), Context.SourceRenderPipelineDetection);
-		ImportJson->SetNumberField(TEXT("ReferenceIlluminanceLux"), Context.ReferenceIlluminanceLux);
-		ImportJson->SetBoolField(TEXT("bResolveReferencesAcrossImports"), Context.Options.bResolveReferencesAcrossImports);
-		ImportJson->SetStringField(TEXT("UnityReferenceRoot"), Context.Options.UnityReferenceRoot);
-		Context.Session->ImportOptionsJson.Reset();
-		const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Context.Session->ImportOptionsJson);
-		FJsonSerializer::Serialize(ImportJson, Writer);
-		Context.Session->MarkPackageDirty();
+		AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Warning, TEXT("UnityGammaProject"),
+			TEXT("The Unity project uses Gamma color space. Materials are converted as in a Linear project, so colors differ from that project."));
 	}
 
 	LogPrepareStep(Plan, TEXT("Plan"));
@@ -1003,11 +889,11 @@ static UObject* ExecuteImportPlan(
 	{
 		return AbortCommittedImport(TEXT("Import was canceled before writing the report."));
 	}
-	FinalizeDescriptor(Context);
 
 	PrepareMaterialSlots(Context);
 	const double PreviewStart = FPlatformTime::Seconds();
 	TArray<UBlueprint*> Blueprints = CreatePreviewBlueprints(Context, EnterProgressText, 7.0f, bOutOperationCanceled);
+	if (!bOutOperationCanceled) { BuildAdditionalDrawSections(Context); }
 	UE_LOG(LoglilToonUnityPackageImporter, Display, TEXT("ImportStage PreviewBlueprints seconds=%.6f"),
 		FPlatformTime::Seconds() - PreviewStart);
 	if (bOutOperationCanceled)
@@ -1020,13 +906,12 @@ static UObject* ExecuteImportPlan(
 		ElilToonUnityPackageDiagnosticSeverity::Info,
 		TEXT("ImportSummary"),
 		FString::Printf(
-			TEXT("unitypackage import complete: entries=%d, textures=%d, skeletalMeshes=%d, staticMeshGroups=%d, lilToonMaterials=%d, ueStandardMaterials=%d, prefabRenderers=%d"),
+			TEXT("unitypackage import complete: entries=%d, textures=%d, skeletalMeshes=%d, staticMeshGroups=%d, lilToonMaterials=%d, prefabRenderers=%d"),
 			Context.Entries.Num(),
 			Context.TexturesByGuid.Num(),
 			Context.SkeletalMeshesByGuid.Num(),
 			Context.StaticMeshesByGuid.Num(),
 			Context.MaterialsByGuid.Num(),
-			Context.UEStandardMaterialsByGuid.Num(),
 			Context.PrefabRenderers.Num()));
 
 	{
@@ -1053,18 +938,13 @@ static UObject* ExecuteImportPlan(
 	OutReport = Context.Report.Get();
 	const bool bHasContent = Context.CreatedAssets.ContainsByPredicate([&Context](UObject* Asset)
 	{
-		return IsValid(Asset) && Asset->IsAsset() && Asset != Context.Report &&
-			Asset != Context.Session && Asset != Context.AvatarDescriptor && !IsUnityReferenceStub(Asset);
+		return IsValid(Asset) && Asset->IsAsset() && Asset != Context.Report;
 	});
 	if (!bHasContent)
 	{
 		OutError = TEXT("No supported content assets were imported. See the Import Report for individual failures and skipped dependencies.");
 		return nullptr;
 	}
-	// Every stage succeeded, so nothing below needs a rollback.
-	FinalizeExternalUnityReferences(Context, OutModifiedReferencePackages);
-	// Placeholders are saved with the reference packages, outside AssetTools' selection.
-	OutCreatedAssets.RemoveAll([](UObject* Asset) { return IsUnityReferenceStub(Asset); });
 	return Blueprints.Num() > 0 ? static_cast<UObject*>(Blueprints[0]) : static_cast<UObject*>(Context.Report);
 }
 
@@ -1074,8 +954,7 @@ static UObject* ImportUnityPackageInternal(
 	TArray<UObject*>& OutCreatedAssets,
 	FString& OutError,
 	UlilToonUnityPackageImportReport*& OutReport,
-	bool& bOutMayHaveModifiedExistingAssets,
-	TArray<UPackage*>& OutModifiedReferencePackages)
+	bool& bOutMayHaveModifiedExistingAssets)
 {
 	bOutOperationCanceled = false;
 	OutCreatedAssets.Reset();
@@ -1099,8 +978,7 @@ static UObject* ImportUnityPackageInternal(
 		OutCreatedAssets,
 		OutError,
 		OutReport,
-		bOutMayHaveModifiedExistingAssets,
-		OutModifiedReferencePackages);
+		bOutMayHaveModifiedExistingAssets);
 }
 
 namespace
@@ -1133,8 +1011,7 @@ UE::lilToon::UnityPackage::FImportResult FlilToonUnityPackageImporter::ImportUni
 		Result.CreatedAssets,
 		Result.Error,
 		Result.Report,
-		Result.bMayHaveModifiedExistingAssets,
-		Result.ModifiedReferencePackages);
+		Result.bMayHaveModifiedExistingAssets);
 	FinishImportResult(Result, ImportStart, bOperationCanceled, CandidatePrimaryAsset);
 	return Result;
 }

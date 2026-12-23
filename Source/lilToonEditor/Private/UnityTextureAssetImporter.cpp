@@ -816,82 +816,6 @@ bool ShouldNormalizeRGBA16ToBGRA8(
 		!bNormalMap;
 }
 
-void AddTextureSummary(
-	FlilToonUnityPackageImportContext& Context,
-	const FUnityPackageFileEntry& SourceEntry,
-	const TSet<FString>* Usages,
-	const UTexture* Texture,
-	const FUnityTextureImportAdjustment* Adjustment = nullptr)
-{
-	if (!Context.Report || !Texture)
-	{
-		return;
-	}
-
-	const lilToon::UnityTextureImport::FImporterSettings ImporterSettings =
-		lilToon::UnityTextureImport::ParseImporterSettings(SourceEntry.MetaText);
-	const lilToon::UnityTextureImport::FTextureRules Rules =
-		lilToon::UnityTextureImport::ResolveTextureRules(ImporterSettings);
-
-	FlilToonUnityPackageTextureSummary& Summary = Context.Report->TextureSummaries.AddDefaulted_GetRef();
-	Summary.UnityTextureName = FPaths::GetBaseFilename(SourceEntry.UnityPath);
-	Summary.UnityGuid = SourceEntry.UnityGuid;
-	Summary.UnityPath = SourceEntry.UnityPath;
-	Summary.UEAssetPath = FSoftObjectPath(Texture);
-	if (Usages)
-	{
-		for (const FString& Usage : *Usages)
-		{
-			Summary.UsageProperties.Add(Usage);
-		}
-		Summary.UsageProperties.Sort();
-	}
-	// Classified by Unity's importer settings: color = sampled as sRGB, normal = normal-map type.
-	Summary.bClassifiedAsNormal = Rules.bNormalMap;
-	Summary.bClassifiedAsColor = Texture->SRGB;
-	Summary.bClassifiedAsMask = !Texture->SRGB && !Rules.bNormalMap;
-	Summary.bSRGB = Texture->SRGB;
-	Summary.CompressionSettings = static_cast<int32>(Texture->CompressionSettings);
-	Summary.Filter = static_cast<int32>(Texture->Filter);
-	if (const UTexture2D* Texture2D = Cast<UTexture2D>(Texture))
-	{
-		Summary.AddressX = static_cast<int32>(Texture2D->AddressX);
-		Summary.AddressY = static_cast<int32>(Texture2D->AddressY);
-	}
-	Summary.MipGenSettings = static_cast<int32>(Texture->MipGenSettings);
-	Summary.MaxTextureSize = Texture->MaxTextureSize;
-	Summary.LODBias = Texture->LODBias;
-	Summary.bPreserveBorder = Texture->bPreserveBorder;
-	Summary.bScaleMipsForAlphaCoverage = Texture->bDoScaleMipsForAlphaCoverage;
-	Summary.AlphaCoverageThresholds = Texture->AlphaCoverageThresholds;
-	Summary.bCompressionNoAlpha = Texture->CompressionNoAlpha;
-	Summary.CompressionQuality = static_cast<int32>(Texture->CompressionQuality);
-	lilToon::UnityTextureImport::FPlatformSettings EffectivePlatformSettings;
-	FString EffectivePlatformSource;
-	ImporterSettings.GetEffectivePlatformSettings(EffectivePlatformSettings, EffectivePlatformSource);
-	const int32 SerializedTextureFormat = EffectivePlatformSettings.bHasTextureFormat
-		? EffectivePlatformSettings.TextureFormat
-		: -1;
-	Summary.UnityTextureFormat = Adjustment
-		? Adjustment->UnityTextureFormat
-		: FString::Printf(
-			TEXT("%s: %s"),
-			*EffectivePlatformSource,
-			*lilToon::UnityTextureImport::GetUnityTextureFormatName(SerializedTextureFormat));
-	Summary.bUnityTextureFormatAutomatic = Adjustment
-		? Adjustment->bUnityTextureFormatAutomatic
-		: SerializedTextureFormat < 0;
-	Summary.SourceFormatBefore = Adjustment ? Adjustment->SourceFormatBefore : GetTextureSourceFormatName(Texture);
-	Summary.SourceFormatAfter = Adjustment ? Adjustment->SourceFormatAfter : GetTextureSourceFormatName(Texture);
-	Summary.bNormalizedAutomaticRGBA16ToBGRA8 = Adjustment && Adjustment->bNormalizedAutomaticRGBA16ToBGRA8;
-	Summary.bUnityMetaHadSRGBTexture = ImporterSettings.bHasSRGBTexture;
-	Summary.bUnityMetaSRGBTexture = ImporterSettings.bSRGBTexture;
-	// The importer never overrides Unity's color space.
-	Summary.bOverrodeSRGBForMaskData = false;
-	Summary.UnityTextureType = Rules.TextureType;
-	Summary.UnityAlphaSource = static_cast<int32>(Rules.AlphaUsage);
-}
-
 void ApplyUnityTextureImportSettings(
 	UTexture* Texture,
 	const FUnityPackageFileEntry& SourceEntry,
@@ -1151,9 +1075,6 @@ bool ImportTextureAssets(
 		}
 		AddGeneratedAsset(Context, TextureCube ? TEXT("TextureCube") : TEXT("Texture"), SourceEntry->UnityGuid, SourceEntry->UnityPath, Object);
 		// The main object of a Unity texture: Texture2D (fileID 2800000), or Cubemap (8900000) for a Cube shape.
-		AddGuidMapping(
-			Context, SourceEntry->UnityGuid, SourceEntry->UnityPath, SourceEntry->AssetHash, Object,
-			TextureCube ? 8900000 : 2800000, TextureCube ? TEXT("TextureCube") : TEXT("Texture"));
 	};
 	auto RegisterCompletedTask = [&Context, &RegisterImportedObject](UAssetImportTask* Task)
 	{
@@ -1316,7 +1237,6 @@ bool ImportTextureAssets(
 				TextureToFinalize.SourceEntry->UnityGuid,
 				TextureToFinalize.SourceEntry->UnityPath);
 		}
-		AddTextureSummary(Context, *TextureToFinalize.SourceEntry, Usages, TextureToFinalize.Texture, &TextureAdjustment);
 		ClearGeneratedAssetImportSourceFiles(TextureToFinalize.Texture);
 	}
 	ApplySettingsTimer.Reset();

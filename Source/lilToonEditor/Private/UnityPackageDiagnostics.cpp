@@ -18,13 +18,13 @@ void AddDiagnostic(
 
 	FlilToonUnityPackageDiagnostic& Diagnostic = Context.Report->Diagnostics.AddDefaulted_GetRef();
 	Diagnostic.Severity = Severity;
-	Diagnostic.Code = Code;
+	Diagnostic.Code = FName(*Code);
 	Diagnostic.Message = Message;
 	Diagnostic.UnityGuid = UnityGuid;
 	Diagnostic.UnityPath = UnityPath;
 	if (Asset)
 	{
-		Diagnostic.UEAssetPath = FSoftObjectPath(Asset);
+		Diagnostic.AssetPath = FSoftObjectPath(Asset);
 	}
 }
 
@@ -62,25 +62,3 @@ void AddGeneratedAsset(
 	Context.RecordGeneratedAsset(Role, UnityGuid, UnityPath, Asset);
 }
 
-void AddGuidMapping(
-	FlilToonUnityPackageImportContext& Context,
-	const FString& UnityGuid,
-	const FString& UnityPath,
-	const FString& SourceHash,
-	UObject* Asset,
-	int64 UnityFileId,
-	const FString& Role)
-{
-	if (!Context.Session || UnityGuid.IsEmpty() || !Asset)
-	{
-		return;
-	}
-
-	FlilToonUnityPackageGuidMapping& Mapping = Context.Session->GuidMappings.AddDefaulted_GetRef();
-	Mapping.UnityGuid = UnityGuid;
-	Mapping.UnityPath = UnityPath;
-	Mapping.SourceHash = SourceHash;
-	Mapping.UEAssetPath = FSoftObjectPath(Asset);
-	Mapping.UnityFileId = UnityFileId;
-	Mapping.Role = Role;
-}

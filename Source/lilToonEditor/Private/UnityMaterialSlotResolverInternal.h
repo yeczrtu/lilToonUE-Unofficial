@@ -5,7 +5,7 @@
 
 class UMaterialInterface;
 class USkeletalMesh;
-class UlilToonMaterialInstance;
+class UMaterialInstanceConstant;
 
 namespace UE::lilToon::UnityPackage::Private
 {
@@ -88,11 +88,11 @@ int32 ScoreMaterialForSlot(
 	UMaterialInterface* Material,
 	const FString& SlotName);
 
-UlilToonMaterialInstance* GetOrCreateInvisibleMaterial(
+UMaterialInstanceConstant* GetOrCreateInvisibleMaterial(
 	FlilToonUnityPackageImportContext& Context);
 
 /** Stands for Unity's built-in default diffuse Material. */
-UlilToonMaterialInstance* GetOrCreateUnityDefaultMaterial(
+UMaterialInstanceConstant* GetOrCreateUnityDefaultMaterial(
 	FlilToonUnityPackageImportContext& Context);
 
 /**

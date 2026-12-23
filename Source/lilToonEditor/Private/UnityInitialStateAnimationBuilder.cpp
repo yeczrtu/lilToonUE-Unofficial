@@ -1,5 +1,4 @@
 #include "UnityInitialStateAnimationBuilder.h"
-#include "lilToonUnityAnimationImportData.h"
 
 #include "UnityPackageDiagnostics.h"
 #include "UnityPackageImportContext.h"
@@ -97,7 +96,7 @@ UAnimBlueprint* CreateUnityInitialStateAnimationBlueprint(
 	const FString SequencePackageName = MakeLongPackagePath(
 		Context.DestinationRoot, SubPath, TEXT("A_"), AssetBaseName + TEXT("_InitialState"));
 	UPackage* SequencePackage = CreatePackage(*SequencePackageName);
-	UAnimSequence* Sequence = CreateLilToonUnityAnimationSequence(SequencePackage,
+	UAnimSequence* Sequence = NewObject<UAnimSequence>(SequencePackage,
 		FName(*GetPackageObjectName(SequencePackageName)), RF_Public | RF_Standalone | RF_Transactional);
 	// Track allocations before any later failure, including when no report was supplied.
 	Context.TrackCreatedAsset(Sequence); IncompleteProducts.Add(Sequence);
@@ -148,7 +147,6 @@ UAnimBlueprint* CreateUnityInitialStateAnimationBlueprint(
 	FAssetRegistryModule::AssetCreated(Sequence);
 	SequencePackage->MarkPackageDirty();
 	AddGeneratedAsset(Context, TEXT("InitialStateAnimationSequence"), SourceGuid, SourcePath, Sequence);
-	AddGuidMapping(Context, SourceGuid, SourcePath, SourceHash, Sequence);
 	IncompleteProducts.Remove(Sequence); // A later AnimBP failure must retain this completed sequence.
 
 	const FString BlueprintPackageName = MakeLongPackagePath(
@@ -248,7 +246,6 @@ UAnimBlueprint* CreateUnityInitialStateAnimationBlueprint(
 	FAssetRegistryModule::AssetCreated(Blueprint);
 	BlueprintPackage->MarkPackageDirty();
 	AddGeneratedAsset(Context, TEXT("InitialStateAnimationBlueprint"), SourceGuid, SourcePath, Blueprint);
-	AddGuidMapping(Context, SourceGuid, SourcePath, SourceHash, Blueprint);
 	AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Info,
 		TEXT("InitialStateAnimationCreated"),
 		FString::Printf(TEXT("%s: created initial-state AnimBP for %s with %d bone overrides and %d morph defaults."),

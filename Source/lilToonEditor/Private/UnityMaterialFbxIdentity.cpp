@@ -23,9 +23,8 @@
 #include "StaticMeshResources.h"
 #include "UObject/Package.h"
 #include "lilToonMaterialDefinition.h"
-#include "lilToonMaterialInstance.h"
-#include "lilToonUEStandardMaterial.h"
-#include "lilToonUnityPackageImportData.h"
+#include "Materials/MaterialInstanceConstant.h"
+#include "lilToonImportReport.h"
 #include <initializer_list>
 
 #include "UnityMaterialSlotResolverShared.h"
@@ -1794,7 +1793,7 @@ UMaterialInterface* ResolveExactSkeletalRendererMaterial(
 		return UMaterial::GetDefaultMaterial(MD_Surface);
 	}
 
-	UlilToonMaterialInstance* ResolvedMaterial =
+	UMaterialInstanceConstant* ResolvedMaterial =
 		FindImportedMaterialByRef(Context, *MaterialRef);
 	if (!ResolvedMaterial)
 	{

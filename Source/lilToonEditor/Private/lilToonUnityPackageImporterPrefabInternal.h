@@ -2,39 +2,13 @@
 
 #include "lilToonUnityPackageImporterInternal.h"
 #include "UnityMaterialSlotResolver.h"
-#include "lilToonSkeletalMeshComponent.h"
-#include "lilToonStaticMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Blueprint.h"
 #include "NiagaraComponent.h"
-#include "lilToonUnityPackageImportData.h"
-
-class FlilToonUnityPackageImporterPrefabComponentAccessor
-{
-public:
-	static void SetImportedAdditionalMaterialDrawBindings(
-		UlilToonSkeletalMeshComponent* Component,
-		TArray<FlilToonAdditionalMaterialDrawBinding>&& Bindings)
-	{
-		if (Component)
-		{
-			Component->SetImportedAdditionalMaterialDrawBindings(
-				MoveTemp(Bindings));
-		}
-	}
-
-	static void SetImportedAdditionalMaterialDrawBindings(
-		UlilToonStaticMeshComponent* Component,
-		TArray<FlilToonAdditionalMaterialDrawBinding>&& Bindings)
-	{
-		if (Component)
-		{
-			Component->SetImportedAdditionalMaterialDrawBindings(
-				MoveTemp(Bindings));
-		}
-	}
-};
+#include "lilToonImportReport.h"
 
 namespace UE::lilToon::UnityPackage::Private
 {
@@ -139,7 +113,7 @@ TMap<FName, float> ResolveInitialMorphDefaults(
 /** OutInitialBonePoses receives the bones the placement moved away from the mesh's reference pose. */
 void ConfigurePreviewComponent(
 	FlilToonUnityPackageImportContext& Context,
-	UlilToonSkeletalMeshComponent* Component,
+	USkeletalMeshComponent* Component,
 	USkeletalMesh* SkeletalMesh,
 	const TArray<UMaterialInterface*>& Materials,
 	bool bVisible,
@@ -157,7 +131,7 @@ void AssignCanonicalSkeletalMeshAssetMaterials(FlilToonUnityPackageImportContext
 
 void ConfigurePreviewStaticComponent(
 	FlilToonUnityPackageImportContext& Context,
-	UlilToonStaticMeshComponent* Component,
+	UStaticMeshComponent* Component,
 	UStaticMesh* StaticMesh,
 	const TArray<UMaterialInterface*>& Materials,
 	bool bVisible,

@@ -2,7 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "UnityPackageImportContext.h"
-#include "lilToonUnityPackageImportData.h"
+#include "lilToonImportReport.h"
 
 #include <initializer_list>
 
@@ -32,12 +32,3 @@ void AddGeneratedAsset(
 	const FString& UnityPath,
 	UObject* Asset);
 
-/** UnityFileId and Role identify the Unity object a later import can resolve to Asset; 0 and empty for other products. */
-void AddGuidMapping(
-	FlilToonUnityPackageImportContext& Context,
-	const FString& UnityGuid,
-	const FString& UnityPath,
-	const FString& SourceHash,
-	UObject* Asset,
-	int64 UnityFileId = 0,
-	const FString& Role = FString());

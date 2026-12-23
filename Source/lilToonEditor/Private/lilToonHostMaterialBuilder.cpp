@@ -23,7 +23,7 @@
 #include "UObject/SavePackage.h"
 #include "lilToonHostMaterial.h"
 #include "lilToonHostMaterialWriter.h"
-#include "lilToonMaterialInstance.h"
+#include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialInstanceConstant.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LoglilToonHostMaterial, Log, All);
@@ -424,8 +424,8 @@ public:
 		UMaterialExpressionCustom* Node = Add<UMaterialExpressionCustom>(2);
 		Node->Description = File;
 		Node->OutputType = CMOT_Float1;
-		Node->IncludeFilePaths = {TEXT("/Plugin/lilToonUE/Private/Core/lilToonCoreCommon.ush")};
-		Node->Code = FString::Printf(TEXT("#include \"/Plugin/lilToonUE/Private/Core/%s.ush\"\r\nreturn %s;"), File, Return);
+		Node->IncludeFilePaths = {TEXT("/Plugin/lilToonUE/Private/lilToonCoreCommon.ush")};
+		Node->Code = FString::Printf(TEXT("#include \"/Plugin/lilToonUE/Private/%s.ush\"\r\nreturn %s;"), File, Return);
 		Node->Inputs.Reset();
 		Node->Inputs.SetNum(Inputs.Num() + Switches.Num());
 		for (int32 Index = 0; Index < Inputs.Num(); ++Index)
@@ -619,23 +619,3 @@ bool UlilToonHostMaterialLibrary::BuildHostMaterials()
 	return bResult;
 }
 
-UMaterialInstanceConstant* UlilToonHostMaterialLibrary::ConvertMaterial(const UlilToonMaterialInstance* Source, const FString& PackageName, TArray<FString>& OutDropped)
-{
-	if (!Source)
-	{
-		return nullptr;
-	}
-	UPackage* Package = CreatePackage(*PackageName);
-	Package->FullyLoad();
-	const FString AssetName = FPackageName::GetLongPackageAssetName(PackageName);
-	UMaterialInstanceConstant* Instance = FindObject<UMaterialInstanceConstant>(Package, *AssetName);
-	if (!Instance)
-	{
-		Instance = NewObject<UMaterialInstanceConstant>(Package, *AssetName, RF_Public | RF_Standalone);
-	}
-	lilToon::Host::WriteMaterialInstance(Source->GetMaterialDefinitionRef(), *Instance, &OutDropped);
-	FSavePackageArgs Args;
-	Args.TopLevelFlags = RF_Public | RF_Standalone;
-	UPackage::SavePackage(Package, Instance, *FPackageName::LongPackageNameToFilename(PackageName, FPackageName::GetAssetPackageExtension()), Args);
-	return Instance;
-}

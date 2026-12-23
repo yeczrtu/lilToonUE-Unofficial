@@ -6,7 +6,6 @@
 #include "Internationalization/Regex.h"
 #include "Misc/Paths.h"
 #include "String/LexFromString.h"
-#include "lilToonCompiledMaterial.h"
 
 using namespace UE::lilToon::UnityMaterial::Private;
 
@@ -109,7 +108,6 @@ FlilToonMaterialDefinition BuildBasicMaterialDefinition(FlilToonUnityPackageImpo
 	State.CullMode = ConvertUnityCullMode(ResolveFloat(Material, TEXT("_Cull"), 2.0f));
 	if (!bTransparent && !bCutout) { Definition.Main.BaseColor.A = 1.0f; }
 	Definition.Import.UnityRenderQueue = FMath::Clamp(Queue >= 0 ? Queue : bTransparent ? 3000 : bCutout ? 2450 : 2000, 0, 5000);
-	::lilToon::CompiledMaterial::NormalizeDefinition(Definition);
 
 	AddDiagnostic(Context, ElilToonUnityPackageDiagnosticSeverity::Warning, TEXT("ShaderNotConverted"),
 		FString::Printf(TEXT("%s does not use a lilToon shader (%s). Only its base texture and color were imported."),

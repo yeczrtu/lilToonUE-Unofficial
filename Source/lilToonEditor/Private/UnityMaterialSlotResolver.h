@@ -2,7 +2,6 @@
 
 #include "CoreMinimal.h"
 #include "UnityPackageImportContext.h"
-#include "lilToonAdditionalMaterialDrawBinding.h"
 
 class UMaterialInterface;
 class USkeletalMesh;
@@ -54,19 +53,36 @@ TArray<UMaterialInterface*> ResolveSkeletalMeshMaterialsForPrefab(
 	USkeletalMesh* SkeletalMesh,
 	bool bHasCompleteRendererInventory);
 
-TArray<FlilToonAdditionalMaterialDrawBinding>
-ResolveSkeletalMeshAdditionalMaterialDrawBindingsForPrefab(
+/** Unity draws the last submesh again with every material beyond the submesh count. */
+struct FUnityAdditionalDraw
+{
+	int32 SlotIndex = INDEX_NONE;
+	bool bVisible = true;
+	TArray<UMaterialInterface*> Materials;
+};
+
+TArray<FUnityAdditionalDraw> ResolveSkeletalAdditionalDraws(
 	FlilToonUnityPackageImportContext& Context,
 	const TArray<FUnityPrefabRendererData*>& Renderers,
 	USkeletalMesh* SkeletalMesh,
 	bool bHasCompleteRendererInventory);
 
-TArray<FlilToonAdditionalMaterialDrawBinding>
-ResolveStaticMeshAdditionalMaterialDrawBindingsForPrefab(
+TArray<FUnityAdditionalDraw> ResolveStaticAdditionalDraws(
 	FlilToonUnityPackageImportContext& Context,
 	const TArray<FUnityPrefabRendererData*>& Renderers,
 	const FUnityPrefabRendererData* Renderer,
 	UStaticMesh* StaticMesh);
+
+/** Reserves mesh slots for the draws and puts their materials there. BuildAdditionalDrawSections adds the sections later. */
+void AppendAdditionalDraws(
+	FlilToonUnityPackageImportContext& Context,
+	UObject& Mesh,
+	int32 MeshSlotCount,
+	const TArray<FUnityAdditionalDraw>& Draws,
+	TArray<UMaterialInterface*>& InOutMaterials);
+
+/** Adds the reserved sections to the meshes. The exact slot provenance of a mesh ends here, so every component is set up before. */
+void BuildAdditionalDrawSections(FlilToonUnityPackageImportContext& Context);
 
 /**
  * Restores independently addressable source submesh slots when FBX import

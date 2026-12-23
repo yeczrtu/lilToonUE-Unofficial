@@ -41,7 +41,7 @@ void UMaterialExpressionlilToonOutput::GetIncludeFilePaths(TSet<FString>& OutInc
 		TEXT("lilToonOutlineVertexNode"), TEXT("lilToonOutlineColorNode"),
 		TEXT("lilToonFakeShadowVertexNode"), TEXT("lilToonFakeShadowColorNode")})
 	{
-		OutIncludeFilePaths.Add(FString::Printf(TEXT("/Plugin/lilToonUE/Private/Core/%s.ush"), Name));
+		OutIncludeFilePaths.Add(FString::Printf(TEXT("/Plugin/lilToonUE/Private/%s.ush"), Name));
 	}
 }
 #endif

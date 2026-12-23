@@ -28,12 +28,8 @@
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "ReferenceSkeleton.h"
 #include "UObject/Package.h"
-#include "lilToonMaterialInstance.h"
-#include "lilToonUEStandardMaterial.h"
-#include "lilToonSkeletalMeshActor.h"
-#include "lilToonSkeletalMeshComponent.h"
-#include "lilToonStaticMeshComponent.h"
-#include "lilToonUnityPackageImportData.h"
+#include "Materials/MaterialInstanceConstant.h"
+#include "lilToonImportReport.h"
 
 #include "lilToonUnityPackageImporterPrefabInternal.h"
 

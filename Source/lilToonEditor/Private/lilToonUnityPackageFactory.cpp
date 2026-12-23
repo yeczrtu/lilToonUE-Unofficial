@@ -8,8 +8,8 @@
 #include "Framework/Application/SlateApplication.h"
 #include "UnityPackageImporterLog.h"
 #include "lilToonUnityPackageImporter.h"
-#include "lilToonUnityPackageImportData.h"
-#include "lilToonRendererSettings.h"
+#include "lilToonImportReport.h"
+#include "lilToonImportSettings.h"
 #include "Misc/App.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
@@ -33,17 +33,15 @@ namespace
 {
 FlilToonUnityPackageImportOptions MakeOptionsFromProjectSettings()
 {
-	const UlilToonRendererSettings* Settings = GetDefault<UlilToonRendererSettings>();
+	const UlilToonImportSettings* Settings = GetDefault<UlilToonImportSettings>();
 	FlilToonUnityPackageImportOptions Options;
-	for (const FDirectoryPath& Directory : Settings->UnityPackageShaderSearchDirectories)
+	for (const FDirectoryPath& Directory : Settings->UnityShaderSearchDirectories)
 	{
 		if (!Directory.Path.IsEmpty())
 		{
 			Options.UnityShaderSearchDirectories.Add(Directory.Path);
 		}
 	}
-	Options.bResolveReferencesAcrossImports = Settings->bUnityPackageResolveReferencesAcrossImports;
-	Options.UnityReferenceRoot = Settings->UnityPackageReferenceRoot.Path;
 	return Options;
 }
 }
@@ -89,13 +87,6 @@ UObject* UlilToonUnityPackageFactory::FactoryCreateFile(
 	{
 		if (!IsValid(Asset) || !Asset->IsAsset()) { continue; }
 		if (Asset != Result.PrimaryAsset) { AdditionalImportedObjects.AddUnique(Asset); }
-	}
-	// Unity reference placeholders and redirectors live outside the import folder and are
-	// not returned to AssetTools; honor the task's save policy for them here.
-	if (AssetImportTask && AssetImportTask->bSave && Result.ModifiedReferencePackages.Num() > 0 &&
-		!UEditorLoadingAndSavingUtils::SavePackages(Result.ModifiedReferencePackages, true))
-	{
-		UE_LOG(LoglilToonUnityPackageImporter, Error, TEXT("Could not save the Unity reference packages this import created or changed."));
 	}
 	UE_LOG(LoglilToonUnityPackageImporter, Display,
 		TEXT("Unity package import returned %d assets to AssetTools (partial=%d). Import Report: %s"),

@@ -7,7 +7,6 @@
 #include "UnityPrefabEffectiveState.h"
 #include "UnityYamlPrimitives.h"
 #include "Misc/Paths.h"
-#include "lilToonUnityTransform.h"
 
 #include <initializer_list>
 

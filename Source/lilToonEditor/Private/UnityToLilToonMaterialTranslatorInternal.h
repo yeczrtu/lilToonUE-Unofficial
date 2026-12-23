@@ -49,26 +49,6 @@ FLinearColor ResolveMaterialColor(FUnityMaterialData& Material, const FString& K
 
 UTexture2D* ResolveTextureAndMark(const FlilToonUnityPackageImportContext& Context, FUnityMaterialData& Material, const FString& Key);
 
-UTextureCube* ResolveTextureCubeAndMark(
-	const FlilToonUnityPackageImportContext& Context,
-	FUnityMaterialData& Material,
-	const FString& Key);
-
-void MarkUnityPropertiesUsed(FUnityMaterialData& Material, std::initializer_list<const TCHAR*> Keys);
-
-void MarkDeferredlilToonProperties(
-	FlilToonUnityPackageImportContext& Context,
-	FUnityMaterialData& Material,
-	std::initializer_list<const TCHAR*> Keys,
-	const TCHAR* Reason);
-
-void MarkUnityGradientPropertiesUsed(
-	FUnityMaterialData& Material,
-	const TCHAR* ColorPrefix,
-	const TCHAR* AlphaPrefix,
-	const TCHAR* ColorCountKey,
-	const TCHAR* AlphaCountKey);
-
 bool ResolveFeatureToggleWithTextureFallback(
 	FUnityMaterialData& Material,
 	const FString& UseKey,
@@ -77,20 +57,11 @@ bool ResolveFeatureToggleWithTextureFallback(
 
 bool ResolvelilToonBool(FUnityMaterialData& Material, const FString& Key, bool bDefaultValue);
 
-UTexture2D* ResolveFurNoiseMask(
-	FlilToonUnityPackageImportContext& Context,
-	FUnityMaterialData& Material);
-
 bool HasUnityRgbAlphaBlendState(FUnityMaterialData& Material);
 
 ElilToonBlendMode ResolveUnitylilToonBlendMode(const FUnityMaterialData& Material);
 
 ElilToonTransparentPassMode ResolveUnitylilToonTransparentPassMode(const FUnityMaterialData& Material, ElilToonBlendMode BlendMode);
-
-FLinearColor ResolveUnityDistanceFade(
-	FUnityMaterialData& Material,
-	const FString& Key,
-	const FLinearColor& DefaultValueCm);
 
 ElilToonCullMode ConvertUnityCullMode(float Cull);
 
@@ -116,18 +87,6 @@ ElilToonUVMode ConvertUVMode(float Value, int32 MaxMode);
 
 ElilToonOutlineVertexColorMode ConvertOutlineVertexColorMode(float Value);
 
-ElilToonDissolveMode ConvertDissolveMode(float Value);
-
-ElilToonDissolveShape ConvertDissolveShape(float Value);
-
-void ApplyDissolvePackedParams(
-	FUnityMaterialData& Material,
-	const FString& Key,
-	ElilToonDissolveMode& Mode,
-	ElilToonDissolveShape& Shape,
-	float& Threshold,
-	float& Border);
-
 void ApplyBlinkPackedParams(
 	FUnityMaterialData& Material,
 	const FString& Key,
@@ -135,23 +94,6 @@ void ApplyBlinkPackedParams(
 	bool& bSequence,
 	float& Speed,
 	float& Offset);
-
-ElilToonDistanceFadeMode ConvertDistanceFadeMode(float Value);
-
-ElilToonUDIMDiscardMode ConvertUDIMDiscardMode(float Value);
-
-ElilToonIDMaskSource ConvertIDMaskSource(float Value);
-
-float ToUnityIDMaskSourceValue(ElilToonIDMaskSource Source);
-
-ElilToonAudioLinkUVMode ConvertAudioLinkUVMode(float Value);
-
-ElilToonAudioLinkVertexUVMode ConvertAudioLinkVertexUVMode(float Value);
-
-void AddGemVisualParityDiagnostics(
-	FlilToonUnityPackageImportContext& Context,
-	const FUnityMaterialData& UnityMaterial,
-	const FlilToonMaterialDefinition& Params);
 
 void ApplyUnityMaterialColorPolicy(const FlilToonUnityPackageImportContext& Context, FlilToonMaterialDefinition& Params);
 
@@ -178,12 +120,10 @@ void TranslateRimBacklightReflection(FlilToonUnityPackageImportContext& Context,
 
 void TranslateEmission(const FlilToonUnityPackageImportContext& Context, FUnityMaterialData& UnityMaterial, FlilToonMaterialDefinition& Params);
 
-void TranslateFurGemAdvanced(FlilToonUnityPackageImportContext& Context, FUnityMaterialData& UnityMaterial, FlilToonMaterialDefinition& Params);
+void TranslateAlphaMask(FlilToonUnityPackageImportContext& Context, FUnityMaterialData& UnityMaterial, FlilToonMaterialDefinition& Params);
 
 void TranslateOutline(FlilToonUnityPackageImportContext& Context, FUnityMaterialData& UnityMaterial, FlilToonMaterialDefinition& Params);
 
-void TranslateForwardAddBlend(FlilToonUnityPackageImportContext& Context, FUnityMaterialData& UnityMaterial, FlilToonMaterialDefinition& Params);
-
-void FinalizeUsedProperties(FlilToonUnityPackageImportContext& Context, FUnityMaterialData& UnityMaterial, FlilToonMaterialDefinition& Params);
+void TranslateLightLimits(FUnityMaterialData& UnityMaterial, FlilToonMaterialDefinition& Params);
 
 }

@@ -867,7 +867,6 @@ bool ImportFbxAssets(
 				Context.ImportedAssetsByGuid.Add(SourceEntry->UnityGuid + TEXT(":Static"), StaticMesh);
 				Context.StaticMeshesByGuid.FindOrAdd(SourceEntry->UnityGuid).AddUnique(StaticMesh);
 				AddGeneratedAsset(Context, TEXT("StaticMesh"), SourceEntry->UnityGuid, SourceEntry->UnityPath, StaticMesh);
-				AddGuidMapping(Context, SourceEntry->UnityGuid, SourceEntry->UnityPath, SourceEntry->AssetHash, StaticMesh);
 				++Counts.StaticMeshCount;
 				continue;
 			}
@@ -918,7 +917,6 @@ bool ImportFbxAssets(
 			Context.ImportedAssetsByGuid.Add(SourceEntry->UnityGuid, SkeletalMesh);
 			Context.SkeletalMeshesByGuid.FindOrAdd(SourceEntry->UnityGuid).AddUnique(SkeletalMesh);
 			AddGeneratedAsset(Context, TEXT("SkeletalMesh"), SourceEntry->UnityGuid, SourceEntry->UnityPath, SkeletalMesh);
-			AddGuidMapping(Context, SourceEntry->UnityGuid, SourceEntry->UnityPath, SourceEntry->AssetHash, SkeletalMesh);
 			++Counts.SkeletalMeshCount;
 		}
 		return Counts;
